@@ -1,0 +1,56 @@
+# Optionals: `none` only fits a `T?`, and a `T?` can't be used as a `T` (as a value, with an
+# operator, a member, an index, a loop, `len`, a condition or `==`) until `match` takes the
+# value out. A `match` on an optional must handle both `none` and the value.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+class Node:
+    value: int = 0
+    next: Node? = none
+
+fn uses(n: Node?, a: int?, xs: list[int]?, s: string?) -> int:
+    x: int = none
+    t: int = a
+    b = a + 1
+    c = -a
+    u = s + "!"
+    for v in xs:
+        print(v)
+    print(len(xs), xs[0], n.value)
+    if a:
+        print(a)
+    if a == none:
+        return 0
+    match n:
+        case node:
+            return node.value
+    return -1
+
+fn main() -> void:
+    print(uses(Node(), 1, [1], "s"))
+
+# CHECK:      optionals.adr:12:14: error: the value of `x` should be `int`, which can't be `none`
+# CHECK:        help: only optional types like `int?` can hold `none`
+# CHECK:      optionals.adr:13:14: error: the value of `t` should be `int`, but it's `int?`
+# CHECK:        help: this might be `none`; use `match` to get the value out
+# CHECK:      optionals.adr:14:9: error: `+` can't be used on `int?` and `int`
+# CHECK:        help: `a` might be `none`; use `match` to get the value out first
+# CHECK:      optionals.adr:15:9: error: unary `-` needs a number, but this is `int?`
+# CHECK:        help: this might be `none`; use `match` to get the value out first
+# CHECK:      optionals.adr:16:9: error: `+` joins two strings, but this is `string?`
+# CHECK:        help: `s` might be `none`; use `match` to get the value out first
+# CHECK:      optionals.adr:17:14: error: can't loop over `list[int]?`
+# CHECK:        help: use `match` to get the value out of the optional first
+# CHECK:      optionals.adr:19:15: error: `list[int]?` has no length
+# CHECK:        help: use `match` to get the value out first
+# CHECK:      optionals.adr:19:20: error: can't index into `list[int]?`
+# CHECK:        help: this might be `none`; use `match` to get the value out first
+# CHECK:      optionals.adr:19:27: error: this might be `none`, so `.value` can't be used on it directly
+# CHECK:        help: use `match` to get the value: `case none:` … `case x: x.value`
+# CHECK:      optionals.adr:20:8: error: an `if` condition must be a `bool`, but this is `int?`
+# CHECK:        help: use `match` to check for `none`
+# CHECK:      optionals.adr:22:8: error: optionals can't be compared with `==`
+# CHECK:        help: use `match` with `case none:` to check for `none`
+# CHECK:      optionals.adr:24:5: error: this `match` doesn't handle every possible `Node?` value
+# CHECK:        help: add `case none:`
+# CHECK:        12 errors and 5 warnings generated.

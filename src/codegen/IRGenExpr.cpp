@@ -39,6 +39,7 @@ llvm::Value* IRGen::emitRaw(Expr* expr) {
     case NodeKind::IntLiteral:
     case NodeKind::FloatLiteral:
     case NodeKind::BoolLiteral: return emitLiteral(expr);
+    case NodeKind::NoneLiteral: return llvm::Constant::getNullValue(lower(expr->type));
     case NodeKind::StringLiteral: return stringLiteral(cast<StringLiteralExpr>(expr)->value);
     case NodeKind::ListLiteral: return emitListLiteral(cast<ListLiteralExpr>(expr));
     case NodeKind::MapLiteral: return emitMapLiteral(cast<MapLiteralExpr>(expr));

@@ -72,6 +72,20 @@ void IRGen::emitFormat(llvm::Value* buf, llvm::Value* value, const Type* type, b
         if (type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
         builder_.CreateCall(runtime(Runtime::BufObject), {buf, value});
         return;
+    case TypeKind::Optional: {
+        llvm::BasicBlock* some = newBlock("fmt.some");
+        llvm::BasicBlock* none = newBlock("fmt.none");
+        llvm::BasicBlock* end = newBlock("fmt.end");
+        builder_.CreateCondBr(isSome(value, type), some, none);
+        enter(some);
+        emitFormat(buf, unwrap(value, type), type->elem, quoted, loc);
+        builder_.CreateBr(end);
+        enter(none);
+        builder_.CreateCall(runtime(Runtime::BufLit), {buf, cString("none"), builder_.getInt64(4)});
+        builder_.CreateBr(end);
+        enter(end);
+        return;
+    }
     default: llvm_unreachable("type rejected by checkSupported");
     }
 }
@@ -145,6 +159,24 @@ llvm::Value* IRGen::emitEquals(llvm::Value* lhs, llvm::Value* rhs, const Type* t
         return builder_.CreateICmpEQ(lhs, rhs, "same"); // identity, as in Python
     case TypeKind::Interface:
         return builder_.CreateICmpEQ(builder_.CreateExtractValue(lhs, 0), builder_.CreateExtractValue(rhs, 0), "same");
+    case TypeKind::Optional: { // inside lists and maps: `none` equals only `none`
+        llvm::Value* a = isSome(lhs, type);
+        llvm::Value* b = isSome(rhs, type);
+        llvm::BasicBlock* start = builder_.GetInsertBlock();
+        llvm::BasicBlock* both = newBlock("eq.both");
+        llvm::BasicBlock* end = newBlock("eq.end");
+        llvm::Value* differ = builder_.CreateICmpEQ(a, b); // both `none`, or only one
+        builder_.CreateCondBr(builder_.CreateAnd(a, b), both, end);
+        enter(both);
+        llvm::Value* eq = emitEquals(unwrap(lhs, type), unwrap(rhs, type), type->elem, loc);
+        llvm::BasicBlock* bothEnd = builder_.GetInsertBlock();
+        builder_.CreateBr(end);
+        enter(end);
+        llvm::PHINode* result = builder_.CreatePHI(builder_.getInt1Ty(), 2, "eq");
+        result->addIncoming(differ, start);
+        result->addIncoming(eq, bothEnd);
+        return result;
+    }
     default: llvm_unreachable("type rejected by checkSupported");
     }
 }

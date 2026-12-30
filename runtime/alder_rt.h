@@ -234,7 +234,7 @@ void alder_release_slow(AlderObject* obj);
 /// Free an object whose count reached zero, releasing everything it holds.
 void alder_free(AlderObject* obj);
 /// A deep copy (+1), preserving sharing inside the copied structure. Strings are immutable,
-/// so they're shared rather than copied.
+/// so they're shared rather than copied. These three take NULL (`none`) and return it.
 AlderObject* alder_deep_copy(AlderObject* obj);
 /// Takes one count on `obj`. Returns it if nothing else can see it or anything inside it,
 /// else a deep copy (releasing `obj`). This is how `copy` hands an object over for free.

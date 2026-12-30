@@ -611,6 +611,8 @@ const Type* TypeChecker::synthInner(Expr* expr) {
         auto* c = cast<CopyExpr>(expr);
         const Type* t = synth(c->operand);
         if (t->is(TypeKind::View)) return types_.list(t->elem); // copy(view) makes a new list
+        if (t->is(TypeKind::Optional) && t->elem->is(TypeKind::View))
+            return types_.optional(types_.list(t->elem->elem));
         if (t->is(TypeKind::Void)) {
             diags_.error(c->operand->span, "there's nothing to copy: this produces no value (`void`)");
             return types_.errorType();
@@ -882,7 +884,8 @@ const Type* TypeChecker::synthUnary(UnaryExpr* un) {
     }
     if (t->is(TypeKind::Class))
         if (const Signature* neg = dunder(t, "__neg__")) return neg->ret;
-    diags_.error(un->span, "unary `-` needs a number, but this is " + quoted(t));
+    auto d = diags_.error(un->span, "unary `-` needs a number, but this is " + quoted(t));
+    if (t->is(TypeKind::Optional)) d.help("this might be `none`; use `match` to get the value out first");
     return types_.errorType();
 }
 
@@ -1018,18 +1021,32 @@ const Type* TypeChecker::synthBinary(BinaryExpr* bin) {
         if (lt->isNumeric()) return lt;
         if (bin->op == BinaryOp::Add && (lt->is(TypeKind::String) || lt->is(TypeKind::List))) return lt;
     }
+    // An optional operand: the value has to come out with `match` first.
+    Expr* maybeNone = lt->is(TypeKind::Optional) ? bin->lhs : rt->is(TypeKind::Optional) ? bin->rhs : nullptr;
+    auto optionalHelp = [&](DiagnosticBuilder& d) {
+        d.help("`" + std::string(sources_.text(maybeNone->span)) +
+               "` might be `none`; use `match` to get the value out first");
+    };
     if (bin->op == BinaryOp::Add && lt->is(TypeKind::String) && !rt->is(TypeKind::String)) {
-        diags_.error(bin->rhs->span, "`+` joins two strings, but this is " + quoted(rt))
-            .help("convert it with `str(...)`");
+        auto d = diags_.error(bin->rhs->span, "`+` joins two strings, but this is " + quoted(rt));
+        if (maybeNone)
+            optionalHelp(d);
+        else
+            d.help("convert it with `str(...)`");
         return lt;
     }
     if (bin->op == BinaryOp::Add && rt->is(TypeKind::String) && !lt->is(TypeKind::String)) {
-        diags_.error(bin->lhs->span, "`+` joins two strings, but this is " + quoted(lt))
-            .help("convert it with `str(...)`");
+        auto d = diags_.error(bin->lhs->span, "`+` joins two strings, but this is " + quoted(lt));
+        if (maybeNone)
+            optionalHelp(d);
+        else
+            d.help("convert it with `str(...)`");
         return rt;
     }
     auto d = diags_.error(bin->span, "`" + sym + "` can't be used on " + quoted(lt) + " and " + quoted(rt));
-    if (lt->isNumeric() && rt->isNumeric())
+    if (maybeNone)
+        optionalHelp(d);
+    else if (lt->isNumeric() && rt->isNumeric())
         d.help("there are no implicit number conversions; convert one side, like `" + lt->str() + "(...)`");
     else if (lt->is(TypeKind::Class))
         d.help("define `" + std::string(dunderName(bin->op) ? dunderName(bin->op) : "?") + "` in " + quoted(lt) +

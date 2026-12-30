@@ -49,6 +49,8 @@ public:
     TypeChecker(TypeContext& types, DiagnosticEngine& diags, const SourceManager& sources);
 
     void check(ModuleNode* module);
+    /// Where types are made (code generation needs a few the program doesn't name).
+    TypeContext& types() { return types_; }
 
     /// The compile-time value of a `const` symbol, if it has one.
     const ConstValue* constValue(Symbol* sym);

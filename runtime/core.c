@@ -163,6 +163,7 @@ void rt_memo_put(CopyMemo* memo, AlderObject* key, AlderObject* value) {
 /// `nested` is set for objects reached through another one: those may be reached twice, so
 /// they go in the memo. (A flat list copied on its own doesn't need it.)
 AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
+    if (!obj) return NULL;                      // `none`
     if (obj->type->kind == ALDER_KIND_STRING) { // immutable: share it
         retain(obj);
         return obj;
@@ -206,6 +207,7 @@ AlderObject* alder_deep_copy(AlderObject* obj) {
 /// Whether nothing but the caller's one reference can reach `obj` or anything it holds that
 /// could be modified (strings can't be, so they don't count).
 int rt_deeply_unique(const AlderObject* obj) {
+    if (!obj) return 1; // `none`
     if (obj->type->kind == ALDER_KIND_STRING) return 1;
     if (obj->rc != 1 || (obj->flags & (RT_SLOW_FLAGS | ALDER_OBJ_FROZEN))) return 0;
     if (rt_is_object(obj)) return rt_object_deeply_unique(obj);
@@ -226,6 +228,7 @@ AlderObject* alder_take_or_copy(AlderObject* obj) {
 }
 
 void rt_freeze(AlderObject* obj) {
+    if (!obj) return;                                 // `none`
     if (obj->type->kind == ALDER_KIND_STRING) return; // already unmodifiable
     if (obj->flags & ALDER_OBJ_FROZEN) return;        // done already (objects can form cycles)
     obj->flags |= ALDER_OBJ_FROZEN;
@@ -243,7 +246,7 @@ void rt_freeze(AlderObject* obj) {
 }
 
 AlderObject* alder_freeze(AlderObject* obj) {
-    if (obj->flags & ALDER_OBJ_IMMORTAL) return obj; // a constant: never modified anyway
+    if (!obj || obj->flags & ALDER_OBJ_IMMORTAL) return obj; // `none`, or a constant: never modified
     obj = alder_take_or_copy(obj);
     rt_freeze(obj);
     return obj;

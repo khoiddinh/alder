@@ -1,0 +1,61 @@
+# Optionals: `none` and values in `T?` variables, parameters, returns, fields, lists and
+# maps; `match` to get the value out; `print` shows `none`; `m.get(k)`; equality of lists
+# holding optionals; copying a view that might be `none` gives a list that might be.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+class Node:
+    value: int
+    next: Node?
+    fn __init__(self, value: int, next: Node?) -> void:
+        self.value = value
+        self.next = next
+
+fn length(n: Node?) -> int:
+    match n:
+        case none:
+            return 0
+        case node:
+            return 1 + length(node.next)
+
+fn find(xs: list[int], x: int) -> int?:
+    for i in range(len(xs)):
+        if xs[i] == x:
+            return i
+    return none
+
+fn pick(xs: view[int], ok: bool) -> view[int]?:
+    if ok:
+        return xs
+    return none
+
+fn main() -> void:
+    lst = Node(1, Node(2, Node(3, none)))
+    print(length(lst))
+    a = find([5, 6, 7], 6)
+    print(a)
+    m = {"a": 1}
+    b = m.get("z")
+    xs: list[int?] = [1, none, 3]
+    print(xs, b, xs == [1, none, 3])
+    s: string? = none
+    s = "hi"
+    print(s)
+    xs2 = [1, 2, 3]
+    print(copy(pick(xs2, true)), copy(pick(xs2, false)))
+    total = 0
+    for v in [find(xs2, 3), find(xs2, 9), find(xs2, 1)]:
+        match v:
+            case none:
+                total += 100
+            case i:
+                total += i
+    print(total)
+
+# CHECK:      3
+# CHECK-NEXT: 1
+# CHECK-NEXT: [1, none, 3] none true
+# CHECK-NEXT: hi
+# CHECK-NEXT: [1, 2, 3] none
+# CHECK-NEXT: 102

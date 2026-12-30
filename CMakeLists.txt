@@ -46,6 +46,7 @@ add_library(alder_core STATIC
   src/codegen/IRGenHeap.cpp
   src/codegen/IRGenMaps.cpp
   src/codegen/IRGenClasses.cpp
+    src/codegen/IRGenOptionals.cpp
   src/codegen/IRGenFormat.cpp
   src/codegen/IRGenRefCount.cpp
   src/codegen/Backend.cpp

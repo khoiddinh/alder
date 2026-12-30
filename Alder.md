@@ -41,7 +41,7 @@ Each feature below comes with a short **Design note** explaining why it works th
 
 ## Compiling
 
-*(available now for programs using numbers, bools, strings, lists, views, maps, sets, classes, interfaces, functions, `ref` parameters, globals and control flow, §6–10; the rest as marked)*
+*(available now for programs using numbers, bools, strings, lists, views, maps, sets, classes, interfaces, optionals, functions, `ref` parameters, globals and control flow, §6–11; the rest as marked)*
 
 ```
 alderc <source.adr>                 # compile to a binary named after the source file
@@ -581,7 +581,7 @@ class Empty:
 
 ## `match`
 
-*(numbers, bools and strings available now, §6–7; optionals §11)*
+*(available now, §6–7; optionals §11)*
 
 `match` picks a branch by value. The compiler checks that it is **exhaustive**: every possible value must be handled.
 
@@ -674,7 +674,7 @@ fn sort(l: view[int]) -> list[int]:
 
 ## Maps and sets
 
-*(available now, §8b; `get(k)` without a default returns an optional, §11)*
+*(available now, §8b; `get(k)` §11)*
 
 ```python
 ages: map[string, int] = {"ann": 31, "bo": 27}   # a hash table
@@ -1036,7 +1036,7 @@ fn main() -> int raises EmptyError:
 
 ## Optionals
 
-*(planned, §11)*
+*(available now, §11)*
 
 `T?` is either a `T` or `none`. It's the only way to express "maybe nothing"; ordinary types can never be `none`.
 
@@ -1061,7 +1061,11 @@ fn main() -> int:
     return 0
 ```
 
-An optional **must be opened with `match`** (OCaml-style). Using `n.value` directly on a `Node?` is a compile error that points you to `match`, and the `match` must handle both `none` and the value.
+An optional **must be opened with `match`** (OCaml-style). Using `n.value` directly on a `Node?` is a compile error that points you to `match`, and the `match` must handle both `none` and the value. `case _:` covers whatever the cases before it didn't.
+
+- A `T` (or `none`) is accepted wherever a `T?` is expected, and a `Dog?` wherever an `Animal?` or a `Named?` (an interface `Dog` implements) is.
+- `print` shows `none`. Optionals can't be compared with `==`; but lists and maps holding them can, and there `none` equals only `none`.
+- `copy` of a `T?` copies the value if there is one; `copy` of a `view[T]?` gives a `list[T]?`.
 
 > **Design note.** Null-pointer crashes become compile errors. Heap optionals cost nothing extra (`none` is a null pointer underneath); `int?` adds a single flag.
 

@@ -42,7 +42,8 @@ constexpr unsigned kHeaderFlags = 4;                 // field number in alder.he
 
 bool IRGen::isCounted(const Type* type) {
     return type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View) || type->isMapOrSet() ||
-           (type->is(TypeKind::Class) && !type->isStruct()) || type->is(TypeKind::Interface);
+           (type->is(TypeKind::Class) && !type->isStruct()) || type->is(TypeKind::Interface) ||
+           (type->is(TypeKind::Optional) && isCounted(type->elem));
 }
 
 llvm::Function* IRGen::refCountFunction(bool retain) {
@@ -103,11 +104,33 @@ llvm::Function* IRGen::refCountFunction(bool retain) {
 }
 
 void IRGen::emitRetain(llvm::Value* value, const Type* type) {
+    bool optional = type->is(TypeKind::Optional); // then counted only, so null for `none`
+    if (optional) type = type->elem;
     if (type->is(TypeKind::View) || type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
-    builder_.CreateCall(refCountFunction(true), {value});
+    if (!optional) {
+        builder_.CreateCall(refCountFunction(true), {value});
+        return;
+    }
+    if (!retainMaybeFn_) {
+        llvm::Function* retain = refCountFunction(true);
+        auto* fnType = llvm::FunctionType::get(builder_.getVoidTy(), {builder_.getPtrTy()}, false);
+        retainMaybeFn_ = helperFunction("alder.retain.optional", fnType, [&](llvm::Function* f) {
+            f->addFnAttr(llvm::Attribute::AlwaysInline);
+            llvm::BasicBlock* some = newBlock("some");
+            llvm::BasicBlock* none = newBlock("none");
+            builder_.CreateCondBr(builder_.CreateIsNull(f->getArg(0)), none, some);
+            enter(some);
+            builder_.CreateCall(retain, {f->getArg(0)});
+            builder_.CreateRetVoid();
+            enter(none);
+            builder_.CreateRetVoid();
+        });
+    }
+    builder_.CreateCall(retainMaybeFn_, {value});
 }
 
-void IRGen::emitRelease(llvm::Value* value, const Type* type) {
+void IRGen::emitRelease(llvm::Value* value, const Type* type) { // release accepts null: `none` too
+    if (type->is(TypeKind::Optional)) type = type->elem;
     if (type->is(TypeKind::View) || type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
     builder_.CreateCall(refCountFunction(false), {value});
 }
@@ -156,11 +179,7 @@ llvm::Value* IRGen::emitExpr(Expr* expr) { return emitExprAs(expr, expr->type); 
 llvm::Value* IRGen::emitExprAs(Expr* expr, const Type* target) {
     llvm::Value* value = emitRaw(expr);
     const Type* type = expr->type;
-    if (target && target->is(TypeKind::View) && type->is(TypeKind::List)) {
-        value = listToView(value);
-        type = target;
-    }
-    if (target && target->is(TypeKind::Interface) && type->is(TypeKind::Class)) {
+    if (converts(type, target)) {
         value = convert(value, type, target);
         type = target;
     }
@@ -177,10 +196,6 @@ llvm::Value* IRGen::emitExprAs(Expr* expr, const Type* target) {
 llvm::Value* IRGen::emitOwned(Expr* expr, const Type* as) {
     llvm::Value* value = emitRaw(expr);
     const Type* type = expr->type;
-    if (as && as->is(TypeKind::View) && type->is(TypeKind::List)) {
-        value = listToView(value);
-        type = as;
-    }
     if (isCounted(type) && !producesOwned(expr)) emitRetain(value, type);
     return convert(value, type, as);
 }
@@ -192,21 +207,24 @@ llvm::Value* IRGen::emitMovable(Expr* expr, const Type* as, bool returning) {
     llvm::Type* type = lower(expr->type);
     llvm::Value* value = builder_.CreateLoad(type, slot, name->name);
     builder_.CreateStore(llvm::Constant::getNullValue(type), slot); // moved out
-    if (as && as->is(TypeKind::View) && expr->type->is(TypeKind::List)) value = listToView(value);
     return convert(value, expr->type, as);
 }
 
 llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
     const Type* type = operand->type;
+    // The runtime copies `none` as `none`, so a heap optional copies like its value type.
+    const Type* base = type->is(TypeKind::Optional) ? type->elem : type;
     llvm::Value* result;
-    if (type->is(TypeKind::String)) {
+    if (!isCounted(type)) {
+        result = emitExpr(operand); // a number, or an optional one: copying is the value
+    } else if (base->is(TypeKind::String)) {
         result = emitMovable(operand, nullptr, false); // immutable: sharing it is a copy
-    } else if (type->is(TypeKind::Interface)) {        // copy the object; the itable stays right for it
+    } else if (base->is(TypeKind::Interface)) {        // copy the object; the itable stays right for it
         llvm::Value* pair = emitExpr(operand);
         llvm::Value* obj =
             builder_.CreateCall(runtime(Runtime::DeepCopy), {builder_.CreateExtractValue(pair, 0)}, "copy");
         result = builder_.CreateInsertValue(pair, obj, 0);
-    } else if (type->is(TypeKind::List) || type->isMapOrSet() || type->is(TypeKind::Class)) {
+    } else if (base->is(TypeKind::List) || base->isMapOrSet() || base->is(TypeKind::Class)) {
         auto* name = dyn_cast<NameExpr>(operand);
         if (producesOwned(operand) || (name && movable(name, false))) {
             // Nothing else may see it: hand it over unless the runtime finds it shared.
@@ -214,26 +232,34 @@ llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
         } else {
             result = builder_.CreateCall(runtime(Runtime::DeepCopy), {emitExpr(operand)}, "copy");
         }
-    } else { // a view: copy its elements into a new list
+    } else if (type->is(TypeKind::Optional)) { // a view that might be `none`: a list that might be
         llvm::Value* view = emitExpr(operand);
-        sequence(view, type, location(operand->span)); // it must still fit its list
-        llvm::Value* list =
-            builder_.CreateCall(runtime(Runtime::ListCopyRange),
-                                {builder_.CreateExtractValue(view, 0), builder_.CreateExtractValue(view, 1),
-                                 builder_.CreateExtractValue(view, 2)},
-                                "copy");
-        result = list;
-        const Type* elem = type->elem;
-        if (isCounted(elem) && !elem->is(TypeKind::String)) { // nested lists: copy them too
-            result = builder_.CreateCall(runtime(Runtime::DeepCopy), {list}, "copy");
-            emitRelease(list, type);
-        }
+        result = mapSome(view, type, builder_.getPtrTy(), [&](llvm::Value* v) { return copyView(v, base, operand); });
+        return convert(result, checker_.types().optional(checker_.types().list(base->elem)), as);
+    } else { // a view: copy its elements into a new list
+        result = copyView(emitExpr(operand), type, operand);
     }
-    if (as && as->is(TypeKind::View) && type->is(TypeKind::List)) result = listToView(result);
     return convert(result, type, as);
 }
 
+llvm::Value* IRGen::copyView(llvm::Value* view, const Type* type, Expr* operand) {
+    sequence(view, type, location(operand->span)); // it must still fit its list
+    llvm::Value* list = builder_.CreateCall(runtime(Runtime::ListCopyRange),
+                                            {builder_.CreateExtractValue(view, 0), builder_.CreateExtractValue(view, 1),
+                                             builder_.CreateExtractValue(view, 2)},
+                                            "copy");
+    const Type* elem = type->elem;
+    if (!isCounted(elem) || elem->is(TypeKind::String)) return list;
+    llvm::Value* deep = builder_.CreateCall(runtime(Runtime::DeepCopy), {list}, "copy"); // nested lists too
+    emitRelease(list, type);
+    return deep;
+}
+
 llvm::Value* IRGen::emitFreeze(llvm::Value* value, const Type* type) {
+    if (type->is(TypeKind::Optional)) { // the runtime leaves `none` alone
+        if (!isCounted(type)) return value;
+        type = type->elem;
+    }
     if (type->is(TypeKind::Interface)) {
         llvm::Value* obj = builder_.CreateCall(runtime(Runtime::Freeze), {builder_.CreateExtractValue(value, 0)});
         return builder_.CreateInsertValue(value, obj, 0, "frozen");

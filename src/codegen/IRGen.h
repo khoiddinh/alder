@@ -241,6 +241,7 @@ private:
     void emitForEach(ForStmt* stmt);
     void emitMatch(MatchStmt* stmt);
     void emitMatchString(MatchStmt* stmt, llvm::Value* subject);
+    void emitMatchOptional(MatchStmt* stmt, llvm::Value* subject);
     void emitReturn(ReturnStmt* stmt);
     /// A condition (or `match` subject) as its own full expression, finished before branching.
     llvm::Value* emitCondition(Expr* cond);
@@ -325,8 +326,23 @@ private:
     llvm::Constant* itable(const Symbol* cls, const Symbol* iface);
     llvm::Function* virtualThunk(const Symbol* cls, FuncDecl* fn);
     llvm::Value* toInterface(llvm::Value* obj, const Symbol* cls, const Symbol* iface);
-    /// The implicit conversions of a value stored as `to`: a class to an interface it implements.
+    /// The implicit conversions of a value stored as `to`: a list to a view, a class to an
+    /// interface it implements, and a value (or `none`) to an optional.
     llvm::Value* convert(llvm::Value* value, const Type* from, const Type* to);
+    /// Whether `convert` changes the value's type.
+    static bool converts(const Type* from, const Type* to);
+
+    // ---- optionals (IRGenOptionals.cpp) ----
+    /// Whether this optional type is its value's own type, with null for `none`.
+    static bool isNullable(const Type* optional);
+    llvm::Value* isSome(llvm::Value* value, const Type* optional);
+    /// The value inside an optional that isn't `none`.
+    llvm::Value* unwrap(llvm::Value* value, const Type* optional);
+    llvm::Value* wrapSome(llvm::Value* value, const Type* optional);
+    /// `someFn` of the value if there is one, else zero (null) of `resultType`.
+    llvm::Value* mapSome(llvm::Value* value, const Type* optional, llvm::Type* resultType,
+                         const std::function<llvm::Value*(llvm::Value*)>& someFn);
+    llvm::Value* convertOptional(llvm::Value* value, const Type* from, const Type* to);
     llvm::Constant* interfaceTypeInfo(const Type* iface);
 
     // ---- strings, lists and views (IRGenHeap.cpp) ----
@@ -354,6 +370,8 @@ private:
     void emitExtend(llvm::Value* list, llvm::Value* source, const Type* sourceType, SourceSpan at);
     llvm::Value* emitConcat(llvm::Value* lhs, llvm::Value* rhs, const Type* type);
     llvm::Value* listToView(llvm::Value* list);
+    /// A new list (+1) with a view's elements (nested lists copied too).
+    llvm::Value* copyView(llvm::Value* view, const Type* type, Expr* operand);
     llvm::Value* toIndex(llvm::Value* value, const Type* type);
     /// Python's slice rules: missing bounds default to the ends, negative bounds count from the
     /// end, and both are clamped, so a slice is never out of range. Returns {start, count}.
@@ -489,6 +507,7 @@ private:
     llvm::Function* globalInit_ = nullptr;
     std::unordered_set<std::string> reportedUnsupported_;
     llvm::Function* retainFn_ = nullptr;
+    llvm::Function* retainMaybeFn_ = nullptr;
     llvm::Function* releaseFn_ = nullptr;
 };
 

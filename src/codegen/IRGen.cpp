@@ -43,8 +43,8 @@ std::optional<Planned> plannedFor(const Type* type) {
     case TypeKind::View:
     case TypeKind::Set: return plannedFor(type->elem);
     case TypeKind::Map: return plannedFor(type->key) ? plannedFor(type->key) : plannedFor(type->elem);
-    case TypeKind::None:
-    case TypeKind::Optional: return Planned{"optionals", "§11"};
+    case TypeKind::None: return std::nullopt;
+    case TypeKind::Optional: return plannedFor(type->elem);
     case TypeKind::Class:
         if (type->isStruct()) return Planned{"structs", "§13"};
         if (isErrorClass(type->decl)) return Planned{"errors (`raise`, `try`)", "§12"};
@@ -293,7 +293,7 @@ bool IRGen::supportedExpr(Expr* expr) {
     case NodeKind::FloatLiteral:
     case NodeKind::BoolLiteral:
     case NodeKind::StringLiteral: return supportedType(expr->type, expr->span);
-    case NodeKind::NoneLiteral: return unsupported(expr->span, "optionals", "§11");
+    case NodeKind::NoneLiteral: return true;
     case NodeKind::ListLiteral: {
         bool ok = supportedType(expr->type, expr->span);
         for (Expr* e : cast<ListLiteralExpr>(expr)->elements) ok &= supportedExpr(e);
@@ -490,6 +490,9 @@ llvm::Type* IRGen::lower(const Type* type) {
     case TypeKind::Class: return builder_.getPtrTy();
     case TypeKind::View: return viewTy_;
     case TypeKind::Interface: return interfaceTy_;
+    case TypeKind::Optional: // see IRGenOptionals.cpp
+        if (isNullable(type)) return lower(type->elem);
+        return llvm::StructType::get(context_, {builder_.getInt1Ty(), lower(type->elem)});
     default: llvm_unreachable("type rejected by checkSupported");
     }
 }
@@ -932,9 +935,13 @@ void IRGen::emitForEach(ForStmt* stmt) {
 
 void IRGen::emitMatch(MatchStmt* stmt) {
     const Type* type = stmt->subject->type;
-    if (type->is(TypeKind::String)) {
+    if (type->is(TypeKind::String) || type->is(TypeKind::Optional)) {
         pushScope(); // holds the subject while the cases run
-        emitMatchString(stmt, emitHeld(stmt->subject, "match.subject"));
+        llvm::Value* subject = emitHeld(stmt->subject, "match.subject");
+        if (type->is(TypeKind::String))
+            emitMatchString(stmt, subject);
+        else
+            emitMatchOptional(stmt, subject);
         popScope();
         return;
     }

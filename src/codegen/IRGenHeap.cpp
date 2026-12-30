@@ -66,6 +66,7 @@ llvm::Constant* IRGen::elementTypeInfo(const Type* elem) {
     if (elem->is(TypeKind::View)) return viewTypeInfo(elem); // the runtime only needs to know it holds a list
     if (elem->is(TypeKind::Class) && !elem->isStruct()) return layoutOf(elem->decl).info;
     if (elem->is(TypeKind::Interface)) return interfaceTypeInfo(elem);
+    if (elem->is(TypeKind::Optional) && isNullable(elem)) return elementTypeInfo(elem->elem); // null is `none`
     return llvm::ConstantPointerNull::get(builder_.getPtrTy());
 }
 

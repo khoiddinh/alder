@@ -212,11 +212,16 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
   - *Note:* Alder / C++ 1.85×, Python / Alder 7×. Until optionals (§11) the Alder version uses an interface with `Leaf` and `Branch` classes (C++ and Python test for null children); worth rewriting with `Node?` children in §11.
 
 ## §11. Optionals & `match` on optionals
-- [ ] `T?` types: nullable pointer for heap `T`, `{i1, T}` for scalars; `none`
-- [ ] Direct use of `T?` is an error pointing to `match`
-- [ ] `match` with `case none` / `case name`; exhaustiveness
-- [ ] Tests: errors (using `T?` as `T`, non-exhaustive); run tests (linked list, recursive length, `int?`); `--rc-stats` balanced
-- [ ] Rewrite `bench/binary_trees.adr` with `Node?` children, like the C++ and Python versions (it uses `Leaf`/`Branch` classes until then), and note the change in `bench/RESULTS.md`
+- [x] `T?` types: nullable pointer for heap `T`, `{i1, T}` for scalars; `none`
+  - *Note:* `src/codegen/IRGenOptionals.cpp`. A `T?` of a counted `T` is `T` itself with null for `none` (interface values and views: a null object or list); anything else is `{i1, T}`, `none` all zeros. `T??` is `T?`. The runtime treats a null reference as `none` in retain, release, deep copy, uniqueness and freeze, so lists, map values and fields of heap optionals need nothing else; codegen retains a heap optional through `alder.retain.optional` (a null check, inlined). Conversions (`T` and `none` to `T?`, `Dog?` to `Named?`, list to view, class to interface) all go through `convert`. `print` shows `none`; lists and maps of optionals compare equal with `none` equal only to `none`. `m.get(k)` without a default returns `V?`. `copy` of a `view[T]?` gives a `list[T]?`.
+- [x] Direct use of `T?` is an error pointing to `match`
+  - *Note:* the errors were in sema since §5; §11 adds the hint to arithmetic, unary `-` and string `+` (`a` might be `none`…), which suggested `str(...)` before. `types/optionals.adr` shows every case.
+- [x] `match` with `case none` / `case name`; exhaustiveness
+  - *Note:* exhaustiveness was checked from §5. Codegen holds the subject like a string `match`, then branches once: the first `case none:` or `_` takes `none`, the first binding or `_` the value. A binding owns its value (retained), like a loop variable; borrowing both is a §23 item.
+- [x] Tests: errors (using `T?` as `T`, non-exhaustive); run tests (linked list, recursive length, `int?`); `--rc-stats` balanced
+  - *Note:* `types/optionals.adr`, `run/optionals.adr` (linked list, recursive length, `int?`, `get(k)`, view copies), `run/rc/optionals.adr` (a tree, interfaces, upcasts, `ref`, globals, maps, copies, `final`: 26 allocated, 26 freed), `codegen/optionals.adr`. All pass under ASan and match at -O2. `codegen/unsupported.adr` now uses raw pointers for its nested-type case.
+- [x] Rewrite `bench/binary_trees.adr` with `Node?` children, like the C++ and Python versions (it uses `Leaf`/`Branch` classes until then), and note the change in `bench/RESULTS.md`
+  - *Note:* 1.82× C++ (1.85× before): direct calls instead of interface calls, but each `case` binding counts its node.
 
 ## §12. Errors
 - [ ] Std-side `Error` base class (`message`, `__str__`) defined in the temporary prelude, plus `ValueError`, `IOError` (moves to std in §19)
@@ -320,7 +325,7 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
 
 ## §23. Performance passes & attributes
 - [ ] Escape analysis → stack allocation of non-escaping class instances and lists (reuses the §18/§20 escape analysis)
-- [ ] RC optimiser: hand over (no count) on last use; remove matching retain/release pairs; borrowed loop variables
+- [ ] RC optimiser: hand over (no count) on last use; remove matching retain/release pairs; borrowed loop variables and `match` bindings (both retain now, even when the list or subject outlives them; see `codegen/optionals.adr`)
 - [ ] Whole-program devirtualisation: methods without overrides are called directly; class-hierarchy analysis for interface calls with one implementer
 - [ ] Bounds-check elimination for provably in-range indexes (`for i in range(len(xs))`)
 - [ ] Type-specialised maps and sets: hashing, probing and key comparison generated inline per key type, like list element access (§8b calls the runtime, which switches on the key kind); cached string hashes

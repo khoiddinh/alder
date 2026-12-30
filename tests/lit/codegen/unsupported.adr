@@ -8,10 +8,10 @@ struct Point:
 # CHECK: unsupported.adr:[[@LINE-2]]:8: error: structs can't be compiled yet
 # CHECK: note: code generation for this is planned in §13 of plan.md
 
-fn first(xs: list[int?]) -> void:
+fn first(xs: list[ptr[int]]) -> void:
     pass
-# CHECK: unsupported.adr:[[@LINE-2]]:10: error: optionals can't be compiled yet
-# CHECK: note: code generation for this is planned in §11 of plan.md
+# CHECK: unsupported.adr:[[@LINE-2]]:10: error: raw pointers can't be compiled yet
+# CHECK: note: code generation for this is planned in §18 of plan.md
 
 fn main() -> void:
     n = int("42")

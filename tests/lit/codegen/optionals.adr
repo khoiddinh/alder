@@ -1,0 +1,40 @@
+# A heap optional is its value's own pointer, with null for `none`; retaining it checks for
+# null first (releasing always does). A number optional is `{i1, T}`, with `none` all zeros.
+# `match` branches on null or the flag.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
+
+class Node:
+    value: int = 0
+    next: Node? = none
+
+fn length(n: Node?) -> int:
+    match n:
+        case none:
+            return 0
+        case node:
+            return 1 + length(node.next)
+
+fn half(x: int) -> int?:
+    if x % 2 == 0:
+        return x / 2
+    return none
+
+fn main() -> void:
+    print(length(Node()), half(3))
+
+# CHECK:      define internal i64 @alder.length(ptr %n) {
+# CHECK:        %some = icmp ne ptr %n1, null
+# CHECK-NEXT:   br i1 %some, label %match.some, label %match.none
+# Reading `node.next` (a `Node?`) retains it only if it isn't `none`.
+# CHECK:        %next = load ptr, ptr %next.addr
+# CHECK-NEXT:   icmp eq ptr %next, null
+# CHECK:      match.none:
+# CHECK-NEXT:   ret i64 0
+
+# CHECK:      define internal { i1, i64 } @alder.half(i64 %x) {
+# CHECK:        %some = insertvalue { i1, i64 } { i1 true, i64 poison }, i64 %div, 1
+# CHECK-NEXT:   ret { i1, i64 } %some
+# CHECK:        ret { i1, i64 } zeroinitializer

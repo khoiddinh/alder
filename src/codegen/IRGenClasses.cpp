@@ -360,9 +360,17 @@ llvm::Value* IRGen::toInterface(llvm::Value* obj, const Symbol* cls, const Symbo
     return builder_.CreateInsertValue(pair, itable(cls, iface), 1, "as." + iface->name);
 }
 
+bool IRGen::converts(const Type* from, const Type* to) {
+    if (!to || from == to) return false;
+    return to->is(TypeKind::Optional) || (to->is(TypeKind::View) && from->is(TypeKind::List)) ||
+           (to->is(TypeKind::Interface) && from->is(TypeKind::Class));
+}
+
 llvm::Value* IRGen::convert(llvm::Value* value, const Type* from, const Type* to) {
-    if (to && to->is(TypeKind::Interface) && from->is(TypeKind::Class)) return toInterface(value, from->decl, to->decl);
-    return value;
+    if (!converts(from, to)) return value;
+    if (to->is(TypeKind::Optional)) return convertOptional(value, from, to);
+    if (to->is(TypeKind::View)) return listToView(value);
+    return toInterface(value, from->decl, to->decl);
 }
 
 llvm::Constant* IRGen::interfaceTypeInfo(const Type* iface) {

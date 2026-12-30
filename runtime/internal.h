@@ -18,7 +18,9 @@ void rt_count_free(void);
 
 enum { RT_SLOW_FLAGS = ALDER_OBJ_SHARED | ALDER_OBJ_IMMORTAL };
 
+// A null reference is `none` (an optional, §11): counting, copying and freezing skip it.
 static inline void rt_retain(AlderObject* obj) {
+    if (!obj) return;
     if (obj->flags & RT_SLOW_FLAGS)
         alder_retain_slow(obj);
     else

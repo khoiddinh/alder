@@ -1,0 +1,139 @@
+# Counting through optionals: `none` is a null reference, skipped when retaining, releasing,
+# copying and freezing; fields, globals, map values, list elements and `ref` parameters of
+# heap optionals are released with everything else. Also: a binary tree with optional
+# children, optional interfaces from optional classes, and every kind of `match` case.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+interface Named:
+    fn name(final self) -> string
+
+class Animal{Named}:
+    fn name(final self) -> string:
+        return "animal"
+
+class Dog(Animal):
+    friend: Dog? = none
+    fn name(final self) -> string:
+        return "dog"
+
+class Tree:
+    value: int
+    left: Tree?
+    right: Tree?
+    fn __init__(self, value: int) -> void:
+        self.value = value
+        self.left = none
+        self.right = none
+
+    fn insert(self, v: int) -> void:
+        if v < self.value:
+            match self.left:
+                case none:
+                    self.left = Tree(v)
+                case l:
+                    l.insert(v)
+        else:
+            match self.right:
+                case none:
+                    self.right = Tree(v)
+                case r:
+                    r.insert(v)
+
+fn walk(t: Tree?, out: list[int]) -> void:
+    match t:
+        case none:
+            return
+        case n:
+            walk(n.left, out)
+            out.append(n.value)
+            walk(n.right, out)
+
+best: int? = none
+label: string? = "start"
+
+fn describe(n: Named?) -> string:
+    match n:
+        case none:
+            return "nobody"
+        case x:
+            return x.name()
+
+fn first_big(xs: view[float], limit: float) -> float?:
+    for x in xs:
+        if x > limit:
+            return x
+    return none
+
+fn bump(ref x: int?) -> void:
+    match x:
+        case none:
+            x = 1
+        case v:
+            x = v + 1
+
+fn make() -> Dog?:
+    return Dog()
+
+fn main() -> void:
+    t = Tree(50)
+    for v in [30, 70, 20, 40, 60, 80, 35]:
+        t.insert(v)
+    out: list[int] = []
+    walk(t, out)
+    print(out)
+    d = Dog()
+    d.friend = Dog()
+    a: Animal? = d
+    n: Named? = d.friend
+    print(describe(a), describe(n), describe(none), describe(Animal()))
+    nn: Named? = make()
+    print(describe(nn))
+    print(first_big([1.0, 2.5, 4.0], 2.0), first_big([1.0], 2.0))
+    c: int? = none
+    bump(ref c)
+    bump(ref c)
+    print(c, best, label)
+    best = 7
+    label = none
+    print(best, label)
+    m: map[string, Dog?] = {"a": d, "b": none}
+    print(len(m), describe(m["a"]), describe(m["b"]), describe(m.get("zz")))
+    flags: list[bool?] = [true, none, false]
+    print(flags, flags == [true, none, false], flags == [true, false, false])
+    names: list[string?] = ["x", none]
+    names2 = copy(names)
+    names2[1] = "y"
+    print(names, names2)
+    final f = copy(d.friend)
+    match f:
+        case none:
+            print("no friend")
+        case _:
+            print("has friend")
+    match c:
+        case _:
+            print("anything")
+    match label:
+        case s:
+            print("label", s)
+        case none:
+            print("no label")
+    s = str(c) + str(label)
+    print(s)
+
+# CHECK:      [20, 30, 35, 40, 50, 60, 70, 80]
+# CHECK-NEXT: dog dog nobody animal
+# CHECK-NEXT: dog
+# CHECK-NEXT: 2.5 none
+# CHECK-NEXT: 2 none start
+# CHECK-NEXT: 7 none
+# CHECK-NEXT: 2 dog nobody nobody
+# CHECK-NEXT: [true, none, false] true false
+# CHECK-NEXT: ['x', none] ['x', 'y']
+# CHECK-NEXT: has friend
+# CHECK-NEXT: anything
+# CHECK-NEXT: no label
+# CHECK-NEXT: 2none
+# CHECK-NEXT: rc-stats: 26 allocated, 26 freed, 0 live

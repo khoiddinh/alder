@@ -168,22 +168,25 @@ llvm::Value* IRGen::emitMapMethod(CallExpr* call, MemberExpr* member) {
         return v;
     };
 
-    if (m == "get") { // get(k, default): the default is evaluated first, as in Python
+    if (m == "get") { // get(k, default): the default is evaluated first, as in Python; get(k): `none`
+        const Type* result = call->type;
         llvm::Value* k = keyArg(0);
-        llvm::Value* fallback = emitExpr(arg(1));
+        llvm::Value* fallback =
+            call->args.size() > 1 ? emitExprAs(arg(1), result) : llvm::Constant::getNullValue(lower(result));
         llvm::Value* slot = builder_.CreateCall(runtime(Runtime::MapFind), {self, k}, "slot");
         llvm::BasicBlock* start = builder_.GetInsertBlock();
         llvm::BasicBlock* found = newBlock("get.found");
         llvm::BasicBlock* end = newBlock("get.end");
         builder_.CreateCondBr(builder_.CreateIsNotNull(slot), found, end);
         enter(found);
-        llvm::Value* stored = builder_.CreateLoad(lower(type->elem), slot);
+        llvm::Value* stored = convert(builder_.CreateLoad(lower(type->elem), slot), type->elem, result);
+        llvm::BasicBlock* foundEnd = builder_.GetInsertBlock();
         builder_.CreateBr(end);
         enter(end);
-        llvm::PHINode* value = builder_.CreatePHI(lower(type->elem), 2, "get");
+        llvm::PHINode* value = builder_.CreatePHI(lower(result), 2, "get");
         value->addIncoming(fallback, start);
-        value->addIncoming(stored, found);
-        if (isCounted(type->elem)) emitRetain(value, type->elem);
+        value->addIncoming(stored, foundEnd);
+        if (isCounted(result)) emitRetain(value, result);
         return value;
     }
     if (m == "pop") { // the value moves out to the caller
