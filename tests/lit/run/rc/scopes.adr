@@ -1,0 +1,59 @@
+# Every object is freed by the time the program ends: at the end of its block, on `break`,
+# `continue` and `return`, when a variable is replaced, and when the list holding it goes.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+totals: list[int] = []
+
+fn find(words: list[string], target: string) -> int:
+    rest = words[1:]
+    for i, w in enumerate(rest):
+        label = "at " + str(i)
+        if w == target:
+            return i
+    return -1
+
+fn make_grid() -> list[list[int]]:
+    grid: list[list[int]] = []
+    for i in range(4):
+        row = [i, i * 10]
+        if i == 1:
+            continue
+        grid.append(row)
+        if i == 2:
+            break
+    return grid
+
+fn keep(xs: list[string]) -> list[string]:
+    xs = xs + ["!"] # a parameter that's assigned gets a count of its own
+    return xs
+
+fn main() -> void:
+    print(find(["a", "b", "c"], "c"), find(["a"], "z"))
+    # CHECK: 1 -1
+    print(make_grid())
+    # CHECK-NEXT: {{\[\[0, 0\], \[2, 20\]\]}}
+    s = "x"
+    for i in range(3):
+        s = s + str(i) # each old string is freed when replaced
+    print(s, keep(["k"]))
+    # CHECK-NEXT: x012 ['k', '!']
+    words = ["b", "a"]
+    while len(words) > 0:
+        w = words.pop()
+        if w == "a":
+            break
+    totals.append(len(words))
+    match s:
+        case "x":
+            print("no")
+        case other:
+            print("match", other)
+    # CHECK-NEXT: match x012
+    xs = [1]
+    xs += xs
+    xs = xs
+    print(xs, "a" < s < "zz", min(["q", "p"]), str(s))
+    # CHECK-NEXT: [1, 1] true p x012
+# CHECK-NEXT: rc-stats: {{[0-9]+}} allocated, {{[0-9]+}} freed, 0 live

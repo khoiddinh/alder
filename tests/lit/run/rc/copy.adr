@@ -1,0 +1,33 @@
+# `copy` is deep and preserves sharing, and copies only when the original is still used:
+# a temporary or a variable's last use is handed over instead.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+fn total(copy xs: list[int]) -> int:
+    xs.append(1)
+    t = 0
+    for x in xs:
+        t += x
+    return t
+
+fn main() -> void:
+    row = [1]
+    shared = [row, row]
+    dup = copy(shared)
+    dup[0].append(2)
+    print(shared, dup)
+    # The two slots of `dup` share one copied row, like the original.
+    # CHECK: {{\[\[1\], \[1\]\] \[\[1, 2\], \[1, 2\]\]}}
+
+    nums = [1, 2, 3]
+    print(total(nums), nums)
+    # CHECK-NEXT: 7 [1, 2, 3]
+    print(total(nums))
+    print(total([4]))
+    # CHECK-NEXT: 7
+    # CHECK-NEXT: 5
+# Allocations: row, shared, the two lists of `dup`, nums, one copy of nums for the first call
+# (nums is used again after it), and the literal [4]: 7. The last use of nums and the literal
+# are handed over to `total` without copying.
+# CHECK-NEXT: rc-stats: 7 allocated, 7 freed, 0 live

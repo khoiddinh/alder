@@ -1,0 +1,432 @@
+// Reference counting: who owns each counted value, and when it's released.
+//
+// Strings, lists and views are counted (a view counts its list). The rules:
+//
+// - Every place that keeps a value owns one count: a variable, a list element, a global, a
+//   value being returned. Storing retains (or moves) the value; replacing releases the old one.
+// - Expressions give either an owned value (a call's result, a new list, an element read
+//   from a list) or a borrowed one (a variable's value, a literal). See `producesOwned`.
+// - Owned values a statement only uses (`print(f())`, `g(xs[0])`) are its temporaries, released
+//   once the full expression is done (`FullExpr`).
+// - Parameters are borrowed: the caller keeps the argument alive. To make that safe, the
+//   caller borrows without retaining only variables nothing can replace during the call: its
+//   own locals, unless they're passed as `ref`. Globals, `ref` parameters and elements are
+//   retained for the call's duration.
+// - Each block owns the variables declared in it, released when the block is left: at its
+//   end, or by `break`, `continue` or `return`.
+// - A variable's last use can move its value instead of retaining it (`copy`, `final`,
+//   `return`); the variable is set to null, and releasing null does nothing.
+#include "codegen/IRGen.h"
+
+#include <llvm/IR/Constants.h>
+#include <llvm/Support/Casting.h>
+#include <llvm/Support/ErrorHandling.h>
+
+using llvm::cast;
+using llvm::dyn_cast;
+using llvm::isa;
+
+namespace alder {
+
+namespace {
+
+constexpr uint32_t kObjShared = 2, kObjImmortal = 8; // ALDER_OBJ_* in runtime/alder_rt.h
+constexpr unsigned kHeaderFlags = 4;                 // field number in alder.header
+
+} // namespace
+
+// ============================================================================
+// Retain and release
+// ============================================================================
+
+bool IRGen::isCounted(const Type* type) {
+    return type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View);
+}
+
+llvm::Function* IRGen::refCountFunction(bool retain) {
+    llvm::Function*& cached = retain ? retainFn_ : releaseFn_;
+    if (cached) return cached;
+    // The common case inline: a plain object's count goes up or down by one. Shared objects
+    // (atomic counts) and objects whose count reaches zero go to the runtime.
+    auto* type = llvm::FunctionType::get(builder_.getVoidTy(), {builder_.getPtrTy()}, false);
+    cached = helperFunction(retain ? "alder.retain" : "alder.release", type, [&](llvm::Function* f) {
+        f->addFnAttr(llvm::Attribute::AlwaysInline);
+        llvm::Value* obj = f->getArg(0);
+        llvm::Type* i64 = builder_.getInt64Ty();
+        if (!retain) { // releasing a moved-from variable does nothing
+            llvm::BasicBlock* live = newBlock("live");
+            llvm::BasicBlock* done = newBlock("null");
+            builder_.CreateCondBr(builder_.CreateIsNull(obj), done, live);
+            enter(done);
+            builder_.CreateRetVoid();
+            enter(live);
+        }
+        llvm::Value* flags =
+            builder_.CreateLoad(builder_.getInt32Ty(), builder_.CreateStructGEP(headerTy_, obj, kHeaderFlags));
+        // Immortal objects (literals, constants) are never counted. Checked on its own, so
+        // the optimiser removes the counting entirely when it can see the object.
+        llvm::BasicBlock* immortal = newBlock("immortal");
+        llvm::BasicBlock* counted = newBlock("counted");
+        builder_.CreateCondBr(builder_.CreateICmpNE(builder_.CreateAnd(flags, kObjImmortal), builder_.getInt32(0)),
+                              immortal, counted);
+        enter(immortal);
+        builder_.CreateRetVoid();
+        enter(counted);
+        llvm::Value* slow = builder_.CreateICmpNE(builder_.CreateAnd(flags, kObjShared), builder_.getInt32(0));
+        llvm::BasicBlock* slowBlock = newBlock("slow");
+        llvm::BasicBlock* fast = newBlock("fast");
+        builder_.CreateCondBr(slow, slowBlock, fast);
+        enter(slowBlock);
+        builder_.CreateCall(runtime(retain ? Runtime::RetainSlow : Runtime::ReleaseSlow), {obj});
+        builder_.CreateRetVoid();
+        enter(fast);
+        llvm::Value* rc = builder_.CreateLoad(i64, obj, "rc");
+        llvm::Value* next =
+            retain ? builder_.CreateAdd(rc, builder_.getInt64(1)) : builder_.CreateSub(rc, builder_.getInt64(1));
+        builder_.CreateStore(next, obj);
+        if (retain) {
+            builder_.CreateRetVoid();
+            return;
+        }
+        llvm::BasicBlock* dead = newBlock("free");
+        llvm::BasicBlock* alive = newBlock("alive");
+        builder_.CreateCondBr(builder_.CreateICmpEQ(next, builder_.getInt64(0)), dead, alive);
+        enter(dead);
+        builder_.CreateCall(runtime(Runtime::Free), {obj});
+        builder_.CreateRetVoid();
+        enter(alive);
+        builder_.CreateRetVoid();
+    });
+    return cached;
+}
+
+void IRGen::emitRetain(llvm::Value* value, const Type* type) {
+    if (type->is(TypeKind::View)) value = builder_.CreateExtractValue(value, 0);
+    builder_.CreateCall(refCountFunction(true), {value});
+}
+
+void IRGen::emitRelease(llvm::Value* value, const Type* type) {
+    if (type->is(TypeKind::View)) value = builder_.CreateExtractValue(value, 0);
+    builder_.CreateCall(refCountFunction(false), {value});
+}
+
+void IRGen::storeValue(llvm::Value* value, llvm::Value* address, const Type* type) {
+    if (!isCounted(type)) {
+        builder_.CreateStore(value, address);
+        return;
+    }
+    llvm::Value* old = builder_.CreateLoad(lower(type), address, "old");
+    builder_.CreateStore(value, address);
+    emitRelease(old, type);
+}
+
+// ============================================================================
+// Owned and borrowed values
+// ============================================================================
+
+bool IRGen::producesOwned(const Expr* expr) {
+    return isCounted(expr->type) && !isa<StringLiteralExpr>(expr) && !isa<NameExpr>(expr);
+}
+
+bool IRGen::stable(const NameExpr* name, bool acrossStatements) {
+    const Symbol* sym = name->symbol;
+    if (sym->storage == Storage::Const) return true; // static data, never released
+    if (sym->kind == SymbolKind::Global) return false;
+    if (sym->kind == SymbolKind::Param && sym->paramMode == ParamMode::Ref) return false;
+    const Lifetimes& lt = fn_->lifetimes;
+    if (lt.refPassed.count(sym)) return false; // a call could replace it
+    return !acrossStatements || !lt.reassigned.count(sym);
+}
+
+bool IRGen::movable(const NameExpr* name, bool returning) {
+    const Symbol* sym = name->symbol;
+    if (!fn_->owned.count(sym) || fn_->lifetimes.refPassed.count(sym)) return false;
+    return returning || fn_->lifetimes.lastUses.count(name);
+}
+
+void IRGen::addTemp(llvm::Value* value, const Type* type) {
+    if (!fn_->temps) llvm_unreachable("a counted temporary outside a full expression");
+    fn_->temps->push_back({value, type});
+}
+
+llvm::Value* IRGen::emitExpr(Expr* expr) { return emitExprAs(expr, expr->type); }
+
+llvm::Value* IRGen::emitExprAs(Expr* expr, const Type* target) {
+    llvm::Value* value = emitRaw(expr);
+    const Type* type = expr->type;
+    if (target && target->is(TypeKind::View) && type->is(TypeKind::List)) {
+        value = listToView(value);
+        type = target;
+    }
+    if (!isCounted(type)) return value;
+    if (producesOwned(expr)) {
+        addTemp(value, type);
+    } else if (auto* name = dyn_cast<NameExpr>(expr); name && !stable(name, false)) {
+        emitRetain(value, type); // keep it alive even if something replaces the variable
+        addTemp(value, type);
+    }
+    return value;
+}
+
+llvm::Value* IRGen::emitOwned(Expr* expr, const Type* as) {
+    llvm::Value* value = emitRaw(expr);
+    const Type* type = expr->type;
+    if (as && as->is(TypeKind::View) && type->is(TypeKind::List)) {
+        value = listToView(value);
+        type = as;
+    }
+    if (isCounted(type) && !producesOwned(expr)) emitRetain(value, type);
+    return value;
+}
+
+llvm::Value* IRGen::emitMovable(Expr* expr, const Type* as, bool returning) {
+    auto* name = dyn_cast<NameExpr>(expr);
+    if (!name || !isCounted(expr->type) || !movable(name, returning)) return emitOwned(expr, as);
+    llvm::Value* slot = slotFor(name->symbol);
+    llvm::Type* type = lower(expr->type);
+    llvm::Value* value = builder_.CreateLoad(type, slot, name->name);
+    builder_.CreateStore(llvm::Constant::getNullValue(type), slot); // moved out
+    if (as && as->is(TypeKind::View) && expr->type->is(TypeKind::List)) value = listToView(value);
+    return value;
+}
+
+llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
+    const Type* type = operand->type;
+    llvm::Value* result;
+    if (type->is(TypeKind::String)) {
+        result = emitMovable(operand, nullptr, false); // immutable: sharing it is a copy
+    } else if (type->is(TypeKind::List)) {
+        auto* name = dyn_cast<NameExpr>(operand);
+        if (producesOwned(operand) || (name && movable(name, false))) {
+            // Nothing else may see it: hand it over unless the runtime finds it shared.
+            result = builder_.CreateCall(runtime(Runtime::TakeOrCopy), {emitMovable(operand, nullptr, false)}, "copy");
+        } else {
+            result = builder_.CreateCall(runtime(Runtime::DeepCopy), {emitExpr(operand)}, "copy");
+        }
+    } else { // a view: copy its elements into a new list
+        llvm::Value* view = emitExpr(operand);
+        sequence(view, type, location(operand->span)); // it must still fit its list
+        llvm::Value* list =
+            builder_.CreateCall(runtime(Runtime::ListCopyRange),
+                                {builder_.CreateExtractValue(view, 0), builder_.CreateExtractValue(view, 1),
+                                 builder_.CreateExtractValue(view, 2)},
+                                "copy");
+        result = list;
+        const Type* elem = type->elem;
+        if (isCounted(elem) && !elem->is(TypeKind::String)) { // nested lists: copy them too
+            result = builder_.CreateCall(runtime(Runtime::DeepCopy), {list}, "copy");
+            emitRelease(list, type);
+        }
+    }
+    if (as && as->is(TypeKind::View) && !type->is(TypeKind::String)) result = listToView(result);
+    return result;
+}
+
+llvm::Value* IRGen::emitFreeze(llvm::Value* value, const Type* type) {
+    if (!type->is(TypeKind::List)) return value; // strings can't change; a final view is read-only
+    return builder_.CreateCall(runtime(Runtime::Freeze), {value}, "frozen");
+}
+
+// ============================================================================
+// Full expressions and scopes
+// ============================================================================
+
+IRGen::FullExpr::FullExpr(IRGen& gen) : gen_(gen), outer_(gen.fn_->temps) { gen.fn_->temps = &temps_; }
+
+IRGen::FullExpr::~FullExpr() {
+    if (!finished_) finish();
+    gen_.fn_->temps = outer_;
+}
+
+void IRGen::FullExpr::finish() {
+    finished_ = true;
+    if (gen_.blockOpen())
+        for (auto it = temps_.rbegin(); it != temps_.rend(); ++it) gen_.emitRelease(it->value, it->type);
+    temps_.clear();
+}
+
+void IRGen::pushScope() { fn_->scopes.emplace_back(); }
+
+void IRGen::popScope() {
+    releaseScopes(fn_->scopes.size() - 1);
+    fn_->scopes.pop_back();
+}
+
+void IRGen::releaseScopes(size_t from) {
+    if (!blockOpen()) return;
+    for (size_t i = fn_->scopes.size(); i-- > from;) {
+        std::vector<Counted>& slots = fn_->scopes[i].slots;
+        for (auto it = slots.rbegin(); it != slots.rend(); ++it)
+            emitRelease(builder_.CreateLoad(lower(it->type), it->value), it->type);
+    }
+}
+
+void IRGen::initVariable(Symbol* sym, llvm::Value* value) {
+    llvm::Value* slot = slotFor(sym);
+    builder_.CreateStore(value, slot);
+    if (!isCounted(sym->type) || fn_->owned.count(sym)) return; // a loop variable: registered once
+    fn_->owned.insert(sym);
+    fn_->scopes.back().slots.push_back({slot, sym->type});
+}
+
+// ============================================================================
+// Lifetimes: which variables are replaced, passed as `ref`, and where each is last used
+// ============================================================================
+
+namespace {
+
+/// Walks a function body in evaluation order. A use is a variable's last if no use comes
+/// after it in the source and it isn't inside a loop the variable was declared outside of
+/// (the next iteration would read it again).
+class LifetimeWalker {
+public:
+    explicit LifetimeWalker(IRGen::Lifetimes& out) : out_(out) {}
+
+    void declare(const Symbol* sym) { declaredAt_[sym] = loops_; }
+
+    void finish() {
+        for (auto [sym, use] : last_) {
+            auto declared = declaredAt_.find(sym);
+            if (declared != declaredAt_.end() && loopsAt_[use] == declared->second) out_.lastUses.insert(use);
+        }
+    }
+
+    void block(BlockStmt* b) {
+        if (b)
+            for (Stmt* s : b->stmts) stmt(s);
+    }
+
+    void stmt(Stmt* s) {
+        switch (s->kind()) {
+        case NodeKind::Block: return block(cast<BlockStmt>(s));
+        case NodeKind::ExprStmt: return expr(cast<ExprStmt>(s)->expr);
+        case NodeKind::AssignStmt: {
+            auto* a = cast<AssignStmt>(s);
+            if (auto* name = dyn_cast<NameExpr>(a->target)) {
+                if (a->op) use(name); // `x += v` reads x first
+                expr(a->value);
+                if (a->declares)
+                    declare(a->declared);
+                else
+                    out_.reassigned.insert(name->symbol);
+            } else {
+                expr(a->target);
+                expr(a->value);
+            }
+            return;
+        }
+        case NodeKind::VarDeclStmt: {
+            auto* d = cast<VarDeclStmt>(s);
+            if (d->init) expr(d->init);
+            declare(d->symbol);
+            return;
+        }
+        case NodeKind::IfStmt: {
+            auto* i = cast<IfStmt>(s);
+            for (CondBlock& b : i->branches) {
+                expr(b.cond);
+                block(b.body);
+            }
+            return block(i->elseBody);
+        }
+        case NodeKind::WhileStmt: {
+            auto* w = cast<WhileStmt>(s);
+            ++loops_; // the condition runs every iteration
+            expr(w->cond);
+            block(w->body);
+            --loops_;
+            return;
+        }
+        case NodeKind::ForStmt: {
+            auto* f = cast<ForStmt>(s);
+            expr(f->iterable); // evaluated once, before the loop
+            ++loops_;
+            for (ForBinding& b : f->bindings) declare(b.symbol);
+            block(f->body);
+            --loops_;
+            return;
+        }
+        case NodeKind::ReturnStmt:
+            if (Expr* v = cast<ReturnStmt>(s)->value) expr(v);
+            return;
+        case NodeKind::MatchStmt: {
+            auto* m = cast<MatchStmt>(s);
+            expr(m->subject);
+            for (MatchCase& c : m->cases) {
+                if (auto* name = dyn_cast<NamePattern>(c.pattern); name && !name->isConstant) declare(name->symbol);
+                block(c.body);
+            }
+            return;
+        }
+        case NodeKind::AssertStmt: {
+            auto* a = cast<AssertStmt>(s);
+            expr(a->cond);
+            if (a->message) expr(a->message);
+            return;
+        }
+        default: return; // nothing else reaches code generation
+        }
+    }
+
+    void expr(Expr* e) {
+        switch (e->kind()) {
+        case NodeKind::Name: return use(cast<NameExpr>(e));
+        case NodeKind::ListLiteral:
+            for (Expr* x : cast<ListLiteralExpr>(e)->elements) expr(x);
+            return;
+        case NodeKind::Unary: return expr(cast<UnaryExpr>(e)->operand);
+        case NodeKind::Binary: expr(cast<BinaryExpr>(e)->lhs); return expr(cast<BinaryExpr>(e)->rhs);
+        case NodeKind::CompareChain:
+            for (Expr* x : cast<CompareChainExpr>(e)->operands) expr(x);
+            return;
+        case NodeKind::Call: {
+            auto* call = cast<CallExpr>(e);
+            if (auto* member = dyn_cast<MemberExpr>(call->callee)) expr(member->base);
+            for (CallArg& a : call->args) {
+                if (auto* name = dyn_cast<NameExpr>(a.value); name && a.isRef) out_.refPassed.insert(name->symbol);
+                expr(a.value);
+            }
+            return;
+        }
+        case NodeKind::Index:
+            expr(cast<IndexExpr>(e)->base);
+            for (Expr* x : cast<IndexExpr>(e)->indices) expr(x);
+            return;
+        case NodeKind::Slice: {
+            auto* slice = cast<SliceExpr>(e);
+            expr(slice->base);
+            if (slice->start) expr(slice->start);
+            if (slice->stop) expr(slice->stop);
+            return;
+        }
+        case NodeKind::Member: return expr(cast<MemberExpr>(e)->base);
+        case NodeKind::Copy: return expr(cast<CopyExpr>(e)->operand);
+        default: return; // literals
+        }
+    }
+
+private:
+    void use(const NameExpr* name) {
+        last_[name->symbol] = name;
+        loopsAt_[name] = loops_;
+    }
+
+    IRGen::Lifetimes& out_;
+    size_t loops_ = 0;
+    std::unordered_map<const Symbol*, const NameExpr*> last_;
+    std::unordered_map<const NameExpr*, size_t> loopsAt_;
+    std::unordered_map<const Symbol*, size_t> declaredAt_;
+};
+
+} // namespace
+
+IRGen::Lifetimes IRGen::analyzeLifetimes(FuncDecl* fn) {
+    Lifetimes result;
+    LifetimeWalker walker(result);
+    for (const Param& p : fn->params) walker.declare(p.symbol);
+    walker.block(fn->body);
+    walker.finish();
+    return result;
+}
+
+} // namespace alder

@@ -1,0 +1,37 @@
+# Arguments are borrowed, so a call must keep alive anything the callee could lose: a
+# global the callee replaces, or a variable another argument passes as `ref`.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+names: list[string] = ["ann", "bo"]
+first: string = "first"
+
+fn reset() -> void:
+    names = ["new"]
+    first = "other"
+
+fn show(xs: list[string], s: string) -> void:
+    reset()
+    print(xs, s)
+
+fn replace(ref a: list[int], b: list[int]) -> void:
+    a = [0]
+    print(b)
+
+fn main() -> void:
+    show(names, first)
+    # CHECK: ['ann', 'bo'] first
+    print(names, first)
+    # CHECK-NEXT: ['new'] other
+    a = [1, 2]
+    alias = a
+    replace(ref a, alias)
+    # CHECK-NEXT: [1, 2]
+    xs = [5, 6]
+    for x in xs:
+        xs = [100] # the loop keeps walking the list it started with
+        print(x)
+    # CHECK-NEXT: 5
+    # CHECK-NEXT: 6
+# CHECK-NEXT: rc-stats: {{[0-9]+}} allocated, {{[0-9]+}} freed, 0 live

@@ -1,0 +1,27 @@
+# A `final` variable's list is frozen in place when nothing else refers to it, and copied
+# first when something does, so changes through the other reference never show through.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+fn make() -> list[list[int]]:
+    return [[1], [2]]
+
+fn main() -> void:
+    nums = [1, 2, 3]
+    final snapshot = nums # nums is still used below: snapshot is a frozen copy
+    nums.append(4)
+    print(snapshot, nums)
+    # CHECK: [1, 2, 3] [1, 2, 3, 4]
+    final grid = make() # a fresh result: frozen in place
+    print(grid)
+    # CHECK-NEXT: {{\[\[1\], \[2\]\]}}
+    row = [9]
+    rows = [row]
+    final frozen = rows # rows isn't used again, but its row still is: copied
+    row.append(10)
+    print(frozen, row)
+    # CHECK-NEXT: {{\[\[9\]\] \[9, 10\]}}
+# Allocations: nums, its copy, make's three lists, row, rows, and the copy of rows and its
+# row: 9.
+# CHECK-NEXT: rc-stats: 9 allocated, 9 freed, 0 live
