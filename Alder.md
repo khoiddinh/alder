@@ -122,7 +122,7 @@ Literals take on whatever size the context expects (`pixels` above). Mixed-size 
 
 ## Variables and type inference
 
-*(planned, §4–5)*
+*(name rules implemented; type inference planned, §5)*
 
 Assigning to a new name **declares** it, and its type is inferred from the value:
 
@@ -142,9 +142,29 @@ ret: list[int] = []
 ratio: float = 1          # the literal 1 becomes a float
 ```
 
-A variable declared inside a block (`if`, `while`, `for`, …) exists only inside that block.
+A variable declared inside a block (`if`, `while`, `for`, …) exists only inside that block. To use a value after the block, assign the variable before it:
 
-The compiler **warns** when a variable is assigned but never read, which catches typos like `totl = total + 1` creating a new variable.
+```python
+if ready:
+    msg = "go"
+print(msg)                # error: `msg` is not defined
+                          #  note: `msg` was declared inside the `if` block, and only exists until that block ends
+
+msg = "wait"              # declare it first...
+if ready:
+    msg = "go"            # ...and this assigns it
+print(msg)
+```
+
+The compiler **warns** when a variable is assigned but never read, which catches typos like `totl = total + 1` creating a new variable (the warning suggests `total`). Names starting with `_` are exempt, and `_` on its own is a throwaway name that can be bound as often as you like but never read (`for _ in range(3):`).
+
+#### Scope rules in detail
+
+- **Globals** are top-level variables (`count = 0`, `final X = …`, `const K = …`). Functions can read and assign them directly; no `global` keyword is needed, since `count = count + 1` inside a function finds the existing global.
+- **Order:** functions, classes, interfaces, constants and globals can be used anywhere inside function bodies, regardless of where they appear in the file. A global's initial value may only use globals declared *above* it.
+- **New names:** explicit declarations (`x: int = 1`, `final x = …`, `const X = …`), parameters, and the variables bound by `for`, `except … as e`, `with x = …` and `case name:` always create a new variable. Reusing the name of a variable from the same function is an error (no accidental shadowing). Shadowing a *global* with an explicit declaration is allowed.
+- **Builtins:** naming a variable after a builtin function (`max = 0`) is allowed with a warning, and that builtin can't be called in that scope. Functions, classes and types can't be assigned to.
+- **`case name:`** binds a new variable, unless `name` is a `const`, in which case the case compares against it.
 
 > **Design note.** Python's "first assignment declares" keeps code short. A static type checker plus the unused-variable warning catches the classic Python typo bug at compile time.
 

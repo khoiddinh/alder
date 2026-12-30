@@ -153,7 +153,16 @@ void DiagnosticEngine::renderSnippet(std::string& out, SourceSpan span) const {
 }
 
 void DiagnosticEngine::printAll(std::ostream& os) const {
-    for (const Diagnostic& d : diagnostics_) os << render(d);
+    // Print in source order (diagnostics without a location first): passes such as name
+    // resolution don't visit the file strictly top to bottom.
+    std::vector<const Diagnostic*> ordered;
+    for (const Diagnostic& d : diagnostics_) ordered.push_back(&d);
+    std::stable_sort(ordered.begin(), ordered.end(), [](const Diagnostic* a, const Diagnostic* b) {
+        if (!a->span || !b->span) return !a->span && b->span;
+        if (a->span->file.value != b->span->file.value) return a->span->file.value < b->span->file.value;
+        return a->span->begin < b->span->begin;
+    });
+    for (const Diagnostic* d : ordered) os << render(*d);
     size_t errors = errorCount();
     size_t warnings = warningCount();
     if (errors == 0 && warnings == 0) return;

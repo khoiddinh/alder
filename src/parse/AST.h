@@ -8,7 +8,8 @@
 
 namespace alder {
 
-class Type; // semantic type, filled in by the type checker (§5)
+class Type;    // semantic type, filled in by the type checker (§5)
+struct Symbol; // filled in by name resolution (§4)
 
 // ============================================================================
 // Node kinds. Every AST node records its kind for llvm::isa / dyn_cast.
@@ -149,6 +150,7 @@ public:
     std::string name;
     std::vector<TypeExpr*> args; // generic / element type arguments
     Expr* size = nullptr;        // the 32 in int{32}
+    Symbol* symbol = nullptr;    // the type this name refers to
     ALDER_NODE_CLASSOF(NamedType)
 };
 
@@ -208,6 +210,7 @@ class NameExpr : public Expr {
 public:
     NameExpr(SourceSpan span, std::string name) : Expr(NodeKind::Name, span), name(std::move(name)) {}
     std::string name;
+    Symbol* symbol = nullptr;
     ALDER_NODE_CLASSOF(Name)
 };
 
@@ -291,6 +294,7 @@ public:
     Expr* base;
     std::string member;
     SourceSpan memberSpan;
+    Symbol* staticMember = nullptr; // set for `ClassName.member`
     ALDER_NODE_CLASSOF(Member)
 };
 
@@ -345,6 +349,8 @@ class NamePattern : public Pattern {
 public:
     NamePattern(SourceSpan span, std::string name) : Pattern(NodeKind::NamePattern, span), name(std::move(name)) {}
     std::string name;
+    Symbol* symbol = nullptr; // the new binding, or the constant it compares against
+    bool isConstant = false;  // `case MAX:` where MAX is a const
     ALDER_NODE_CLASSOF(NamePattern)
 };
 
@@ -379,7 +385,8 @@ public:
     AssignStmt(SourceSpan span, Expr* target, Expr* value) : Stmt(NodeKind::AssignStmt, span), target(target), value(value) {}
     Expr* target;
     Expr* value;
-    bool declares = false; // set by name resolution
+    bool declares = false;      // set by name resolution
+    Symbol* declared = nullptr; // the new variable when `declares`
     ALDER_NODE_CLASSOF(AssignStmt)
 };
 
@@ -395,6 +402,7 @@ public:
     SourceSpan nameSpan;
     TypeExpr* type = nullptr; // optional annotation
     Expr* init = nullptr;
+    Symbol* symbol = nullptr;
     ALDER_NODE_CLASSOF(VarDeclStmt)
 };
 
@@ -424,6 +432,7 @@ struct ForBinding {
     SourceSpan nameSpan;
     TypeExpr* type = nullptr; // optional
     bool isRef = false;       // for ref p in pts
+    Symbol* symbol = nullptr;
 };
 
 class ForStmt : public Stmt {
@@ -486,6 +495,7 @@ struct ExceptClause {
     std::string binding;          // empty if there's no `as`
     SourceSpan bindingSpan;
     BlockStmt* body = nullptr;
+    Symbol* symbol = nullptr; // the `as e` binding
 };
 
 class TryStmt : public Stmt {
@@ -510,6 +520,7 @@ struct WithItem {
     std::string binding; // `buf` in `with buf = alloc[int](n):`; empty if none
     SourceSpan bindingSpan;
     Expr* value;
+    Symbol* symbol = nullptr;
 };
 
 /// `with threads:`, `with perftime("x"):`, `with a, b:`, `with buf = alloc[int](n):`
@@ -555,6 +566,7 @@ struct TypeParam {
     std::string name;
     SourceSpan span;
     std::vector<TypeExpr*> constraints; // T: A + B
+    Symbol* symbol = nullptr;
 };
 
 enum class ParamMode { Default, Final, Copy, Ref };
@@ -566,6 +578,7 @@ struct Param {
     ParamMode mode = ParamMode::Default;
     TypeExpr* type = nullptr; // null for `self`
     bool isSelf = false;
+    Symbol* symbol = nullptr;
 };
 
 class FuncDecl : public Node {
@@ -583,6 +596,7 @@ public:
     bool isStatic = false;
     bool isExtern = false;
     bool isUnsafe = false;
+    Symbol* symbol = nullptr;
     ALDER_NODE_CLASSOF(FuncDecl)
 };
 
@@ -595,6 +609,7 @@ public:
     TypeExpr* type = nullptr;
     Expr* init = nullptr; // default value
     bool isStatic = false;
+    Symbol* symbol = nullptr;
     ALDER_NODE_CLASSOF(FieldDecl)
 };
 
@@ -611,6 +626,7 @@ public:
     std::vector<TypeExpr*> interfaces;
     std::vector<FieldDecl*> fields;
     std::vector<FuncDecl*> methods;
+    Symbol* symbol = nullptr;
     ALDER_NODE_CLASSOF(ClassDecl)
 };
 
@@ -622,6 +638,7 @@ public:
     SourceSpan nameSpan;
     std::vector<TypeParam> typeParams;
     std::vector<FuncDecl*> methods; // signatures only
+    Symbol* symbol = nullptr;
     ALDER_NODE_CLASSOF(InterfaceDecl)
 };
 

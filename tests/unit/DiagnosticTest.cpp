@@ -151,3 +151,23 @@ TEST(Diagnostic, ColorOutputWrapsSeverity) {
     std::string text = diags.render(diags.diagnostics()[0]);
     EXPECT_NE(text.find("\x1b[1;31merror:\x1b[0m"), std::string::npos);
 }
+
+TEST(Diagnostic, PrintAllSortsBySourcePosition) {
+    SourceManager sm;
+    FileID f = sm.addBuffer("app.adr", "a = 1\nb = 2\nc = 3\n");
+    DiagnosticEngine diags(sm);
+    diags.error(spanOf(sm, f, "c"), "third");
+    diags.warning(spanOf(sm, f, "a"), "first");
+    diags.error("no location");
+    diags.error(spanOf(sm, f, "b"), "second");
+    std::ostringstream out;
+    diags.printAll(out);
+    std::string text = out.str();
+    size_t none = text.find("no location"), first = text.find("first"), second = text.find("second"),
+           third = text.find("third");
+    EXPECT_LT(none, first);
+    EXPECT_LT(first, second);
+    EXPECT_LT(second, third);
+    // Stored order is unchanged.
+    EXPECT_EQ(diags.diagnostics()[0].message, "third");
+}

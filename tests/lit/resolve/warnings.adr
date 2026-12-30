@@ -1,0 +1,26 @@
+# "Assigned but never read" catches typos that would silently declare a new variable.
+#
+# RUN: not %alderc %s 2>&1 | %FileCheck %s
+
+fn main() -> int:
+    total = 0
+    for i in range(3):
+        totl = total + i
+    for j in range(3):
+        pass
+    _ignored = 1
+    max = 2
+    print(total, max)
+    return 0
+
+# CHECK:      warnings.adr:8:9: warning: `totl` is assigned but never read
+# CHECK-NEXT:    8 |         totl = total + i
+# CHECK-NEXT:      |         ^~~~
+# CHECK-NEXT:   help: did you mean to assign `total`?
+# CHECK:      warnings.adr:9:9: warning: `j` is never used
+# CHECK-NEXT:    9 |     for j in range(3):
+# CHECK-NEXT:      |         ^
+# CHECK-NEXT:   help: name it `_` if you don't need the loop variable
+# CHECK:      warnings.adr:12:5: warning: this variable hides the builtin function `max`
+# CHECK:      3 warnings generated.
+# CHECK-NEXT: alderc: compilation past name resolution is not implemented yet

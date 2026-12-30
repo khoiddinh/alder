@@ -1,0 +1,40 @@
+# Class headers, `self`, `super` and static members.
+#
+# RUN: not %alderc %s 2>&1 | %FileCheck %s
+
+interface Shape:
+    fn area(final self) -> float
+
+struct Point:
+    x: int
+
+class Base{Shape}:
+    static count: int = 0
+    fn area(final self) -> float:
+        Base.count = Base.count + 1
+        return 0.0
+
+class Bad1(Shape): pass
+class Bad2(Point): pass
+class Bad3{Base}: pass
+
+class Child(Base):
+    fn area(final self) -> float:
+        return super().area()
+    fn helper() -> int:
+        return 1
+    static fn make() -> Child:
+        return self
+
+fn lonely() -> void:
+    super().area()
+
+# CHECK: classes.adr:17:12: error: `Shape` is an interface, not a base class
+# CHECK:   help: list interfaces in `{...}`: `class Bad1{Shape}:`
+# CHECK: classes.adr:18:12: error: classes can't inherit from structs, and `Point` is a struct
+# CHECK: classes.adr:19:12: error: `Base` is a class, not an interface
+# CHECK: classes.adr:24:8: error: method `helper` needs `self` as its first parameter
+# CHECK:   help: add `self`, or write `static fn helper` if it doesn't use an instance
+# CHECK: classes.adr:27:16: error: static methods don't have `self`
+# CHECK: classes.adr:30:5: error: `super` can only be used inside a method
+# CHECK: 6 errors generated.

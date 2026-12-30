@@ -1,0 +1,125 @@
+#pragma once
+
+#include "basic/Diagnostic.h"
+#include "parse/AST.h"
+#include "sema/Symbol.h"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace alder {
+
+/// Name resolution (§4): connects every name in the AST to the Symbol it means.
+///
+/// Scopes nest prelude → module → (type parameters) → function → blocks. Top-level
+/// functions, types, constants and globals are hoisted, so function bodies can use them in
+/// any order; a global's initializer may only use globals declared above it.
+///
+/// `x = v` assigns when `x` is visible in this or an enclosing scope, and otherwise declares
+/// a new variable in the current block (`AssignStmt::declares`). Explicit declarations and
+/// bindings (`x: T = v`, `final`, `const`, parameters, loop/except/with/case bindings) always
+/// create a new name, and it's an error for one to clash with a variable of the same function.
+class Resolver {
+public:
+    Resolver(SymbolTable& symbols, DiagnosticEngine& diags, const SourceManager& sources);
+
+    void resolve(ModuleNode* module);
+
+    /// The prelude scope's symbol for a builtin name (for tests and later passes).
+    Symbol* builtin(const std::string& name) const;
+
+private:
+    enum class ScopeKind { Prelude, Module, TypeParams, Function, Block };
+
+    struct Scope {
+        ScopeKind kind;
+        std::string label; // for blocks: "`if` block", "`for` loop", ...
+        std::unordered_map<std::string, Symbol*> names;
+        std::vector<Symbol*> order;
+    };
+
+    /// Per-function state.
+    struct FunctionContext {
+        FuncDecl* fn = nullptr;
+        Symbol* ownerType = nullptr; // class/struct/interface for methods
+        int loopDepth = 0;
+        // Locals whose block has ended: name → (symbol, block label), for better errors.
+        std::unordered_map<std::string, std::pair<Symbol*, std::string>> ended;
+        // Every local, for the "never read" warning at the end of the function.
+        struct LocalInfo {
+            Symbol* symbol;
+            std::string suggestion; // a similar visible variable, for the typo hint
+        };
+        std::vector<LocalInfo> locals;
+        // First assignment of each name anywhere in the body, for "used before assigned".
+        std::unordered_map<std::string, SourceSpan> assignedLater;
+    };
+
+    // ---- scopes ----
+    void pushScope(ScopeKind kind, std::string label = {});
+    void popScope();
+    Scope& current() { return *scopes_.back(); }
+    Symbol* lookup(const std::string& name) const;
+    Symbol* lookupInFunction(const std::string& name) const; // innermost scopes down to the function scope
+    void insert(Symbol* sym);
+
+    // ---- declarations ----
+    void declarePrelude();
+    void collectTopLevel(ModuleNode* module);
+    void declareTopLevel(Symbol* sym);
+    void collectMembers(Symbol* type, ClassDecl* cls);
+    void collectMembers(Symbol* type, InterfaceDecl* iface);
+    void addMember(Symbol* type, Symbol* member);
+    void resolveClassHeader(ClassDecl* cls);
+    void checkInheritanceCycles(const std::vector<ClassDecl*>& classes);
+    void resolveGlobal(Stmt* stmt);
+    void resolveClassBody(ClassDecl* cls);
+    void resolveInterfaceBody(InterfaceDecl* iface);
+    void declareTypeParams(std::vector<TypeParam>& params);
+    void resolveFunction(FuncDecl* fn, Symbol* ownerType);
+
+    /// Declare a new local-like name (variable or binding) in the current scope.
+    Symbol* declareLocal(SymbolKind kind, const std::string& name, SourceSpan span, Node* decl, const char* what);
+
+    // ---- statements ----
+    void resolveBlock(BlockStmt* block, const std::string& label, const std::function<void()>& predeclare = {});
+    void resolveStmt(Stmt* stmt);
+    void resolveAssign(AssignStmt* assign);
+    void resolveVarDecl(VarDeclStmt* decl, bool topLevel);
+    void resolvePattern(Pattern* pattern);
+
+    // ---- expressions and types ----
+    void resolveExpr(Expr* expr);
+    void resolveName(NameExpr* name);
+    void resolveMember(MemberExpr* member);
+    void resolveRefArgument(Expr* arg);
+    void resolveType(TypeExpr* type);
+
+    /// Report `name` as undefined, with the most useful hint available.
+    void reportUndefined(const std::string& name, SourceSpan span, bool wantType);
+    /// Why a variable can't be assigned (or passed as `ref`); nullopt if it can.
+    std::optional<std::string> notAssignableReason(const Symbol* sym, const char* action) const;
+    std::string suggest(const std::string& name, bool wantType, const Symbol* exclude = nullptr,
+                        bool onlyVariables = false) const;
+    void warnUnused();
+    unsigned line(SourceSpan span) const;
+
+    SymbolTable& symbols_;
+    DiagnosticEngine& diags_;
+    const SourceManager& sources_;
+
+    std::vector<std::unique_ptr<Scope>> scopes_;
+    Scope* prelude_ = nullptr;
+    Symbol* superSymbol_ = nullptr;
+    std::unique_ptr<FunctionContext> fn_; // null outside function bodies
+    Symbol* typeOwner_ = nullptr;         // class/interface whose body is being resolved (for `Self`)
+    bool inTopLevelInit_ = false;
+    std::unordered_set<Symbol*> pendingGlobals_; // globals not yet initialised at this point of the file
+};
+
+} // namespace alder

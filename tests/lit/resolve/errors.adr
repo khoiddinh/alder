@@ -1,0 +1,43 @@
+# Name-resolution errors, in source order, with hints.
+#
+# RUN: not %alderc %s 2>&1 | %FileCheck %s
+
+const LIMIT = 10
+final NAMES = ["a"]
+
+class Animal:
+    static made: int = 0
+    fn speak(self) -> string:
+        return "..."
+
+class Loop(Loop): pass
+
+fn main() -> int:
+    total = 0
+    if total > 0:
+        inner = 1
+    print(inner)
+    print(totl)
+    print(later)
+    later = 3
+    LIMIT = 11
+    NAMES = []
+    print(Animal.mad, Animal.speak)
+    return later
+
+# CHECK:      errors.adr:13:12: error: class `Loop` can't inherit from itself
+# CHECK:      errors.adr:19:11: error: `inner` is not defined
+# CHECK:      errors.adr:18:9: note: `inner` was declared here, inside the `if` block, and only exists until that block ends
+# CHECK:        help: assign `inner` before the block (for example `inner = ...`) so it's still available afterwards
+# CHECK:      errors.adr:20:11: error: `totl` is not defined
+# CHECK:        help: did you mean `total`?
+# CHECK:      errors.adr:21:11: error: `later` is not defined
+# CHECK:      errors.adr:22:5: note: `later` is first assigned here, after this use
+# CHECK:      errors.adr:23:5: error: `LIMIT` is a constant and can't be reassigned
+# CHECK:      errors.adr:24:5: error: `NAMES` is final and can't be reassigned
+# CHECK:      errors.adr:25:18: error: `Animal` has no member `mad`
+# CHECK-NEXT:   25 |     print(Animal.mad, Animal.speak)
+# CHECK-NEXT:      |                  ^~~
+# CHECK-NEXT:   help: did you mean `made`?
+# CHECK:      errors.adr:25:30: error: `speak` is an instance method, so it needs an object
+# CHECK:      8 errors generated.

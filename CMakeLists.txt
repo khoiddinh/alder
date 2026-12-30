@@ -34,6 +34,7 @@ add_library(alder_core STATIC
   src/parse/AST.cpp
   src/parse/ASTPrinter.cpp
   src/parse/Parser.cpp
+  src/sema/Resolver.cpp
 )
 target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(alder_core PUBLIC ${LLVM_DEFINITIONS_LIST})
@@ -65,6 +66,7 @@ add_executable(alder_unit_tests
   tests/unit/DiagnosticTest.cpp
   tests/unit/LexerTest.cpp
   tests/unit/ParserTest.cpp
+  tests/unit/ResolverTest.cpp
   tests/unit/SourceManagerTest.cpp
   tests/unit/VersionTest.cpp
 )

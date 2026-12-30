@@ -1,7 +1,7 @@
 # Golden AST dump covering every construct the parser knows; the expected
 # output, indentation included, is constructs.ast.
 #
-# RUN: %alderc --dump-ast %s > %t
+# RUN: %alderc --dump-ast --stop-after=parse %s > %t
 # RUN: diff %S/constructs.ast %t
 
 const LIMIT = 100

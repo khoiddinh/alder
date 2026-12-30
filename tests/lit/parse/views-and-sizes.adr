@@ -1,6 +1,6 @@
 # `{a:b}` after an expression is a view; `{n}` is a size modifier (int{32}).
 #
-# RUN: %alderc --dump-ast %s | %FileCheck %s
+# RUN: %alderc --dump-ast --stop-after=parse %s | %FileCheck %s
 
 fn main() -> void:
     v = xs{1:3}

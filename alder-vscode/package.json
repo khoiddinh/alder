@@ -18,8 +18,97 @@
       "editor.tokenColorCustomizations": {
         "textMateRules": [
           {
-            "scope": "variable.language.self.alder",
-            "settings": { "foreground": "#B267E6", "fontStyle": "italic" }
+            "name": "Alder: self",
+            "scope": [
+              "variable.language.self.alder"
+            ],
+            "settings": {
+              "foreground": "#B267E6",
+              "fontStyle": "italic"
+            }
+          },
+          {
+            "name": "Alder: control flow (if elif else match case while for in break continue return pass)",
+            "scope": [
+              "keyword.control.conditional.alder",
+              "keyword.control.loop.alder",
+              "keyword.control.flow.alder"
+            ],
+            "settings": {
+              "foreground": "#FF6B9A"
+            }
+          },
+          {
+            "name": "Alder: errors (try except finally raise assert as raises)",
+            "scope": [
+              "keyword.control.exception.alder",
+              "keyword.other.raises.alder"
+            ],
+            "settings": {
+              "foreground": "#FF9E64"
+            }
+          },
+          {
+            "name": "Alder: declarations (fn class struct interface)",
+            "scope": [
+              "storage.type.alder",
+              "storage.type.function.alder",
+              "storage.type.class.alder",
+              "storage.type.interface.alder"
+            ],
+            "settings": {
+              "foreground": "#7AA2F7",
+              "fontStyle": "bold"
+            }
+          },
+          {
+            "name": "Alder: modifiers (final const static copy ref extern unsafe fn)",
+            "scope": [
+              "storage.modifier.alder",
+              "storage.modifier.parameter.alder"
+            ],
+            "settings": {
+              "foreground": "#73DACA",
+              "fontStyle": "italic"
+            }
+          },
+          {
+            "name": "Alder: blocks (with region unsafe defer, threads)",
+            "scope": [
+              "keyword.control.block.alder",
+              "support.variable.threads.alder"
+            ],
+            "settings": {
+              "foreground": "#E0AF68"
+            }
+          },
+          {
+            "name": "Alder: threads (spawn daemon)",
+            "scope": [
+              "keyword.control.thread.alder"
+            ],
+            "settings": {
+              "foreground": "#2AC3DE"
+            }
+          },
+          {
+            "name": "Alder: logical operators (and or not)",
+            "scope": [
+              "keyword.operator.logical.alder"
+            ],
+            "settings": {
+              "foreground": "#89DDFF"
+            }
+          },
+          {
+            "name": "Alder: constants (true false none)",
+            "scope": [
+              "constant.language.boolean.alder",
+              "constant.language.none.alder"
+            ],
+            "settings": {
+              "foreground": "#F7768E"
+            }
           }
         ]
       }

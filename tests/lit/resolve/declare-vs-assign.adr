@@ -1,0 +1,29 @@
+# `x = v` declares on first assignment and assigns afterwards; blocks see outer
+# variables and globals.
+#
+# RUN: %alderc --dump-ast %s 2>&1 | %FileCheck %s --implicit-check-not=error --implicit-check-not=warning
+
+count = 0
+const LIMIT = 3
+
+fn main() -> int:
+    total = 0
+    for i in range(LIMIT):
+        total = total + i
+        step = i * 2
+        print(step)
+    count = count + 1
+    final done = true
+    print(total, done)
+    return 0
+
+# CHECK:      declare count = 0
+# CHECK-NEXT: const LIMIT = 3
+# CHECK-NEXT: fn main() -> int
+# CHECK-NEXT:   declare total = 0
+# CHECK-NEXT:   for i in (call range LIMIT)
+# CHECK-NEXT:     assign total = (+ total i)
+# CHECK-NEXT:     declare step = (* i 2)
+# CHECK-NEXT:     expr (call print step)
+# CHECK-NEXT:   assign count = (+ count 1)
+# CHECK-NEXT:   final done = true

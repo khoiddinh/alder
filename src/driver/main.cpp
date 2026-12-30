@@ -4,6 +4,7 @@
 #include "lex/Lexer.h"
 #include "parse/ASTPrinter.h"
 #include "parse/Parser.h"
+#include "sema/Resolver.h"
 
 #include <iostream>
 #include <optional>
@@ -18,6 +19,7 @@ struct Options {
     std::string outputPath;
     bool dumpTokens = false;
     bool dumpAst = false;
+    bool stopAfterParse = false;
 };
 
 void printUsage(std::ostream& os) {
@@ -26,7 +28,9 @@ void printUsage(std::ostream& os) {
           "\n"
           "debugging:\n"
           "  --dump-tokens    print the token stream and stop\n"
-          "  --dump-ast       print the syntax tree and stop\n";
+          "  --dump-ast       print the syntax tree (after name resolution) and stop\n"
+          "  --stop-after=parse\n"
+          "                   stop after parsing (skip name resolution)\n";
 }
 
 /// Returns nullopt when the program should exit; `exitCode` says with what.
@@ -48,6 +52,8 @@ std::optional<Options> parseArgs(int argc, char* argv[], int& exitCode) {
             opts.dumpTokens = true;
         } else if (arg == "--dump-ast") {
             opts.dumpAst = true;
+        } else if (arg == "--stop-after=parse") {
+            opts.stopAfterParse = true;
         } else if (arg == "-o") {
             if (i + 1 >= argc) {
                 std::cerr << "alderc: error: '-o' needs a file name\n";
@@ -119,6 +125,11 @@ int main(int argc, char* argv[]) {
     alder::Parser parser(std::move(tokens), ast, diags);
     alder::ModuleNode* module = parser.parseModule();
 
+    // Name resolution only runs on a clean parse: a partial tree would produce misleading
+    // "not defined" errors for declarations that failed to parse.
+    alder::SymbolTable symbols;
+    if (!opts->stopAfterParse && !diags.hasErrors()) alder::Resolver(symbols, diags, sources).resolve(module);
+
     if (opts->dumpAst) {
         std::cout << alder::ASTPrinter().print(module);
         diags.printAll(std::cerr);
@@ -128,6 +139,6 @@ int main(int argc, char* argv[]) {
     diags.printAll(std::cerr);
     if (diags.hasErrors()) return 1;
 
-    std::cerr << "alderc: compilation past parsing is not implemented yet (see plan.md)\n";
+    std::cerr << "alderc: compilation past name resolution is not implemented yet (see plan.md)\n";
     return 1;
 }

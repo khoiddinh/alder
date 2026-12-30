@@ -1,6 +1,6 @@
 # Operator precedence and associativity.
 #
-# RUN: %alderc --dump-ast %s | %FileCheck %s
+# RUN: %alderc --dump-ast --stop-after=parse %s | %FileCheck %s
 
 fn main() -> void:
     a = 1 + 2 * 3

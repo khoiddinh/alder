@@ -55,14 +55,15 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
   - *Note:* `--dump-ast` prints declarations and statements as an indented outline and expressions as S-expressions (fully parenthesised, so precedence is visible). `{…}` after any expression is decided by its contents: `{a:b}` is a view, `{n}` a size modifier (`SizedExpr`); sema checks the base is a number type. `x = 1` and `x: T = 1` stay distinct (`AssignStmt` vs `VarDeclStmt`); whether an assignment declares is decided in §4. Parameter modifiers go on the variable (`final xs: list[int]`, `ref n: int`), matching `final x = …` and `for ref p in …`; `xs: final list[int]` gets a targeted error. `not` binds like unary minus (`not a == b` is `(not a) == b`). Comparisons share one level and chain as in Python (`0 <= i < n`, a `CompareChainExpr` so middle operands are evaluated once). Recovery: a failed statement is skipped to its end of line, including any block it opened, so a broken function header doesn't cascade into its body. The lexer also gained "'(' was never closed" recovery: a statement keyword at the start of a line inside brackets, or end of file, closes them, so one missing `)` doesn't swallow the rest of the file. Tests: 36 GoogleTest cases plus 6 lit tests (`constructs.adr` is a full golden diff against `constructs.ast`).
 
 ## §4. Name resolution
-- [ ] Scope tree; hoisting of functions, classes and interfaces
-- [ ] `x = 10` declare-vs-assign rule; block scoping
-- [ ] `final`/`const` reassignment errors
-- [ ] Class scopes: fields, methods, `self`, `super`, `Class.static_member`
-- [ ] Errors: undefined name (+ "did you mean"), unknown base/interface, inheritance cycle, `self` outside a method
-- [ ] Warning: assigned but never read
-- [ ] Temporary hard-coded prelude table *(removed in §19)*
-- [ ] Tests: error tests; golden dumps showing decl vs assign
+- [x] Scope tree; hoisting of functions, classes and interfaces
+- [x] `x = 10` declare-vs-assign rule; block scoping
+- [x] `final`/`const` reassignment errors
+- [x] Class scopes: fields, methods, `self`, `super`, `Class.static_member`
+- [x] Errors: undefined name (+ "did you mean"), unknown base/interface, inheritance cycle, `self` outside a method
+- [x] Warning: assigned but never read
+- [x] Temporary hard-coded prelude table *(removed in §19)*
+- [x] Tests: error tests; golden dumps showing decl vs assign
+  - *Note:* `src/sema/Resolver.{h,cpp}` + `Symbol.h`. Scopes nest prelude → module → type params → function → blocks; AST nodes get `Symbol*` slots (`NameExpr::symbol`, `AssignStmt::declared`, …). Rules settled here (documented in Alder.md "Scope rules in detail"): globals are assignable from functions without a `global` keyword; global initializers may only use globals declared above; explicit declarations and all bindings make new names and may not clash with a local of the same function (shadowing globals is fine); hiding a builtin function warns; `_` is a throwaway; `case NAME:` compares when `NAME` is a `const`, otherwise binds; `defer` can't declare. Also checked here: `self` placement and use, `super()` (needs a base, not in static methods), `Class.member` must be static (with did-you-mean), base/interface kinds, constraints must be interfaces, `Self` only in classes/interfaces, `break`/`continue` outside loops, `ref` arguments must be assignable. Errors explain "declared inside a block that ended" and "assigned later" cases; suggestions are case-insensitive and need ≥ 3 characters. Unused warnings are emitted per function (so an error that already explains a variable suppresses its warning). `DiagnosticEngine::printAll` now prints in source order. Resolution runs only after a clean parse; `--stop-after=parse` skips it (used by the parser golden tests). Instance member access (`obj.field`) is checked in §5, where types are known. Tests: 41 GoogleTest cases + 4 lit tests.
 
 ## §5. Type system + inference
 - [ ] Interned types: `Int{bits,signed}`, `Float{bits}`, `Bool`, `String`, `Void`, `List`, `Ptr`, `Optional`, `Class`, `Interface`, `Fn`, `None`
