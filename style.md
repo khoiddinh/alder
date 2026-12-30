@@ -122,6 +122,7 @@ Messages are part of the language's user interface:
 - Point at the plan for unfinished work: `// generic bodies are checked in §14`.
 - Keep comments CONCISE and to the point -> no reason for huge block comments unless its necessary for the readability of the code
 - avoid block comments, instead for headers use the prettier comment style `/// **` for major file level headers, `// *` for subheaders, `//` for regular comments
+- avoid adding section headers from the plan into comments
 
 ## Tests
 
