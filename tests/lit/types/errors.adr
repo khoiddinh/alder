@@ -1,0 +1,55 @@
+# Type errors: mismatches, missing context, conditions, returns and match.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+fn half(x: float) -> float:
+    return x / 2
+
+fn sign(x: int) -> int:
+    if x > 0:
+        return 1
+    elif x < 0:
+        return -1
+
+fn main() -> int:
+    n = 3
+    print(half(n))
+    xs = []
+    if n:
+        print("yes")
+    small: int{8} = 200
+    match n:
+        case 0:
+            print("zero")
+    print("n = " + n)
+    return "done"
+
+# CHECK:      errors.adr:8:4: error: `sign` doesn't return a value on every path
+# CHECK-NEXT:    8 | fn sign(x: int) -> int:
+# CHECK-NEXT:      |    ^~~~
+# CHECK-NEXT:   note: it's declared to return `int`, but execution can reach the end of the body
+# CHECK-NEXT:   help: add a `return` at the end, or make the return type `void`
+
+# CHECK:      errors.adr:16:16: error: argument 1 (`x`) should be `float`, but it's `int`
+# CHECK-NEXT:   16 |     print(half(n))
+# CHECK-NEXT:      |                ^
+# CHECK-NEXT:   help: there are no implicit number conversions; write `float(...)` to convert
+
+# CHECK:      errors.adr:17:10: error: can't tell what type of list `xs` is from `[]`
+# CHECK:        help: write the type: `xs: list[int] = []`
+
+# CHECK:      errors.adr:18:8: error: an `if` condition must be a `bool`, but this is `int`
+# CHECK:        help: there's no implicit truthiness; write a comparison like `x != 0`
+
+# CHECK:      errors.adr:20:21: error: 200 doesn't fit in `int{8}`
+# CHECK-NEXT:   20 |     small: int{8} = 200
+# CHECK-NEXT:      |                     ^~~
+# CHECK-NEXT:   note: `int{8}` holds -128 to 127
+
+# CHECK:      errors.adr:21:5: error: this `match` doesn't handle every possible `int` value
+# CHECK:        help: add `case _:` to handle the remaining values
+
+# CHECK:      errors.adr:24:20: error: `+` joins two strings, but this is `int`
+# CHECK:        help: convert it with `str(...)`
+
+# CHECK:      errors.adr:25:12: error: the return value of `main` should be `int`, but it's `string`

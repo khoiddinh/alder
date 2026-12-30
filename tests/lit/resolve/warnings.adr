@@ -23,4 +23,4 @@ fn main() -> int:
 # CHECK-NEXT:   help: name it `_` if you don't need the loop variable
 # CHECK:      warnings.adr:12:5: warning: this variable hides the builtin function `max`
 # CHECK:      3 warnings generated.
-# CHECK-NEXT: alderc: compilation past name resolution is not implemented yet
+# CHECK-NEXT: alderc: compilation past type checking is not implemented yet

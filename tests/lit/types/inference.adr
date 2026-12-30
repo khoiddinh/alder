@@ -1,0 +1,78 @@
+# Golden dump of inferred types: every declaration, binding and parameter.
+#
+# RUN: %alderc --dump-types %s > %t
+# RUN: diff %S/inference.types %t
+
+const LIMIT = 10
+const SCALE = 2.5
+names = ["ada", "grace"]
+
+class Animal:
+    name: string
+    legs: int = 4
+    static count: int = 0
+
+    fn __init__(self, name: string) -> void:
+        self.name = name
+        Animal.count = Animal.count + 1
+
+    fn describe(final self) -> string:
+        return self.name + " has " + str(self.legs) + " legs"
+
+struct Vec:
+    x: float
+    y: float
+
+    fn length(self) -> float:
+        return sqrt(self.x * self.x + self.y * self.y)
+
+    fn scale(ref self, k: float) -> void:
+        self.x = self.x * k
+        self.y = self.y * k
+
+fn total(final xs: view[int]) -> int:
+    t = 0
+    for x in xs:
+        t = t + x
+    return t
+
+fn bump(ref n: int) -> void:
+    n = n + 1
+
+fn main() -> int:
+    a = Animal("rex")
+    v = Vec(3.0, 4)
+    v.scale(SCALE)
+    nums = [1, 2, 3]
+    floats: list[float] = []
+    append(floats, 1)
+    small: int{8} = -5
+    u: uint{16} = 65535
+    n = 0
+    bump(ref n)
+    for i, name in enumerate(names):
+        print(i, name)
+    for (k: int) in range(LIMIT):
+        print(k)
+    half = total(nums) / 2
+    part = total(nums{1:})
+    ok = 0 <= half < LIMIT and not false
+    label = a.describe() + "!"
+    copied = nums[1:]
+    f = float(n) * 2
+    m = max(1, n, 3)
+    letter = label[0]
+    maybe: int? = none
+    match maybe:
+        case none:
+            print("nothing")
+        case value:
+            print(value + 1)
+    try:
+        parsed = try int("42")
+        print(parsed)
+    except ValueError as e:
+        print(e.message)
+    t = spawn total(nums)
+    print(v.length(), floats, small, u, part, ok, copied, f, m, letter, t.join())
+    return 0

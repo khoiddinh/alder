@@ -46,6 +46,8 @@ public:
 
     const std::string& name(FileID file) const;
     std::string_view text(FileID file) const;
+    /// The source text a span covers.
+    std::string_view text(SourceSpan span) const { return text(span.file).substr(span.begin, span.length()); }
 
     /// Line and column of a byte offset. An offset equal to the buffer size is valid (end of file).
     LineColumn lineColumn(FileID file, uint32_t offset) const;

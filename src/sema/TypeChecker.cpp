@@ -1,0 +1,864 @@
+#include "sema/TypeChecker.h"
+
+#include <llvm/ADT/StringRef.h>
+#include <llvm/Support/Casting.h>
+
+#include <algorithm>
+#include <cmath>
+
+using llvm::cast;
+using llvm::dyn_cast;
+using llvm::dyn_cast_or_null;
+using llvm::isa;
+
+namespace alder {
+
+namespace {
+
+std::string quoted(const std::string& s) { return "`" + s + "`"; }
+std::string quoted(const Type* t) { return "`" + t->str() + "`"; }
+
+std::string int128ToString(__int128 v) {
+    if (v == 0) return "0";
+    bool neg = v < 0;
+    unsigned __int128 u = neg ? -static_cast<unsigned __int128>(v) : static_cast<unsigned __int128>(v);
+    std::string out;
+    for (; u > 0; u /= 10) out.insert(out.begin(), static_cast<char>('0' + static_cast<int>(u % 10)));
+    return neg ? "-" + out : out;
+}
+
+/// Does `stmt` contain a `break` that leaves the loop it's directly in?
+bool containsBreak(const Stmt* stmt) {
+    if (!stmt) return false;
+    auto block = [](const BlockStmt* b) {
+        if (b)
+            for (const Stmt* s : b->stmts)
+                if (containsBreak(s)) return true;
+        return false;
+    };
+    switch (stmt->kind()) {
+    case NodeKind::BreakStmt: return true;
+    case NodeKind::Block: return block(cast<BlockStmt>(stmt));
+    case NodeKind::IfStmt: {
+        auto* s = cast<IfStmt>(stmt);
+        for (const CondBlock& b : s->branches)
+            if (block(b.body)) return true;
+        return block(s->elseBody);
+    }
+    case NodeKind::MatchStmt:
+        for (const MatchCase& c : cast<MatchStmt>(stmt)->cases)
+            if (block(c.body)) return true;
+        return false;
+    case NodeKind::TryStmt: {
+        auto* s = cast<TryStmt>(stmt);
+        if (block(s->body) || block(s->finallyBody)) return true;
+        for (const ExceptClause& c : s->excepts)
+            if (block(c.body)) return true;
+        return false;
+    }
+    case NodeKind::WithStmt: return block(cast<WithStmt>(stmt)->body);
+    case NodeKind::RegionStmt: return block(cast<RegionStmt>(stmt)->body);
+    case NodeKind::UnsafeStmt: return block(cast<UnsafeStmt>(stmt)->body);
+    default: return false; // nested loops own their breaks
+    }
+}
+
+} // namespace
+
+std::string ConstValue::str() const {
+    switch (kind) {
+    case Kind::Int: return int128ToString(i);
+    case Kind::Float: {
+        std::string s = std::to_string(f);
+        return s;
+    }
+    case Kind::Bool: return b ? "true" : "false";
+    case Kind::String: return "\"" + s + "\"";
+    case Kind::List: {
+        std::string out = "[";
+        for (size_t k = 0; k < items.size(); ++k) out += (k ? ", " : "") + items[k].str();
+        return out + "]";
+    }
+    }
+    return "?";
+}
+
+TypeChecker::TypeChecker(TypeContext& types, DiagnosticEngine& diags, const SourceManager& sources)
+    : types_(types), diags_(diags), sources_(sources) {
+    errorConstructor_.params = {types_.stringType()};
+    errorConstructor_.modes = {ParamMode::Default};
+    errorConstructor_.names = {"message"};
+    errorConstructor_.minArgs = 0;
+    errorConstructor_.ret = types_.voidType();
+}
+
+void TypeChecker::noteDeclaredHere(DiagnosticBuilder& d, const Symbol* sym) {
+    if (sym && !sym->isBuiltin && sym->span.length() > 0) d.note(sym->span, quoted(sym->name) + " is declared here");
+}
+
+// ============================================================================
+// Module and declarations
+// ============================================================================
+
+void TypeChecker::check(ModuleNode* module) {
+    for (Node* item : module->items) {
+        if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->symbol) typeOfSymbol(cls->symbol);
+        else if (auto* iface = dyn_cast<InterfaceDecl>(item); iface && iface->symbol) typeOfSymbol(iface->symbol);
+    }
+
+    for (Node* item : module->items)
+        if (auto* stmt = dyn_cast<Stmt>(item)) checkGlobal(stmt);
+    for (Node* item : module->items) {
+        if (auto* fn = dyn_cast<FuncDecl>(item)) {
+            checkFunction(fn, nullptr);
+        } else if (auto* cls = dyn_cast<ClassDecl>(item)) {
+            checkClass(cls);
+        } else if (auto* iface = dyn_cast<InterfaceDecl>(item)) {
+            for (FuncDecl* m : iface->methods) signature(m);
+        }
+    }
+}
+
+const Type* TypeChecker::typeOfSymbol(Symbol* sym) {
+    if (!sym) return types_.errorType();
+    switch (sym->kind) {
+    case SymbolKind::Class:
+    case SymbolKind::Struct:
+        if (!sym->type) sym->type = types_.named(TypeKind::Class, sym);
+        return sym->type;
+    case SymbolKind::Interface:
+        if (!sym->type) sym->type = types_.named(TypeKind::Interface, sym);
+        return sym->type;
+    case SymbolKind::TypeParam:
+        if (!sym->type) sym->type = types_.named(TypeKind::TypeParam, sym);
+        return sym->type;
+    default: return types_.errorType();
+    }
+}
+
+const Type* TypeChecker::typeFrom(TypeExpr* type) {
+    if (!type) return types_.errorType();
+    if (auto* opt = dyn_cast<OptionalTypeExpr>(type)) {
+        const Type* inner = typeFrom(opt->inner);
+        if (inner->is(TypeKind::Void)) {
+            diags_.error(opt->span, "`void?` isn't a type; a function with nothing to return uses `void`");
+            return types_.errorType();
+        }
+        return types_.optional(inner);
+    }
+    auto* named = cast<NamedTypeExpr>(type);
+    Symbol* sym = named->symbol;
+    if (!sym) return types_.errorType(); // already reported by the resolver
+
+    auto noArgs = [&]() {
+        if (!named->args.empty())
+            diags_.error(named->span, quoted(named->name) + " doesn't take type arguments");
+    };
+    auto noSize = [&]() {
+        if (named->size)
+            diags_.error(named->size->span, "only `int`, `uint` and `float` take a size like `{32}`");
+    };
+
+    if (sym->kind == SymbolKind::BuiltinType) {
+        const std::string& n = sym->name;
+        if (n == "int" || n == "uint" || n == "float") {
+            noArgs();
+            unsigned bits = 64;
+            if (named->size) {
+                std::optional<ConstValue> v = evalConst(named->size, true);
+                if (!v) return types_.errorType();
+                bool isFloat = n == "float";
+                bool valid = v->kind == ConstValue::Kind::Int &&
+                             (isFloat ? (v->i == 32 || v->i == 64)
+                                      : (v->i == 8 || v->i == 16 || v->i == 32 || v->i == 64));
+                if (!valid) {
+                    diags_.error(named->size->span, quoted(n) + " sizes can be " +
+                                                        (isFloat ? "32 or 64" : "8, 16, 32 or 64") + ", not " +
+                                                        v->str());
+                    return types_.errorType();
+                }
+                bits = static_cast<unsigned>(v->i);
+            }
+            if (n == "float") return types_.floatN(bits);
+            return types_.intN(bits, n == "int");
+        }
+        noSize();
+        if (n == "bool" || n == "string" || n == "void") {
+            noArgs();
+            if (n == "bool") return types_.boolType();
+            if (n == "string") return types_.stringType();
+            return types_.voidType();
+        }
+        // list, view, ptr, thread, channel
+        if (named->args.size() != 1) {
+            diags_.error(named->span, quoted(n) + " needs one type argument, like `" + n + "[int]`");
+            return types_.errorType();
+        }
+        const Type* elem = typeFrom(named->args[0]);
+        if (elem->is(TypeKind::Void) && n != "thread") {
+            diags_.error(named->args[0]->span, "`void` can't be stored in a " + n);
+            return types_.errorType();
+        }
+        if (n == "list") return types_.list(elem);
+        if (n == "view") return types_.view(elem);
+        if (n == "ptr") return types_.ptr(elem);
+        if (n == "thread") return types_.thread(elem);
+        return types_.channel(elem);
+    }
+
+    noSize();
+    if (sym->kind == SymbolKind::Class || sym->kind == SymbolKind::Struct || sym->kind == SymbolKind::Interface) {
+        auto* cls = dyn_cast_or_null<ClassDecl>(sym->decl);
+        auto* iface = dyn_cast_or_null<InterfaceDecl>(sym->decl);
+        bool generic = (cls && !cls->typeParams.empty()) || (iface && !iface->typeParams.empty());
+        if (generic || !named->args.empty()) {
+            if (generic)
+                diags_.error(named->span, "generic types like " + quoted(named->name) + " are planned (§14)");
+            else
+                diags_.error(named->span, quoted(named->name) + " doesn't take type arguments");
+            return types_.errorType();
+        }
+        return typeOfSymbol(sym);
+    }
+    if (sym->kind == SymbolKind::TypeParam) {
+        noArgs();
+        return typeOfSymbol(sym);
+    }
+    return types_.errorType();
+}
+
+const Type* TypeChecker::fieldType(Symbol* field) {
+    if (field->type) return field->type;
+    if (field->isBuiltin && field->name == "message") return field->type = types_.stringType();
+    auto* decl = dyn_cast_or_null<FieldDecl>(field->decl);
+    field->type = types_.errorType(); // cycle guard
+    if (!decl) return field->type;
+    const Type* t = typeFrom(decl->type);
+    if (t->is(TypeKind::Void)) {
+        diags_.error(decl->type->span, "a field can't have type `void`");
+        t = types_.errorType();
+    }
+    if (field->owner && field->owner->kind == SymbolKind::Struct && t->is(TypeKind::Class) &&
+        t->decl == field->owner)
+        diags_.error(decl->type->span, "a struct can't contain itself")
+            .help("structs are stored inline, so this would be infinitely large; use a class, or `" +
+                  t->str() + "?` inside a class, for linked data");
+    return field->type = t;
+}
+
+const Signature& TypeChecker::signature(FuncDecl* fn) {
+    if (auto it = signatures_.find(fn); it != signatures_.end()) return it->second;
+    Signature& sig = signatures_[fn];
+    sig.decl = fn;
+    sig.generic = !fn->typeParams.empty();
+    if (auto* owner = fn->symbol ? fn->symbol->owner : nullptr)
+        if (auto* cls = dyn_cast_or_null<ClassDecl>(owner->decl); cls && !cls->typeParams.empty()) sig.generic = true;
+    for (Param& p : fn->params) {
+        if (p.isSelf) {
+            sig.selfMode = p.mode;
+            continue;
+        }
+        const Type* t = typeFrom(p.type);
+        if (t->is(TypeKind::Void)) {
+            diags_.error(p.type->span, "a parameter can't have type `void`");
+            t = types_.errorType();
+        }
+        sig.params.push_back(t);
+        sig.modes.push_back(p.mode);
+        sig.names.push_back(p.name);
+    }
+    sig.minArgs = sig.params.size();
+    sig.ret = fn->returnType ? typeFrom(fn->returnType) : types_.voidType();
+    for (TypeExpr* r : fn->raises) {
+        const Type* t = typeFrom(r);
+        if (!t->isError() && !isErrorClass(t))
+            diags_.error(r->span, "`raises` lists error classes (based on `Error`), but " + quoted(t) + " isn't one");
+        sig.raises.push_back(t);
+    }
+    return sig;
+}
+
+bool TypeChecker::isGenericContext(FuncDecl* fn, Symbol* ownerType) const {
+    if (!fn->typeParams.empty()) return true;
+    if (ownerType)
+        if (auto* cls = dyn_cast_or_null<ClassDecl>(ownerType->decl); cls && !cls->typeParams.empty()) return true;
+    return false;
+}
+
+void TypeChecker::checkGlobal(Stmt* stmt) {
+    if (auto* decl = dyn_cast<VarDeclStmt>(stmt)) return checkVarDecl(decl, true);
+    checkStmt(stmt);
+}
+
+void TypeChecker::checkClass(ClassDecl* cls) {
+    Symbol* sym = cls->symbol;
+    if (!sym) return;
+    bool generic = !cls->typeParams.empty();
+    for (FieldDecl* f : cls->fields) {
+        if (!f->symbol) continue;
+        const Type* t = fieldType(f->symbol);
+        if (f->init && !generic) checkExpr(f->init, t, "the default value of " + quoted(f->name));
+    }
+    for (FuncDecl* m : cls->methods) checkFunction(m, sym);
+}
+
+void TypeChecker::checkFunction(FuncDecl* fn, Symbol* ownerType) {
+    const Signature& sig = signature(fn);
+
+    // Parameters.
+    size_t i = 0;
+    for (Param& p : fn->params) {
+        if (!p.symbol) {
+            if (!p.isSelf) ++i;
+            continue;
+        }
+        if (p.isSelf) {
+            const Type* selfType = ownerType ? typeOfSymbol(ownerType) : types_.errorType();
+            p.symbol->type = selfType;
+            bool isStruct = ownerType && ownerType->kind == SymbolKind::Struct;
+            if (p.mode == ParamMode::Ref && !isStruct && ownerType && ownerType->kind == SymbolKind::Class)
+                diags_.error(p.span, "`ref self` is only for struct methods")
+                    .help("class methods can already modify `self`; remove `ref`");
+            if (p.mode == ParamMode::Copy) diags_.error(p.span, "`copy self` isn't allowed");
+            // Struct methods see a read-only `self` unless they say `ref self`.
+            p.symbol->readOnly = p.mode == ParamMode::Final || (isStruct && p.mode != ParamMode::Ref);
+            continue;
+        }
+        const Type* t = i < sig.params.size() ? sig.params[i] : types_.errorType();
+        ++i;
+        p.symbol->type = t;
+        p.symbol->readOnly = p.mode == ParamMode::Final;
+        if (p.mode == ParamMode::Copy && (t->isPlainScalar() || t->is(TypeKind::String)))
+            diags_.warning(p.span, "`copy` has no effect on " + quoted(t) + " parameters")
+                .note(std::string(t->is(TypeKind::String) ? "strings can't be modified, so sharing one is safe"
+                                                          : "plain values are always copied when passed"));
+    }
+
+    if (!fn->body || isGenericContext(fn, ownerType)) return; // generic bodies are checked in §14
+
+    FunctionState saved = fn_;
+    fn_ = {fn, ownerType, sig.ret};
+    checkBlock(fn->body);
+    if (!sig.ret->is(TypeKind::Void) && !sig.ret->isError() && !blockExits(fn->body))
+        diags_.error(fn->nameSpan, quoted(fn->name) + " doesn't return a value on every path")
+            .note("it's declared to return " + quoted(sig.ret) + ", but execution can reach the end of the body")
+            .help("add a `return` at the end, or make the return type `void`");
+    fn_ = saved;
+}
+
+// ============================================================================
+// Statements
+// ============================================================================
+
+void TypeChecker::checkBlock(BlockStmt* block) {
+    if (!block) return;
+    bool warned = false;
+    const Stmt* exiting = nullptr;
+    for (Stmt* s : block->stmts) {
+        if (exiting && !warned) {
+            diags_.warning(s->span, "this code is never reached")
+                .note(exiting->span, "execution never gets past this");
+            warned = true;
+        }
+        checkStmt(s);
+        if (!exiting && alwaysExits(s)) exiting = s;
+    }
+}
+
+void TypeChecker::checkCondition(Expr* cond, const char* what) {
+    const Type* t = synth(cond);
+    if (t->isError() || t->is(TypeKind::Bool)) return;
+    auto d = diags_.error(cond->span, std::string(what) + " must be a `bool`, but this is " + quoted(t));
+    if (t->is(TypeKind::List) || t->is(TypeKind::View) || t->is(TypeKind::String))
+        d.help("there's no implicit truthiness; to test for empty, write `len(x) > 0`");
+    else if (t->isNumeric())
+        d.help("there's no implicit truthiness; write a comparison like `x != 0`");
+    else if (t->is(TypeKind::Optional))
+        d.help("use `match` to check for `none`");
+}
+
+void TypeChecker::checkStmt(Stmt* stmt) {
+    switch (stmt->kind()) {
+    case NodeKind::Block: return checkBlock(cast<BlockStmt>(stmt));
+    case NodeKind::ExprStmt: {
+        Expr* e = cast<ExprStmt>(stmt)->expr;
+        const Type* t = synth(e);
+        bool hasEffect = isa<CallExpr>(e) || isa<TryExpr>(e) || isa<SpawnExpr>(e) || t->isError();
+        if (!hasEffect)
+            diags_.warning(e->span, "this expression's value is never used")
+                .help(isa<BinaryExpr>(e) && cast<BinaryExpr>(e)->op == BinaryOp::Eq
+                          ? "did you mean `=` (assignment) instead of `==`?"
+                          : "assign it to a variable, or remove it");
+        return;
+    }
+    case NodeKind::AssignStmt: return checkAssign(cast<AssignStmt>(stmt));
+    case NodeKind::VarDeclStmt: return checkVarDecl(cast<VarDeclStmt>(stmt), false);
+    case NodeKind::IfStmt: {
+        auto* s = cast<IfStmt>(stmt);
+        for (CondBlock& b : s->branches) {
+            checkCondition(b.cond, "an `if` condition");
+            checkBlock(b.body);
+        }
+        checkBlock(s->elseBody);
+        return;
+    }
+    case NodeKind::WhileStmt: {
+        auto* s = cast<WhileStmt>(stmt);
+        checkCondition(s->cond, "a `while` condition");
+        checkBlock(s->body);
+        return;
+    }
+    case NodeKind::ForStmt: return checkFor(cast<ForStmt>(stmt));
+    case NodeKind::ReturnStmt: return checkReturn(cast<ReturnStmt>(stmt));
+    case NodeKind::BreakStmt:
+    case NodeKind::ContinueStmt:
+    case NodeKind::PassStmt: return;
+    case NodeKind::MatchStmt: return checkMatch(cast<MatchStmt>(stmt));
+    case NodeKind::RaiseStmt: {
+        auto* s = cast<RaiseStmt>(stmt);
+        const Type* t = synth(s->value);
+        if (!t->isError() && !isErrorClass(t))
+            diags_.error(s->value->span, "`raise` needs an error object (an instance of a class based on `Error`), "
+                                         "but this is " + quoted(t))
+                .help("define one with `class MyError(Error): pass` and write `raise MyError(\"message\")`");
+        return;
+    }
+    case NodeKind::TryStmt: return checkTry(cast<TryStmt>(stmt));
+    case NodeKind::AssertStmt: {
+        auto* s = cast<AssertStmt>(stmt);
+        checkCondition(s->cond, "an `assert` condition");
+        if (s->message) checkExpr(s->message, types_.stringType(), "the `assert` message");
+        return;
+    }
+    case NodeKind::WithStmt: return checkWith(cast<WithStmt>(stmt));
+    case NodeKind::RegionStmt: return checkBlock(cast<RegionStmt>(stmt)->body);
+    case NodeKind::UnsafeStmt: return checkBlock(cast<UnsafeStmt>(stmt)->body);
+    case NodeKind::DeferStmt: return checkStmt(cast<DeferStmt>(stmt)->body);
+    default: return;
+    }
+}
+
+const Type* TypeChecker::synthForDeclaration(Expr* value, const std::string& name, SourceSpan nameSpan) {
+    if (isa<NoneLiteralExpr>(value)) {
+        synth(value);
+        diags_.error(value->span, "can't tell what type " + quoted(name) + " should have from `none`")
+            .help("write the type: `" + name + ": T? = none`");
+        return types_.errorType();
+    }
+    if (auto* list = dyn_cast<ListLiteralExpr>(value); list && list->elements.empty()) {
+        value->type = types_.errorType();
+        diags_.error(value->span, "can't tell what type of list " + quoted(name) + " is from `[]`")
+            .help("write the type: `" + name + ": list[int] = []`");
+        return types_.errorType();
+    }
+    const Type* t = synth(value);
+    if (t->is(TypeKind::Void)) {
+        diags_.error(value->span, "this produces no value (`void`), so it can't be stored in " + quoted(name));
+        return types_.errorType();
+    }
+    if (t->is(TypeKind::Range)) return types_.errorType(); // reported by synth
+    return t;
+}
+
+void TypeChecker::checkVarDecl(VarDeclStmt* decl, bool topLevel) {
+    Symbol* sym = decl->symbol;
+    if (decl->storage == Storage::Const && sym && constValues_.count(sym)) return; // evaluated on demand earlier
+
+    const Type* t;
+    if (decl->type) {
+        t = typeFrom(decl->type);
+        if (t->is(TypeKind::Void)) {
+            diags_.error(decl->type->span, "a variable can't have type `void`");
+            t = types_.errorType();
+        }
+        checkExpr(decl->init, t, "the value of " + quoted(decl->name));
+    } else {
+        t = synthForDeclaration(decl->init, decl->name, decl->nameSpan);
+    }
+    if (!sym) return;
+    sym->type = t;
+    sym->readOnly = decl->storage != Storage::Var || (readOnlyReason(decl->init) && t->isModifiableHeap());
+
+    if (decl->storage == Storage::Const) {
+        if (std::optional<ConstValue> v = evalConst(decl->init, true)) constValues_[sym] = *v;
+    }
+    (void)topLevel;
+}
+
+void TypeChecker::checkAssign(AssignStmt* assign) {
+    auto* name = dyn_cast<NameExpr>(assign->target);
+
+    if (assign->declares && name) {
+        const Type* t = synthForDeclaration(assign->value, name->name, name->span);
+        name->type = t;
+        if (Symbol* sym = assign->declared) {
+            sym->type = t;
+            // `y = NAMES` makes `y` read-only too, so `append(y, …)` is caught.
+            sym->readOnly = readOnlyReason(assign->value).has_value() && t->isModifiableHeap();
+        }
+        return;
+    }
+
+    if (name) {
+        Symbol* sym = name->symbol;
+        if (!sym || !sym->isVariable()) {
+            synth(assign->value);
+            return; // the resolver reported it
+        }
+        const Type* t = sym->type ? sym->type : types_.errorType();
+        name->type = t;
+        checkExpr(assign->value, t, "the value assigned to " + quoted(name->name));
+        if (!sym->readOnly) checkNoEscape(assign->value, t, "assigned to " + quoted(name->name));
+        return;
+    }
+
+    // A field or element.
+    if (isa<IndexExpr>(assign->target)) {
+        auto* index = cast<IndexExpr>(assign->target);
+        const Type* base = synth(index->base);
+        if (base->is(TypeKind::String)) {
+            for (Expr* e : index->indices) synth(e);
+            synth(assign->value);
+            diags_.error(assign->target->span, "strings can't be modified")
+                .help("build a new string instead, e.g. with `+` or slicing");
+            assign->target->type = types_.errorType();
+            return;
+        }
+        if (base->is(TypeKind::Class)) {
+            if (const Signature* set = dunder(base, "__setitem__")) {
+                requireModifiable(index->base, "modified", assign->target->span);
+                if (set->params.size() == 2 && index->indices.size() == 1) {
+                    checkExpr(index->indices[0], set->params[0], "the index");
+                    checkExpr(assign->value, set->params[1], "the assigned value");
+                }
+                assign->target->type = set->params.size() == 2 ? set->params[1] : types_.errorType();
+                return;
+            }
+        }
+    }
+    const Type* t = synth(assign->target);
+    if (auto* member = dyn_cast<MemberExpr>(assign->target)) {
+        if (!member->staticMember) requireModifiable(member->base, "modified", member->span);
+    } else if (auto* index = dyn_cast<IndexExpr>(assign->target)) {
+        requireModifiable(index->base, "modified", index->span);
+    } else if (!t->isError()) {
+        diags_.error(assign->target->span, "can't assign to this expression");
+    }
+    checkExpr(assign->value, t, "the assigned value");
+    checkNoEscape(assign->value, t, "stored here");
+}
+
+void TypeChecker::checkNoEscape(Expr* value, const Type* slot, const std::string& where) {
+    if (!slot || !slot->isModifiableHeap()) return;
+    if (auto reason = readOnlyReason(value))
+        diags_.error(value->span, *reason + ", so it can't be " + where + ", where it could be modified")
+            .help("use `copy(" + std::string(sources_.text(value->span)) + ")` instead");
+}
+
+void TypeChecker::checkReturn(ReturnStmt* ret) {
+    const Type* expected = fn_.ret ? fn_.ret : types_.voidType();
+    std::string fnName = fn_.fn ? quoted(fn_.fn->name) : "this function";
+    if (!ret->value) {
+        if (!expected->is(TypeKind::Void) && !expected->isError())
+            diags_.error(ret->span, fnName + " must return " + quoted(expected) + ", so `return` needs a value");
+        return;
+    }
+    if (expected->is(TypeKind::Void)) {
+        synth(ret->value);
+        diags_.error(ret->value->span, fnName + " returns `void`, so `return` can't have a value")
+            .help("change the return type to the value's type, or remove the value");
+        return;
+    }
+    checkExpr(ret->value, expected, "the return value of " + fnName);
+    checkNoEscape(ret->value, expected, "returned");
+}
+
+void TypeChecker::checkFor(ForStmt* loop) {
+    // `enumerate(xs)` gives (index, element) pairs; everything else gives one value.
+    auto* call = dyn_cast<CallExpr>(loop->iterable);
+    auto* callee = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
+    bool isEnumerate = callee && callee->symbol && callee->symbol->kind == SymbolKind::BuiltinFunction &&
+                       callee->name == "enumerate";
+
+    inForIterable_ = true;
+    const Type* t = synth(loop->iterable);
+    inForIterable_ = false;
+
+    const Type* elem = types_.errorType();
+    Expr* source = loop->iterable;
+    if (isEnumerate) {
+        source = call->args.empty() ? nullptr : call->args[0].value;
+        elem = t; // synthBuiltinCall returns the element type for enumerate
+    } else if (t->is(TypeKind::List) || t->is(TypeKind::View) || t->is(TypeKind::Channel)) {
+        elem = t->elem;
+    } else if (t->is(TypeKind::String)) {
+        elem = types_.stringType();
+    } else if (t->is(TypeKind::Range)) {
+        elem = types_.intType();
+    } else if (!t->isError()) {
+        auto d = diags_.error(loop->iterable->span, "can't loop over " + quoted(t));
+        if (t->is(TypeKind::Optional)) d.help("use `match` to get the value out of the optional first");
+        else if (t->isInteger()) d.help("to count, write `for i in range(n):`");
+    }
+
+    std::vector<const Type*> bindingTypes;
+    if (isEnumerate) bindingTypes = {types_.intType(), elem};
+    else bindingTypes = {elem};
+
+    if (loop->bindings.size() != bindingTypes.size() && !t->isError()) {
+        if (isEnumerate)
+            diags_.error(loop->span, "`enumerate` gives two values; write `for i, x in enumerate(...)`");
+        else
+            diags_.error(loop->bindings[1].nameSpan, "this loop gives one value per step, so it needs one loop variable")
+                .help("to get indices too, write `for i, x in enumerate(...)`");
+    }
+
+    bool sourceReadOnly = source && readOnlyReason(source).has_value();
+    for (size_t k = 0; k < loop->bindings.size(); ++k) {
+        ForBinding& b = loop->bindings[k];
+        const Type* bt = k < bindingTypes.size() ? bindingTypes[k] : types_.errorType();
+        if (b.type) {
+            const Type* declared = typeFrom(b.type);
+            if (!bt->isError() && !declared->isError() && declared != bt)
+                diags_.error(b.type->span, "the loop gives " + quoted(bt) + " values, but this says " +
+                                               quoted(declared));
+            if (!declared->isError()) bt = declared;
+        }
+        if (b.isRef) {
+            bool elementBinding = !isEnumerate || k == 1;
+            Expr* refSource = source;
+            if (!elementBinding || !refSource ||
+                !(synth(refSource)->is(TypeKind::List) || synth(refSource)->is(TypeKind::View))) {
+                diags_.error(b.nameSpan, "`for ref` needs a list or a view to loop over")
+                    .note("`ref` lets the loop variable change the elements in place");
+            } else {
+                requireModifiable(refSource, "modified through `for ref`", b.nameSpan);
+            }
+        }
+        if (b.symbol) {
+            b.symbol->type = bt;
+            bool isElement = !isEnumerate || k == 1;
+            b.symbol->readOnly = isElement && sourceReadOnly && (bt->isModifiableHeap() || b.isRef);
+        }
+    }
+    checkBlock(loop->body);
+}
+
+void TypeChecker::checkMatch(MatchStmt* match) {
+    const Type* subject = synth(match->subject);
+    bool subjectReadOnly = readOnlyReason(match->subject).has_value();
+
+    enum class Shape { Optional, Bool, Int, String, Other } shape = Shape::Other;
+    if (subject->is(TypeKind::Optional)) shape = Shape::Optional;
+    else if (subject->is(TypeKind::Bool)) shape = Shape::Bool;
+    else if (subject->isInteger()) shape = Shape::Int;
+    else if (subject->is(TypeKind::String)) shape = Shape::String;
+    else if (!subject->isError()) {
+        auto d = diags_.error(match->subject->span, "`match` works on `int`, `string`, `bool` and optionals, not " +
+                                                       quoted(subject));
+        if (subject->is(TypeKind::Float)) d.help("compare floats with `if`/`elif` instead");
+    }
+
+    bool sawNone = false, sawValue = false, sawTrue = false, sawFalse = false;
+    const Pattern* catchAll = nullptr;
+    std::vector<std::pair<ConstValue, SourceSpan>> seen;
+
+    for (MatchCase& c : match->cases) {
+        Pattern* p = c.pattern;
+        if (catchAll) {
+            diags_.warning(p->span, "this case is never reached")
+                .note(catchAll->span, "this earlier case already matches everything");
+        }
+        if (isa<WildcardPattern>(p)) {
+            catchAll = catchAll ? catchAll : p;
+        } else if (isa<NonePattern>(p)) {
+            if (shape != Shape::Optional && !subject->isError())
+                diags_.error(p->span, "`case none` only makes sense for an optional, and this is " + quoted(subject));
+            sawNone = true;
+        } else if (auto* np = dyn_cast<NamePattern>(p)) {
+            if (np->isConstant && np->symbol) {
+                // `case LIMIT:` compares against a constant.
+                const ConstValue* v = constValue(np->symbol);
+                const Type* ct = np->symbol->type ? np->symbol->type : types_.errorType();
+                if (!ct->isError() && !subject->isError() && ct != subject &&
+                    !(ct->isInteger() && subject->isInteger()))
+                    diags_.error(p->span, "this case is " + quoted(ct) + ", but the value being matched is " +
+                                              quoted(subject));
+                if (v) {
+                    if (shape == Shape::Bool) (v->b ? sawTrue : sawFalse) = true;
+                    for (auto& [prev, at] : seen)
+                        if (prev.kind == v->kind && prev.i == v->i && prev.s == v->s && prev.b == v->b)
+                            diags_.error(p->span, "this value is already handled").note(at, "by this case");
+                    seen.push_back({*v, p->span});
+                }
+            } else {
+                // A binding: matches whatever is left (for optionals: the value, unwrapped).
+                const Type* bt = shape == Shape::Optional ? subject->elem : subject;
+                if (np->symbol) {
+                    np->symbol->type = bt;
+                    np->symbol->readOnly = subjectReadOnly && bt->isModifiableHeap();
+                }
+                if (shape == Shape::Optional) sawValue = true;
+                else catchAll = catchAll ? catchAll : p;
+            }
+        } else if (auto* lp = dyn_cast<LiteralPattern>(p)) {
+            if (shape == Shape::Optional) {
+                synth(lp->value);
+                diags_.error(p->span, "an optional is matched with `case none:` and `case name:`")
+                    .help("bind the value with `case x:`, then compare `x` inside that case");
+            } else if (!subject->isError() && shape != Shape::Other) {
+                checkExpr(lp->value, subject, "this case");
+                if (std::optional<ConstValue> v = evalConst(lp->value, false)) {
+                    if (shape == Shape::Bool) (v->b ? sawTrue : sawFalse) = true;
+                    for (auto& [prev, at] : seen)
+                        if (prev.kind == v->kind && prev.i == v->i && prev.s == v->s && prev.b == v->b)
+                            diags_.error(p->span, "this value is already handled").note(at, "by this case");
+                    seen.push_back({*v, p->span});
+                }
+            } else {
+                synth(lp->value);
+            }
+        }
+        checkBlock(c.body);
+    }
+
+    if (subject->isError() || shape == Shape::Other) {
+        exhaustiveMatches_.insert(match); // don't pile on
+        return;
+    }
+    bool exhaustive = catchAll != nullptr;
+    if (shape == Shape::Bool) exhaustive = exhaustive || (sawTrue && sawFalse);
+    if (shape == Shape::Optional) exhaustive = exhaustive || (sawNone && sawValue);
+    if (exhaustive) {
+        exhaustiveMatches_.insert(match);
+        return;
+    }
+    auto d = diags_.error(match->span, "this `match` doesn't handle every possible " + quoted(subject) + " value");
+    if (shape == Shape::Bool) d.help(std::string("add `case ") + (sawTrue ? "false" : "true") + ":`");
+    else if (shape == Shape::Optional && !sawNone) d.help("add `case none:`");
+    else if (shape == Shape::Optional) d.help("add a case for the value, like `case x:`");
+    else d.help("add `case _:` to handle the remaining values");
+}
+
+void TypeChecker::checkTry(TryStmt* stmt) {
+    checkBlock(stmt->body);
+    for (ExceptClause& c : stmt->excepts) {
+        const Type* common = nullptr;
+        for (TypeExpr* te : c.types) {
+            const Type* t = typeFrom(te);
+            if (t->isError()) {
+                common = types_.errorType();
+                continue;
+            }
+            if (!isErrorClass(t)) {
+                diags_.error(te->span, "`except` catches error classes (based on `Error`), but " + quoted(t) +
+                                           " isn't one");
+                common = types_.errorType();
+                continue;
+            }
+            if (!common) {
+                common = t;
+            } else if (!common->isError()) {
+                // The binding gets the nearest shared base class.
+                Symbol* a = common->decl;
+                while (a && !isSubclass(t->decl, a)) a = a->base;
+                common = a ? typeOfSymbol(a) : types_.errorType();
+            }
+        }
+        if (c.symbol) c.symbol->type = common ? common : types_.errorType();
+        checkBlock(c.body);
+    }
+    checkBlock(stmt->finallyBody);
+}
+
+void TypeChecker::checkWith(WithStmt* stmt) {
+    for (WithItem& item : stmt->items) {
+        Expr* v = item.value;
+        // `with threads:` and `with perftime("label"):`
+        if (auto* name = dyn_cast<NameExpr>(v); name && name->symbol && name->symbol->name == "threads" &&
+                                                 name->symbol->kind == SymbolKind::BuiltinValue) {
+            v->type = types_.voidType();
+            if (!item.binding.empty()) diags_.error(item.bindingSpan, "`with threads` doesn't produce a value");
+            continue;
+        }
+        inWithItem_ = true;
+        const Type* t = synth(v);
+        inWithItem_ = false;
+        auto* call = dyn_cast<CallExpr>(v);
+        auto* callee = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
+        bool isPerftime = callee && callee->symbol && callee->symbol->kind == SymbolKind::BuiltinFunction &&
+                          callee->name == "perftime";
+        if (isPerftime) {
+            if (!item.binding.empty()) diags_.error(item.bindingSpan, "`with perftime(...)` doesn't produce a value");
+            continue;
+        }
+        if (t->is(TypeKind::Ptr)) { // `with buf = alloc[int](n):` frees at the end of the block
+            if (item.symbol) item.symbol->type = t;
+            continue;
+        }
+        if (t->isError()) continue;
+        if (t->isModifiableHeap()) { // `with a, b:` locks the objects
+            if (!item.binding.empty())
+                diags_.error(item.bindingSpan, "`with x:` locks `x`; it doesn't bind a new name")
+                    .help("write `with " + item.binding + ":` after assigning it");
+            continue;
+        }
+        diags_.error(v->span, "`with` takes `threads`, `perftime(\"label\")`, an allocation (`buf = alloc[T](n)`), "
+                              "or objects to lock, but this is " + quoted(t));
+    }
+    checkBlock(stmt->body);
+}
+
+bool TypeChecker::blockExits(const BlockStmt* block) const {
+    if (!block) return false;
+    for (const Stmt* s : block->stmts)
+        if (alwaysExits(s)) return true;
+    return false;
+}
+
+bool TypeChecker::alwaysExits(const Stmt* stmt) const {
+    switch (stmt->kind()) {
+    case NodeKind::ReturnStmt:
+    case NodeKind::RaiseStmt: return true;
+    case NodeKind::ExprStmt: {
+        auto* call = dyn_cast<CallExpr>(cast<ExprStmt>(stmt)->expr);
+        auto* callee = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
+        return callee && callee->symbol && callee->symbol->kind == SymbolKind::BuiltinFunction &&
+               callee->name == "panic";
+    }
+    case NodeKind::Block: return blockExits(cast<BlockStmt>(stmt));
+    case NodeKind::IfStmt: {
+        auto* s = cast<IfStmt>(stmt);
+        if (!s->elseBody || !blockExits(s->elseBody)) return false;
+        for (const CondBlock& b : s->branches)
+            if (!blockExits(b.body)) return false;
+        return true;
+    }
+    case NodeKind::WhileStmt: {
+        auto* s = cast<WhileStmt>(stmt);
+        auto* lit = dyn_cast<BoolLiteralExpr>(s->cond);
+        return lit && lit->value && !containsBreak(s->body);
+    }
+    case NodeKind::MatchStmt: {
+        auto* s = cast<MatchStmt>(stmt);
+        if (!exhaustiveMatches_.count(s)) return false;
+        for (const MatchCase& c : s->cases)
+            if (!blockExits(c.body)) return false;
+        return !s->cases.empty();
+    }
+    case NodeKind::TryStmt: {
+        auto* s = cast<TryStmt>(stmt);
+        if (s->finallyBody && blockExits(s->finallyBody)) return true;
+        if (!blockExits(s->body)) return false;
+        for (const ExceptClause& c : s->excepts)
+            if (!blockExits(c.body)) return false;
+        return true;
+    }
+    case NodeKind::WithStmt: return blockExits(cast<WithStmt>(stmt)->body);
+    case NodeKind::RegionStmt: return blockExits(cast<RegionStmt>(stmt)->body);
+    case NodeKind::UnsafeStmt: return blockExits(cast<UnsafeStmt>(stmt)->body);
+    default: return false;
+    }
+}
+
+} // namespace alder

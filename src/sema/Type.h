@@ -1,0 +1,96 @@
+#pragma once
+
+#include <map>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace alder {
+
+struct Symbol;
+
+enum class TypeKind {
+    Int,       // int{bits}, uint{bits}
+    Float,     // float{32|64}
+    Bool,
+    String,
+    Void,
+    None,      // the type of the `none` literal before it meets an optional
+    List,      // list[T]
+    View,      // view[T]
+    Ptr,       // ptr[T]
+    Thread,    // thread[T]
+    Channel,   // channel[T]
+    Optional,  // T?
+    Class,     // a class or struct (see Symbol::kind)
+    Interface,
+    TypeParam, // T inside a generic declaration
+    Range,     // what range(...) returns; only usable in `for`
+    Error,     // a placeholder after an error has been reported; compatible with everything
+};
+
+/// A semantic type. Types are interned by TypeContext, so two types are equal exactly when
+/// their pointers are equal.
+class Type {
+public:
+    TypeKind kind;
+    unsigned bits = 0;            // Int, Float
+    bool isSigned = true;         // Int
+    const Type* elem = nullptr;   // List, View, Ptr, Thread, Channel, Optional
+    Symbol* decl = nullptr;       // Class, Interface, TypeParam
+
+    bool is(TypeKind k) const { return kind == k; }
+    bool isInteger() const { return kind == TypeKind::Int; }
+    bool isNumeric() const { return kind == TypeKind::Int || kind == TypeKind::Float; }
+    bool isError() const { return kind == TypeKind::Error; }
+    bool isStruct() const;
+    bool isClass() const; // a class (not a struct)
+    /// Values whose contents can be changed through a reference: lists, views, class
+    /// instances, interfaces. `final` matters for these when passing and storing.
+    bool isModifiableHeap() const;
+    /// int, uint, float, bool: copying is all there is to them.
+    bool isPlainScalar() const { return isNumeric() || kind == TypeKind::Bool; }
+
+    std::string str() const;
+
+private:
+    friend class TypeContext;
+    explicit Type(TypeKind kind) : kind(kind) {}
+};
+
+class TypeContext {
+public:
+    TypeContext();
+
+    const Type* intType() const { return int64_; }
+    const Type* floatType() const { return float64_; }
+    const Type* boolType() const { return bool_; }
+    const Type* stringType() const { return string_; }
+    const Type* voidType() const { return void_; }
+    const Type* noneType() const { return none_; }
+    const Type* rangeType() const { return range_; }
+    const Type* errorType() const { return error_; }
+
+    const Type* intN(unsigned bits, bool isSigned);
+    const Type* floatN(unsigned bits);
+    const Type* list(const Type* elem) { return wrap(TypeKind::List, elem); }
+    const Type* view(const Type* elem) { return wrap(TypeKind::View, elem); }
+    const Type* ptr(const Type* elem) { return wrap(TypeKind::Ptr, elem); }
+    const Type* thread(const Type* elem) { return wrap(TypeKind::Thread, elem); }
+    const Type* channel(const Type* elem) { return wrap(TypeKind::Channel, elem); }
+    const Type* optional(const Type* elem);
+    const Type* named(TypeKind kind, Symbol* decl); // Class, Interface, TypeParam
+
+private:
+    const Type* make(TypeKind kind);
+    const Type* wrap(TypeKind kind, const Type* elem);
+
+    std::vector<std::unique_ptr<Type>> owned_;
+    std::map<std::tuple<int, unsigned, bool>, const Type*> scalars_;
+    std::map<std::pair<int, const Type*>, const Type*> wrapped_;
+    std::map<std::pair<int, Symbol*>, const Type*> named_;
+    const Type *int64_, *float64_, *bool_, *string_, *void_, *none_, *range_, *error_;
+};
+
+} // namespace alder

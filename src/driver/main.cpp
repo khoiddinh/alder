@@ -5,6 +5,8 @@
 #include "parse/ASTPrinter.h"
 #include "parse/Parser.h"
 #include "sema/Resolver.h"
+#include "sema/TypeChecker.h"
+#include "sema/TypeDumper.h"
 
 #include <iostream>
 #include <optional>
@@ -19,6 +21,7 @@ struct Options {
     std::string outputPath;
     bool dumpTokens = false;
     bool dumpAst = false;
+    bool dumpTypes = false;
     bool stopAfterParse = false;
 };
 
@@ -29,6 +32,7 @@ void printUsage(std::ostream& os) {
           "debugging:\n"
           "  --dump-tokens    print the token stream and stop\n"
           "  --dump-ast       print the syntax tree (after name resolution) and stop\n"
+          "  --dump-types     print every declaration with its (inferred) type and stop\n"
           "  --stop-after=parse\n"
           "                   stop after parsing (skip name resolution)\n";
 }
@@ -52,6 +56,8 @@ std::optional<Options> parseArgs(int argc, char* argv[], int& exitCode) {
             opts.dumpTokens = true;
         } else if (arg == "--dump-ast") {
             opts.dumpAst = true;
+        } else if (arg == "--dump-types") {
+            opts.dumpTypes = true;
         } else if (arg == "--stop-after=parse") {
             opts.stopAfterParse = true;
         } else if (arg == "-o") {
@@ -130,6 +136,16 @@ int main(int argc, char* argv[]) {
     alder::SymbolTable symbols;
     if (!opts->stopAfterParse && !diags.hasErrors()) alder::Resolver(symbols, diags, sources).resolve(module);
 
+    // Type checking needs every name resolved; after resolver errors it would mostly repeat them.
+    alder::TypeContext types;
+    if (!opts->stopAfterParse && !diags.hasErrors()) alder::TypeChecker(types, diags, sources).check(module);
+
+    if (opts->dumpTypes) {
+        std::cout << alder::TypeDumper(sources).dump(module);
+        diags.printAll(std::cerr);
+        return diags.hasErrors() ? 1 : 0;
+    }
+
     if (opts->dumpAst) {
         std::cout << alder::ASTPrinter().print(module);
         diags.printAll(std::cerr);
@@ -139,6 +155,6 @@ int main(int argc, char* argv[]) {
     diags.printAll(std::cerr);
     if (diags.hasErrors()) return 1;
 
-    std::cerr << "alderc: compilation past name resolution is not implemented yet (see plan.md)\n";
+    std::cerr << "alderc: compilation past type checking is not implemented yet (see plan.md)\n";
     return 1;
 }

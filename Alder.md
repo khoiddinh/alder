@@ -53,7 +53,7 @@ Developer and debugging flags:
 |---|---|
 | `--dump-tokens` | print the token stream (available now) |
 | `--dump-ast` | print the syntax tree: declarations and statements as an indented outline, expressions as S-expressions like `(+ 1 (* 2 3))` (available now) |
-| `--dump-types` | print the syntax tree with inferred types |
+| `--dump-types` | print every declaration with its type: globals, fields, signatures, and each local variable and binding with its inferred type (available now) |
 | `--emit-llvm` | write LLVM IR (`.ll`) instead of a binary |
 | `-S` / `-c` | write assembly / an object file |
 | `-g` | include debug info |
@@ -122,7 +122,7 @@ Literals take on whatever size the context expects (`pixels` above). Mixed-size 
 
 ## Variables and type inference
 
-*(name rules implemented; type inference planned, §5)*
+*(implemented, §4–5)*
 
 Assigning to a new name **declares** it, and its type is inferred from the value:
 
@@ -166,6 +166,20 @@ The compiler **warns** when a variable is assigned but never read, which catches
 - **Builtins:** naming a variable after a builtin function (`max = 0`) is allowed with a warning, and that builtin can't be called in that scope. Functions, classes and types can't be assigned to.
 - **`case name:`** binds a new variable, unless `name` is a `const`, in which case the case compares against it.
 
+#### How types are worked out
+
+Every expression's type comes either from its parts (`a + b` has the type of `a` and `b`) or from where it's used (the declared type of a variable, a parameter or a return value). The second direction is how literals get their types:
+
+- **Number literals adapt.** `1` is an `int` on its own, but takes the type the context needs: `ratio: float = 1`, `small: int{8} = -5`, `fs: list[float] = [1, 2.5]`. In arithmetic a literal takes the type of the other operand, so `x * 2` works whether `x` is an `int`, a `float` or an `int{32}`. A literal that doesn't fit is an error (`b: int{8} = 200`).
+- **No other implicit conversions.** `n + f` with `n: int` and `f: float` is an error; write `float(n) + f`. The same goes for mixing sizes (`int{32}` with `int`) and for passing an `int` variable to a `float` parameter.
+- **`[]` and `none` need context.** `xs = []` and `x = none` are errors because nothing says what the list holds or what the optional wraps; write `xs: list[int] = []`. As an argument or a return value, the parameter or return type provides the context.
+- **`int / int` truncates** toward zero and stays an `int` (`7 / 2 == 3`). `+` also joins two strings or two lists of the same type; joining a string with anything else needs `str(...)`.
+- **Conditions are `bool`.** `if`, `while`, `assert`, `not`, `and` and `or` take only `bool`.
+- **Comparisons:** numbers and strings can be ordered; `==` also works on bools, lists, structs, and class instances (identity, or `__eq__`). Both sides must have the same type. Optionals can't be compared, not even with `none`: use `match`.
+- **Subtypes:** an instance of a class can be used where its base class or one of its interfaces is expected, a `T` where a `T?` is expected, and a `list[T]` where a `view[T]` is expected.
+
+`alderc --dump-types file.adr` prints what the compiler inferred for every variable.
+
 > **Design note.** Python's "first assignment declares" keeps code short. A static type checker plus the unused-variable warning catches the classic Python typo bug at compile time.
 
 ## Unmodifiable values and constants
@@ -182,7 +196,7 @@ Alder has two keywords for values that don't change:
 
 ### `final`: unmodifiable values
 
-*(planned: checks §4–5, freezing §8)*
+*(checks implemented, §4–5; freezing planned, §8)*
 
 ```python
 final words = read_lines("dict.txt")   # computed at runtime, then frozen
@@ -248,6 +262,8 @@ p.move(1)                 # error: `move` may modify `self`, but `p` is final
 ```
 
 Builtins follow the same rule: `len`, `print`, `str` and indexing accept final values; `append`, `pop` and `x[i] = …` don't.
+
+**A final value stays final.** Assigning one to a new variable makes that variable read-only too (`alias = nums` can't be appended to), and so are loop variables over a final list's elements. A final value can't go anywhere it could be modified from later: it can't be stored in a field or a non-final variable, appended to a list, put in a list literal, returned, or passed to a non-`final` parameter. Use `copy(x)` to get a modifiable copy (a `copy` parameter does this for you).
 
 ### `const`: compile-time constants
 
@@ -409,7 +425,7 @@ Parameter and return types are always written out. Functions can be called befor
 
 ### Passing arguments: value, reference, `final`, `copy`, `ref`
 
-*(planned: §5, §8)*
+*(checks implemented, §5; runtime behaviour §7–8)*
 
 **Plain values** (`int`, `float`, `bool`, and sized numbers) are always passed **by value**: the function gets its own copy of the number and can never change the caller's variable. **Heap objects** (lists, class instances) are passed **by reference**: the function sees the caller's object, and changes it makes are visible to the caller, just like Python. Strings are heap objects but immutable, so it makes no difference for them.
 
@@ -490,7 +506,7 @@ Rules:
 - The argument must be a place you could assign to: a variable, a field (`ref p.x`), or a list element (`ref nums[i]`). It can't be a literal, a temporary, or a `final`/`const` value.
 - Fields and list elements are passed by **write-back**: the value is read in, and stored back when the function returns. A function that appends to the same list can never leave the `ref` dangling.
 - A variable can't be passed as `ref` twice in one call (`swap(ref x, ref x)`), or as `ref` and as another argument in the same call. This rules out confusing aliasing.
-- A `ref` parameter can't escape: it can't be stored, returned or passed to `spawn`. It's only valid during the call.
+- A `ref` parameter can't escape: it's only valid during the call. Storing or returning it stores or returns its current *value*, never the reference, and a spawned call can't take `ref` arguments (the thread could outlive the variable).
 - `ref` can't be combined with `final` or `copy`.
 
 > **Design note.** Python-style references are the default because they're cheap and familiar. `final`, `copy` and `ref` say in the *signature* what a function does with its argument: read it only, take its own copy, or change the caller's variable. In Python this information lives only in docstrings. `ref` is also required at the call site (like C#'s `ref`, or Swift's `&`), so you can see where a variable may change without opening the function. Write-back for fields and elements follows Swift's `inout`, which keeps `ref` memory-safe.
@@ -553,7 +569,7 @@ class Empty:
 
 ## `match`
 
-*(planned, §5–6; optionals §11)*
+*(checks implemented, §5; codegen §6; optionals §11)*
 
 `match` picks a branch by value. The compiler checks that it is **exhaustive**: every possible value must be handled.
 
@@ -574,6 +590,8 @@ match answer:
 ```
 
 `match` works on `int`, `string`, `bool` and [optionals](#optionals).
+
+Each `case` is a literal of the subject's type, a `const` (`case LIMIT:`), `_`, or a new name that binds the value. Handling the same value twice is an error, and a case after `_` (or after a binding, which also matches everything) is never reached, so the compiler warns about it. `float` can't be matched; use `if`/`elif`.
 
 ---
 
@@ -1064,7 +1082,7 @@ n = len(nums)           # number of elements (also works on strings, and on clas
 for i in range(5):        # 0 1 2 3 4
 for i in range(2, 5):     # 2 3 4
 ```
-`for … in range(…)` compiles to a plain counting loop and allocates nothing.
+`for … in range(…)` compiles to a plain counting loop and allocates nothing. `range` and `enumerate` can only be used directly in a `for` loop.
 
 ### Conversions
 ```python
@@ -1077,6 +1095,8 @@ f = try float("2.5")
 
 ### Math
 `abs(x)`, `min(a, b)`, `max(a, b)`, `pow(b, e)`, `sqrt(x)`, `floor(x)`, `ceil(x)`
+
+`min` and `max` take two or more values of the same type (numbers or strings), or a single list. `sqrt` takes a `float`. `floor` and `ceil` take a `float` and return an `int`, as in Python.
 
 ### Memory and threads
 `panic(msg)` and `assert cond, msg` stop the program (see [Panics](#panics)); `copy(x)` makes a deep copy (see [Passing arguments](#passing-arguments-value-reference-final-copy-ref)); `gc_collect()` runs the cycle collector now; `channel[T]()` creates a thread channel (see [Threads](#threads)).

@@ -35,6 +35,10 @@ add_library(alder_core STATIC
   src/parse/ASTPrinter.cpp
   src/parse/Parser.cpp
   src/sema/Resolver.cpp
+  src/sema/Type.cpp
+  src/sema/TypeChecker.cpp
+  src/sema/TypeCheckerExpr.cpp
+  src/sema/TypeDumper.cpp
 )
 target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(alder_core PUBLIC ${LLVM_DEFINITIONS_LIST})
@@ -68,6 +72,7 @@ add_executable(alder_unit_tests
   tests/unit/ParserTest.cpp
   tests/unit/ResolverTest.cpp
   tests/unit/SourceManagerTest.cpp
+  tests/unit/TypeCheckerTest.cpp
   tests/unit/VersionTest.cpp
 )
 target_link_libraries(alder_unit_tests PRIVATE alder_core GTest::gtest_main)

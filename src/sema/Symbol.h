@@ -50,6 +50,10 @@ struct Symbol {
     // Usage tracking for the "assigned but never read" warning.
     bool read = false;
 
+    // Set by the type checker (§5).
+    const Type* type = nullptr; // variables, parameters, fields: their type
+    bool readOnly = false;      // nothing may be modified through this name (deep `final`)
+
     bool isType() const {
         return kind == SymbolKind::Class || kind == SymbolKind::Struct || kind == SymbolKind::Interface ||
                kind == SymbolKind::TypeParam || kind == SymbolKind::BuiltinType;
