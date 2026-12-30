@@ -29,6 +29,7 @@ enum class NodeKind {
     Name,
     Unary,
     Binary,
+    CompareChain, // a < b <= c
     Call,
     Index,  // a[i], Stack[int], Pair[int, string]
     Slice,  // a[s:e] (copy) or a{s:e} (view)
@@ -232,6 +233,16 @@ public:
     Expr* lhs;
     Expr* rhs;
     ALDER_NODE_CLASSOF(Binary)
+};
+
+/// Two or more comparisons in a row, as in Python: `a < b <= c` means `a < b and b <= c`,
+/// with `b` evaluated once.
+class CompareChainExpr : public Expr {
+public:
+    explicit CompareChainExpr(SourceSpan span) : Expr(NodeKind::CompareChain, span) {}
+    std::vector<Expr*> operands; // always ops.size() + 1
+    std::vector<BinaryOp> ops;   // comparison operators only
+    ALDER_NODE_CLASSOF(CompareChain)
 };
 
 struct CallArg {

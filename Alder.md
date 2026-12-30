@@ -193,7 +193,7 @@ print(snapshot)           # [1, 2, 3]
 A function can only receive a final value through a parameter marked `final`, which promises not to modify it:
 
 ```python
-fn total(xs: final list[int]) -> int:     # promises not to modify xs
+fn total(final xs: list[int]) -> int:     # promises not to modify xs
     t = 0
     for x in xs:
         t = t + x
@@ -205,7 +205,7 @@ fn add_one(xs: list[int]) -> void:
 final nums = [1, 2, 3]
 total(nums)               # ok
 add_one(nums)             # error: `add_one` may modify `xs`, but `nums` is final
-                          #  help: mark the parameter `xs: final list[int]` if add_one doesn't modify it
+                          #  help: mark the parameter `final xs: list[int]` if add_one doesn't modify it
 total([4, 5])             # ok: non-final values can always be passed to a final parameter
 ```
 
@@ -355,19 +355,21 @@ Classes can define these operators for their own types with [dunder methods](#du
 
 | Level | Operators |
 |---|---|
-| 9 | call `f()`, indexing `a[i]`, views `a{i:j}`, member `a.b` |
-| 8 | unary `-` |
-| 7 | `*`, `/` |
-| 6 | `+`, `-` |
-| 5.5 | `<<`, `>>`, `>>>` |
-| 5 | `<`, `<=`, `>`, `>=` |
-| 4 | `==`, `!=` |
-| 3.5 | `not` |
-| 3 | `and` |
-| 2 | `or` |
-| 1 | `=` |
+| 8 | call `f()`, indexing `a[i]`, views `a{i:j}`, member `a.b` |
+| 7 | `not`, unary `-` |
+| 6 | `*`, `/` |
+| 5 | `+`, `-` |
+| 4 | `<<`, `>>`, `>>>` |
+| 3 | `<`, `<=`, `>`, `>=`, `==`, `!=` (chainable) |
+| 2 | `and` |
+| 1 | `or` |
+| 0 | `=` |
 
-Binary operators group left to right (`a - b - c` is `(a - b) - c`). As in Python, `not` binds more loosely than comparisons, so `not a == b` means `not (a == b)`. Comparisons can't be chained: `a < b < c` is an error, so write `a < b and b < c`. `try` and `try?` apply to the whole expression after them; `spawn` takes a single call (`spawn f(x)`, `spawn obj.run()`).
+Binary operators group left to right (`a - b - c` is `(a - b) - c`). `not` binds as tightly as unary minus, so `not a == b` means `(not a) == b`; write `not (a == b)` (or `a != b`) to negate a comparison.
+
+Comparisons chain as in Python: `0 <= i < len(xs)` means `0 <= i and i < len(xs)`, and each middle operand is evaluated only once. Any mix of the six comparison operators can chain (`a < b == c`); parentheses break a chain (`(a < b) < c` compares a `bool`).
+
+`try` and `try?` apply to the whole expression after them; `spawn` takes a single call (`spawn f(x)`, `spawn obj.run()`).
 
 ---
 
@@ -407,12 +409,12 @@ Three parameter modifiers change how arguments are passed:
 | Parameter | Function may modify it? | Caller sees changes? | Accepts a `final` value? | Cost |
 |---|---|---|---|---|
 | `xs: list[int]` (default) | yes | **yes** (shared) | no | free |
-| `xs: final list[int]` | no (read-only) | — | yes | free |
-| `xs: copy list[int]` | yes | **no** (private copy) | yes (you get a modifiable copy) | a deep copy, or free if the argument isn't used elsewhere |
-| `n: ref int`, `xs: ref list[int]` | yes, and can **replace the caller's variable** | **yes** | no | free |
+| `final xs: list[int]` | no (read-only) | — | yes | free |
+| `copy xs: list[int]` | yes | **no** (private copy) | yes (you get a modifiable copy) | a deep copy, or free if the argument isn't used elsewhere |
+| `ref n: int`, `ref xs: list[int]` | yes, and can **replace the caller's variable** | **yes** | no | free |
 
 ```python
-fn shuffled(xs: copy list[int]) -> list[int]:
+fn shuffled(copy xs: list[int]) -> list[int]:
     shuffle(xs)                  # changes only this function's copy
     return xs
 
@@ -425,7 +427,7 @@ s2 = shuffled(make_list())       # the temporary isn't used elsewhere: handed ov
 
 **It's free when it can be.** If the argument isn't used anywhere else afterwards (a literal, a function result, or a variable the caller never uses again), the object is handed over instead of copied.
 
-`copy` on a plain-value parameter (`n: copy int`) is pointless, so the compiler warns about it.
+`copy` on a plain-value parameter (`copy n: int`) is pointless, so the compiler warns about it.
 
 The same keyword works as an expression to copy something explicitly:
 
@@ -438,10 +440,10 @@ backup = copy(nums)              # deep copy
 A `ref` parameter refers to the caller's **variable** itself, so the function can change it. This works for any type, including plain values. The caller also writes `ref`, so it's visible wherever a variable can change:
 
 ```python
-fn bump(n: ref int) -> void:
+fn bump(ref n: int) -> void:
     n = n + 1                    # changes the caller's variable
 
-fn swap(a: ref int, b: ref int) -> void:
+fn swap(ref a: int, ref b: int) -> void:
     t = a
     a = b
     b = t
@@ -457,7 +459,7 @@ bump(count)                      # error: `n` is a `ref` parameter; write `bump(
 For heap types, `ref` lets the function **replace** the caller's object, not just modify it:
 
 ```python
-fn reset(xs: ref list[int]) -> void:
+fn reset(ref xs: list[int]) -> void:
     xs = []                      # the caller's variable now holds a new, empty list
 
 fn clear_contents(xs: list[int]) -> void:
@@ -1375,7 +1377,7 @@ Anything passed to `spawn`, plus every global variable and every `static` field,
 **Private data for a thread:** if the spawned function takes a `copy` parameter, the thread gets its own copy, which is never shared and never locked:
 
 ```python
-fn crunch(rows: copy list[list[int]]) -> int:   # works on a private copy at full speed
+fn crunch(copy rows: list[list[int]]) -> int:   # works on a private copy at full speed
     ...
 
 with threads:

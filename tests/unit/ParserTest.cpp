@@ -87,12 +87,25 @@ TEST(ParserTest, ShiftPrecedence) {
 TEST(ParserTest, LogicalPrecedence) {
     EXPECT_EQ(expr("a or b and c"), "(or a (and b c))");
     EXPECT_EQ(expr("a and b or c"), "(or (and a b) c)");
-    EXPECT_EQ(expr("not a == b"), "(not (== a b))");
+    EXPECT_EQ(expr("not a == b"), "(== (not a) b)"); // `not` binds like unary minus
+    EXPECT_EQ(expr("not (a == b)"), "(not (== a b))");
     EXPECT_EQ(expr("not a and b"), "(and (not a) b)");
     EXPECT_EQ(expr("a and not b"), "(and a (not b))");
-    EXPECT_EQ(expr("a < b == c < d"), "<fail>"); // comparisons don't chain
-    EXPECT_EQ(expr("a == b != c"), "<fail>");
-    EXPECT_EQ(expr("a < b and b < c"), "(and (< a b) (< b c))");
+    EXPECT_EQ(expr("not not a"), "(not (not a))");
+    EXPECT_EQ(expr("not f(x).ok"), "(not (. (call f x) ok))");
+    EXPECT_EQ(expr("-a < b"), "(< (neg a) b)");
+}
+
+TEST(ParserTest, ComparisonChains) {
+    EXPECT_EQ(expr("a < b"), "(< a b)"); // a single comparison stays a plain binary node
+    EXPECT_EQ(expr("a < b < c"), "(compare a < b < c)");
+    EXPECT_EQ(expr("0 <= i < len(xs)"), "(compare 0 <= i < (call len xs))");
+    EXPECT_EQ(expr("a == b != c"), "(compare a == b != c)");
+    EXPECT_EQ(expr("a < b == c >= d"), "(compare a < b == c >= d)");
+    EXPECT_EQ(expr("a + 1 < b * 2 < c << 1"), "(compare (+ a 1) < (* b 2) < (<< c 1))");
+    EXPECT_EQ(expr("a < b < c and d"), "(and (compare a < b < c) d)");
+    EXPECT_EQ(expr("x or a < b < c"), "(or x (compare a < b < c))");
+    EXPECT_EQ(expr("(a < b) < c"), "(< (< a b) c)"); // parentheses break the chain
 }
 
 TEST(ParserTest, PostfixChains) {
@@ -238,11 +251,13 @@ TEST(ParserTest, GenericParameters) {
 }
 
 TEST(ParserTest, ParameterModifiers) {
-    EXPECT_EQ(dump("fn f(a: final list[int], b: copy list[int], c: ref int, d: int) -> void: pass\n"),
-              "fn f(a: final list[int], b: copy list[int], c: ref int, d: int) -> void\n  pass\n");
-    auto p = parseModule("fn f(final x: int) -> void: pass\n");
+    EXPECT_EQ(dump("fn f(final a: list[int], copy b: list[int], ref c: int, d: int) -> void: pass\n"),
+              "fn f(final a: list[int], copy b: list[int], ref c: int, d: int) -> void\n  pass\n");
+    EXPECT_EQ(dump("fn f(final self, x: int) -> void: pass\nfn g(ref self) -> void: pass\n"),
+              "fn f(final self, x: int) -> void\n  pass\nfn g(ref self) -> void\n  pass\n");
+    auto p = parseModule("fn f(x: final int) -> void: pass\n");
     ASSERT_EQ(p->errors().size(), 1u);
-    EXPECT_EQ(p->errors()[0], "write the modifier after the colon, like `x: final Type`");
+    EXPECT_EQ(p->errors()[0], "write the modifier before the name, like `final x: Type`");
 }
 
 TEST(ParserTest, TopLevelGlobalsAndConsts) {
@@ -304,7 +319,7 @@ TEST(ParserTest, RecoveryReportsEachError) {
     // Three independent errors in three functions: exactly three diagnostics.
     std::string src = "fn a() -> int:\n    x = 1 +\n    return 0\n"
                       "fn b() -> int:\n    y = (2 3)\n    return 0\n"
-                      "fn c() -> int:\n    return a < b < c\n"
+                      "fn c() -> int:\n    return a < < c\n"
                       "fn d() -> int:\n    return 0\n";
     auto p = parseModule(src);
     EXPECT_EQ(p->errors().size(), 3u);

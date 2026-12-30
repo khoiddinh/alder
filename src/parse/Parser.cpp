@@ -277,7 +277,8 @@ std::vector<TypeParam> Parser::parseTypeParams() {
     return params;
 }
 
-// `name: Type`, `name: final Type`, `name: copy Type`, `name: ref Type`, `self`, `final self`, `ref self`
+// `name: Type`, `final name: Type`, `copy name: Type`, `ref name: Type`, `self`, `final self`,
+// `ref self`. The modifier goes on the variable, as in `final x = ...` and `for ref p in ...`.
 Param Parser::parseParam() {
     SourceSpan start = cur().span;
     Param p;
@@ -288,18 +289,18 @@ Param Parser::parseParam() {
         return ParamMode::Default;
     };
 
-    p.mode = parseMode(); // only valid before `self`
+    p.mode = parseMode();
     const Token& name = expect(TokenKind::Identifier, "a parameter name");
     p.name = std::string(name.text);
     if (p.name == "self" && !check(TokenKind::Colon)) {
         p.isSelf = true;
     } else {
-        if (p.mode != ParamMode::Default)
-            failAt(start, std::string("write the modifier after the colon, like `") + p.name + ": " +
-                              paramModeSpelling(p.mode) + " Type`");
         if (!check(TokenKind::Colon)) fail("parameter `" + p.name + "` needs a type, like `" + p.name + ": int`");
         advance();
-        p.mode = parseMode();
+        SourceSpan modeStart = cur().span;
+        if (ParamMode late = parseMode(); late != ParamMode::Default)
+            failAt(modeStart, std::string("write the modifier before the name, like `") + paramModeSpelling(late) +
+                                  " " + p.name + ": Type`");
         p.type = parseType();
     }
     p.span = spanFrom(start);
@@ -779,8 +780,9 @@ Expr* Parser::parseExpr(int minPrecedence) {
         if (!info || info->precedence <= minPrecedence) break;
         advance();
         Expr* rhs = parseExpr(info->precedence);
-        if (info->precedence != kPrecComparison || infixInfo(cur().kind).value_or(*info).precedence != kPrecComparison ||
-            !infixInfo(cur().kind)) {
+        std::optional<InfixInfo> next = infixInfo(cur().kind);
+        bool chained = info->precedence == kPrecComparison && next && next->precedence == kPrecComparison;
+        if (!chained) {
             lhs = ctx_.make<BinaryExpr>(spanFrom(start), info->op, lhs, rhs);
             continue;
         }
@@ -788,11 +790,11 @@ Expr* Parser::parseExpr(int minPrecedence) {
         auto* chain = ctx_.make<CompareChainExpr>(start);
         chain->operands = {lhs, rhs};
         chain->ops = {info->op};
-        while (std::optional<InfixInfo> next = infixInfo(cur().kind)) {
-            if (next->precedence != kPrecComparison) break;
+        while (next && next->precedence == kPrecComparison) {
             advance();
             chain->ops.push_back(next->op);
             chain->operands.push_back(parseExpr(kPrecComparison));
+            next = infixInfo(cur().kind);
         }
         chain->span = spanFrom(start);
         lhs = chain;

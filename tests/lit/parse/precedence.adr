@@ -11,10 +11,13 @@ fn main() -> void:
     a = x << 1 < y
     a = a or b and c
     a = not a == b
+    a = not (a == b)
     a = not a and b
     a = x.f(1)[2].g
     a = try f() + 1
     a = -x{1:}[0]
+    a = 0 <= i < n
+    a = a < b == c and d
 
 # CHECK:      assign a = (+ 1 (* 2 3))
 # CHECK-NEXT: assign a = (* (+ 1 2) 3)
@@ -23,8 +26,11 @@ fn main() -> void:
 # CHECK-NEXT: assign a = (<< (+ 1 2) 3)
 # CHECK-NEXT: assign a = (< (<< x 1) y)
 # CHECK-NEXT: assign a = (or a (and b c))
+# CHECK-NEXT: assign a = (== (not a) b)
 # CHECK-NEXT: assign a = (not (== a b))
 # CHECK-NEXT: assign a = (and (not a) b)
 # CHECK-NEXT: assign a = (. (index (call (. x f) 1) 2) g)
 # CHECK-NEXT: assign a = (try (+ (call f) 1))
 # CHECK-NEXT: assign a = (neg (index (view x 1 _) 0))
+# CHECK-NEXT: assign a = (compare 0 <= i < n)
+# CHECK-NEXT: assign a = (and (compare a < b == c) d)

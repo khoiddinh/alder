@@ -5,7 +5,7 @@
 /Users/khoidinh/Documents/coding/alder/tests/lit/parse/recovery.adr:12:7: error: parameter `n` needs a type, like `n: int`
   12 | fn b(n) -> int:
      |       ^
-/Users/khoidinh/Documents/coding/alder/tests/lit/parse/recovery.adr:16:16: error: comparisons can't be chained; combine them with `and`, like `a < b and b < c`
-  16 |     ok = 1 < 2 < 3
-     |                ^
+/Users/khoidinh/Documents/coding/alder/tests/lit/parse/recovery.adr:16:14: error: expected an expression, found '<'
+  16 |     ok = 1 < < 3
+     |              ^
 3 errors generated.

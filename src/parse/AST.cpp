@@ -15,6 +15,7 @@ const char* nodeKindName(NodeKind kind) {
     case NodeKind::Name: return "Name";
     case NodeKind::Unary: return "Unary";
     case NodeKind::Binary: return "Binary";
+    case NodeKind::CompareChain: return "CompareChain";
     case NodeKind::Call: return "Call";
     case NodeKind::Index: return "Index";
     case NodeKind::Slice: return "Slice";

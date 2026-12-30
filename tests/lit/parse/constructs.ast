@@ -8,7 +8,7 @@ final NAMES: list[string] = (list "a" "b")
 extern fn strlen(s: ptr[uint{8}]) -> int
 unsafe fn poke(p: ptr[int]) -> void
   assign (index p 0) = 1
-fn modes(xs: final list[int], ys: copy list[int], n: ref int) -> void
+fn modes(final xs: list[int], copy ys: list[int], ref n: int) -> void
   assign n = (+ (+ n (call len xs)) (call len ys))
 fn parse_port(text: string) -> int raises ValueError, PortError
   assign port = (try (call int text))
@@ -36,7 +36,8 @@ struct Point{Equatable}
 class Empty
 fn main() -> int raises Error
   assign x = (- (+ 1 (* 2 3)) (neg 4))
-  assign y = (or (and (not (== a b)) c) d)
+  assign y = (or (and (== (not a) b) c) d)
+  assign c = (compare 0 <= i < (call len xs) != done)
   assign z = (>>> (>> (<< 1 2) 1) 3)
   assign v = (view xs 1 3)
   assign w = (view xs _ mid)

@@ -13,7 +13,7 @@ class Many(A, B):
 struct S(Base):
     x: int
 
-fn f(final x: int) -> void:
+fn f(x: final int) -> void:
     if x
         pass
     try:
@@ -33,6 +33,6 @@ interface I:
 # CHECK-NEXT: help: put statements inside a function, such as `fn main() -> int:`
 # CHECK: error: a class can have only one base class; list interfaces in `{...}` after it
 # CHECK: error: structs can't inherit from a base class
-# CHECK: error: write the modifier after the colon, like `x: final Type`
+# CHECK: error: write the modifier before the name, like `final x: Type`
 # CHECK: error: interface methods have no body
 # CHECK: 6 errors generated.

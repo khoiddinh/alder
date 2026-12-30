@@ -89,6 +89,13 @@ std::string ASTPrinter::printExpr(const Expr* expr) {
         auto* b = cast<BinaryExpr>(expr);
         return std::string("(") + binaryOpSpelling(b->op) + " " + printExpr(b->lhs) + " " + printExpr(b->rhs) + ")";
     }
+    case NodeKind::CompareChain: {
+        auto* chain = cast<CompareChainExpr>(expr);
+        std::string out = "(compare " + printExpr(chain->operands[0]);
+        for (size_t i = 0; i < chain->ops.size(); ++i)
+            out += std::string(" ") + binaryOpSpelling(chain->ops[i]) + " " + printExpr(chain->operands[i + 1]);
+        return out + ")";
+    }
     case NodeKind::Call: {
         auto* call = cast<CallExpr>(expr);
         std::string out = "(call " + printExpr(call->callee);
@@ -160,7 +167,7 @@ std::string ASTPrinter::funcSignature(const FuncDecl* fn) {
     out += join(fn->params, ", ", [&](const Param& p) {
         std::string mode = p.mode == ParamMode::Default ? "" : std::string(paramModeSpelling(p.mode)) + " ";
         if (p.isSelf) return mode + p.name;
-        return p.name + ": " + mode + printType(p.type);
+        return mode + p.name + ": " + printType(p.type);
     });
     out += ") -> " + printType(fn->returnType);
     if (!fn->raises.empty())
