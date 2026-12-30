@@ -281,11 +281,16 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
   - *Note:* `tests/lit/types/generics.adr`, `run/generics.adr` (rc-balanced), `codegen/generics.adr`.
 
 ## §15. Cycle collector
-- [ ] Acyclic-type inference: a class whose reference fields' types can't reach the class again is never tracked
-- [ ] Track the remaining container objects in a per-thread GC list
-- [ ] Trial deletion via `typeinfo` traversal; free unreachable cycles
-- [ ] Automatic trigger (every N container allocations) + `gc_collect()`
-- [ ] Tests: GoogleTest graph tests on `runtime/core.c`; run tests (2-node, N-node, self-loop, cycles through lists) balanced under `--rc-stats`; ASan stress test
+- [x] Acyclic-type inference: a class whose reference fields' types can't reach the class again is never tracked
+  - *Note:* `codegen/IRGenCycles.cpp` builds a graph of heap object kinds (list, map and set types, classes, boxed structs), with an edge for each kind one can refer to; a class-typed reference reaches every subclass, an interface every implementer. Kinds on a cycle get `ALDER_TYPE_GC` in their type info.
+- [x] Track the remaining container objects in a per-thread GC list
+  - *Note:* tracked objects are linked through the header's gc links (`runtime/gc.c`), with a per-thread state shared with the allocation counters (`RtThread`, `runtime/internal.h`), inlined into allocation and free. Two generations; the header's `reserved` holds an object's.
+- [x] Trial deletion via `typeinfo` traversal; free unreachable cycles
+  - *Note:* `gc_prev` holds the outside-reference count during a collection, then the list is relinked. Garbage is held, emptied (releasing what it refers to), then released, so nothing is freed twice. A young collection treats references from old objects as outside ones.
+- [x] Automatic trigger (every N container allocations) + `gc_collect()`
+  - *Note:* young collections every 10k tracked allocations, doubling (to 256k) while they find nothing; a full one when the old generation has doubled. `gc_collect()` is full and returns the number freed; `--rc-stats` collects before counting. Deep copies pause collection (a copy holds uncounted references while its fields are copied). binary_trees: 1.87× → 2.04× (853 ms before generations).
+- [x] Tests: GoogleTest graph tests on `runtime/core.c`; run tests (2-node, N-node, self-loop, cycles through lists) balanced under `--rc-stats`; ASan stress test
+  - *Note:* `tests/unit/GcTest.cpp` (graphs built by hand, random graphs checked against reachability), `run/cycles.adr`, `run/cycles_stress.adr` (automatic collections while a long-lived structure changes; run under ASan by lit-asan), `codegen/cycles.adr`.
 
 ## §16. Constants & compile-time evaluation
 - [ ] Compile-time interpreter over the typed AST: ints, floats, bools, strings, lists, classes, optionals, `match`, loops, calls, builtin intrinsics; step limit (default 10M) with a clear error

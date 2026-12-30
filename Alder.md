@@ -765,7 +765,7 @@ fn main() -> int:
 - A class without an `__init__` needs a default for every field, and is created with no arguments (or with its base class's `__init__` arguments). Defaults are evaluated for **each new object**, so `items: list[int] = []` gives every object its own list (unlike a Python class attribute).
 - `static` marks class-level fields and methods. Use them through the class name: `Animal.count`, `Animal.make_default()`. A static field needs a default; it's set before `main` runs.
 - `print(x)` uses `__str__`, or shows `<Animal object>` without one.
-- Objects are reference counted like lists. Objects that refer to each other in a cycle aren't freed until the cycle collector arrives *(planned, §15)*.
+- Objects are reference counted like lists. Objects that refer to each other in a cycle are freed by the [cycle collector](#cycles-and-the-cycle-collector).
 
 ### Inheritance
 
@@ -1241,13 +1241,13 @@ f = try float("2.5")
 `min` and `max` take two or more values of the same type (numbers or strings), or a single list. `sqrt` takes a `float`. `floor` and `ceil` take a `float` and return an `int`, as in Python.
 
 ### Memory and threads
-`panic(msg)` and `assert cond, msg` stop the program (see [Panics](#panics)); `copy(x)` makes a deep copy (see [Passing arguments](#passing-arguments-value-reference-final-copy-ref)); `gc_collect()` runs the cycle collector now; `channel[T]()` creates a thread channel (see [Threads](#threads)).
+`panic(msg)` and `assert cond, msg` stop the program (see [Panics](#panics)); `copy(x)` makes a deep copy (see [Passing arguments](#passing-arguments-value-reference-final-copy-ref)); `gc_collect()` runs the cycle collector now and returns how many objects it freed; `channel[T]()` creates a thread channel (see [Threads](#threads)).
 
 ---
 
 ## Memory model
 
-*(reference counting available now, §8; classes §10, cycle collector §15, `region:` §20, `@nogc` §21, `unsafe` §18)*
+*(reference counting and the cycle collector available now; `region:` §20, `@nogc` §21, `unsafe` §18)*
 
 **In short:** like Python, you don't free memory. Heap objects are **reference counted** and freed the moment nothing refers to them; a **cycle collector** cleans up objects that only refer to each other. For speed or control there are three opt-in tools: `region:` blocks, `@nogc` functions and `unsafe` code.
 
@@ -1359,7 +1359,11 @@ When `a` and `b` go out of scope, each object still has rc=1 (from the other). T
 2. Subtract references coming from *inside* that set: b→a makes a=0; a→b makes b=0.
 3. Anything still above 0 is referenced from outside, so it survives, along with everything it reaches. Everything else is garbage. Here both are freed.
 
-The collector runs automatically every so many allocations, and you can call `gc_collect()` to run it right away. Lists of plain values never take part, so the collector only looks at objects that can actually form cycles.
+The collector runs automatically every so many allocations, and you can call `gc_collect()` to run it right away (it returns how many objects it freed). Objects whose reference count reaches 0 are still freed at once; the collector only finds the ones a cycle keeps alive.
+
+**Only types that can form a cycle take part.** The compiler works this out from the types: `Node` with a field `next: Node?` can, and so can a `list[Node]` that a `Node` holds. A class whose fields are numbers, strings or classes that can't lead back to it can't, and neither can a list of such things; those are never tracked and cost the collector nothing. Most classes are like that.
+
+**Generations.** New objects are *young*; those that survive a collection become *old*. Collections normally look only at young objects, so a large structure built at startup isn't scanned over and over; the old ones are scanned when their number has doubled. While collections find nothing (a program making trees, not cycles), they become less frequent. Nothing in your program runs during a collection.
 
 ### `region:` blocks: objects that die together
 
@@ -1584,14 +1588,14 @@ Alder aims for C++-level speed. Most of it is automatic; the rest is opt-in.
 
 ### What the compiler does automatically
 
-*(type-specialised lists, literals in the binary and last-use hand-over available now, §7–8; the rest planned, §15, §23)*
+*(type-specialised lists, literals in the binary, last-use hand-over and the selective cycle collector available now; the rest planned, §23)*
 
 - **Whole-program compilation.** Your program and the std library are compiled and optimised together by LLVM, so small functions (including std functions like `len` and list indexing) are inlined everywhere.
 - **Direct method calls.** Any method that isn't overridden anywhere in the program is called directly (and can be inlined) instead of through a method table.
 - **Stack allocation.** An object that provably never leaves its function (isn't returned, stored elsewhere, or passed to a thread) is put on the stack instead of the heap: no allocation, no reference counting.
 - **Reference-count optimisation.** Passing or assigning a variable for the last time hands its reference over instead of counting up and down, and redundant count pairs are removed. Loop variables are borrowed, not counted.
 - **Type-specialised lists.** `list[float]` element access compiles to a bounds check plus a single load. The bounds check is removed when the compiler can prove the index is in range (`for i in range(len(xs))`).
-- **Cycle collector only where needed.** Classes whose fields can't lead back to themselves (most classes) are never tracked by the cycle collector.
+- **Cycle collector only where needed.** Classes whose fields can't lead back to themselves (most classes) are never tracked by the cycle collector, and collections mostly scan young objects.
 - **Fast allocation.** A per-thread allocator that keeps objects of similar sizes together, instead of plain `malloc`.
 - **Cheap strings.** String literals are built into the binary. Use `StringBuilder` (or `join`) instead of repeated `+` in loops:
   ```python

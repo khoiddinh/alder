@@ -461,6 +461,9 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* source, std::unique_pt
             declareGlobal(assign->declared);
         }
     }
+    for (Node* item : module->items)
+        if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->symbol)
+            (cls->isStruct ? heapStructs_ : heapClasses_).push_back(cls->symbol);
     declareStructs(module);
     declareClasses(module);
     emitGlobalInitializer(module);
@@ -1331,6 +1334,7 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::MapKeys: return declare("alder_map_keys", ptr, {ptr, ptr});
     case Runtime::MapValues: return declare("alder_map_values", ptr, {ptr, ptr});
     case Runtime::MapItems: return declare("alder_map_items", ptr, {ptr, ptr, i64});
+    case Runtime::GcCollect: return declare("alder_gc_collect", i64, {});
     case Runtime::SetUnion: return declare("alder_set_union", ptr, {ptr, ptr});
     case Runtime::SetIntersection: return declare("alder_set_intersection", ptr, {ptr, ptr});
     case Runtime::SetDifference: return declare("alder_set_difference", ptr, {ptr, ptr});

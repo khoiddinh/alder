@@ -11,6 +11,7 @@
 #include <llvm/IR/Module.h>
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -224,6 +225,7 @@ private:
         MapKeys,
         MapValues,
         MapItems,
+        GcCollect,
         SetUnion,
         SetIntersection,
         SetDifference,
@@ -288,6 +290,17 @@ private:
     static bool isRecord(const Type* type) { return isStructType(type) || type->is(TypeKind::Tuple); }
     /// A struct's field types, or a tuple's element types.
     std::vector<const Type*> recordFields(const Type* type);
+
+    // ---- which objects the cycle collector tracks (IRGenCycles.cpp) ----
+    /// A kind of heap object: a list, map or set type, or a class, or a struct (its box).
+    using HeapNode = std::pair<const Type*, const Symbol*>;
+    /// Whether objects of this kind can be part of a cycle, so their type info gets ALDER_TYPE_GC.
+    bool mayFormCycle(HeapNode node);
+    /// The kinds of object a value of `type` can refer to directly.
+    void heapTargets(const Type* type, std::vector<HeapNode>& out);
+    std::vector<HeapNode> heapChildren(HeapNode node);
+    std::vector<const Symbol*> heapClasses_, heapStructs_;
+    std::map<HeapNode, bool> cyclic_;
     llvm::Value* emitTuple(TupleExpr* tuple);
     void emitUnpack(UnpackStmt* unpack);
     /// `<`, `<=`, `>`, `>=` on tuples: element by element, as in Python.

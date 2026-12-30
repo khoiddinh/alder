@@ -31,6 +31,7 @@ enum {
 
 enum {
     ALDER_TYPE_ORDERED = 1u << 0, // maps and sets: a B-tree sorted by key, not a hash table
+    ALDER_TYPE_GC = 1u << 1,      // objects of this type can be part of a cycle: the cycle collector tracks them (§15)
 };
 
 /// Describes one heap type. Every object points at its type's info. Generated code emits one
@@ -79,8 +80,8 @@ typedef struct AlderObject {
     struct AlderObject* gc_prev; // cycle collector's list of possibly-cyclic objects (§15)
     struct AlderObject* gc_next;
     const AlderTypeInfo* type;
-    uint32_t flags; // ALDER_OBJ_*
-    uint32_t reserved;
+    uint32_t flags;    // ALDER_OBJ_*
+    uint32_t reserved; // a tracked object's generation (gc.c); a string's capacity
 } AlderObject;
 
 /// Immutable UTF-8 text, in one allocation. `data` is followed by a NUL for C interop.
@@ -248,8 +249,15 @@ AlderObject* alder_take_or_copy(AlderObject* obj);
 /// Takes one count on `obj` and returns it frozen: in place if nothing else can see it, else
 /// a frozen deep copy.
 AlderObject* alder_freeze(AlderObject* obj);
-/// `--rc-stats`: print the allocation and free counts to stderr.
+/// `--rc-stats`: print the allocation and free counts to stderr (after collecting cycles).
 void alder_rc_stats(void);
+
+// ---- the cycle collector (§15) ----
+
+/// `gc_collect()`: free the objects that only refer to each other. Returns how many there were.
+int64_t alder_gc_collect(void);
+/// How many objects the cycle collector is tracking.
+int64_t alder_gc_tracked(void);
 
 // ---- classes (§10) ----
 

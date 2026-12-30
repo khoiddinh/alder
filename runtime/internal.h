@@ -61,7 +61,75 @@ void rt_memo_put(CopyMemo* memo, AlderObject* key, AlderObject* value);
 int rt_deeply_unique(const AlderObject* obj);
 void rt_freeze(AlderObject* obj);
 
+// ---- per-thread state, and the cycle collector's lists (gc.c) ----
+
+enum { RT_GC_YOUNG = 1, RT_GC_OLD = 2 }; // a tracked object's generation, in its header's `reserved`
+
+/// Everything the runtime keeps per thread: allocation counts, and the cycle collector's two
+/// generations (circular lists through the header's gc links, each with a sentinel). The
+/// current region joins it later (§20).
+typedef struct RtThread {
+    int64_t allocs;
+    int64_t frees;
+    AlderObject gc_head[3];  // [RT_GC_YOUNG], [RT_GC_OLD]; [0] unused
+    int64_t gc_count[3];     // objects in each generation
+    int64_t gc_since;        // tracked allocations since the last collection
+    int64_t gc_young_limit;  // ... that start the next one
+    int64_t gc_old_after;    // the old generation's size after the last full collection
+    int gc_ready;
+    int gc_paused;           // runtime code holding uncounted references (a deep copy) is running
+    int gc_collecting;
+} RtThread;
+
+extern _Thread_local RtThread rt_thread;
+
+// Tracked allocations between collections of the young generation: RT_GC_YOUNG_MIN, doubling
+// after each collection that finds nothing (up to RT_GC_YOUNG_MAX), so a program that makes no
+// cycles (trees, linked lists) is rarely scanned.
+enum { RT_GC_YOUNG_MIN = 10000, RT_GC_YOUNG_MAX = 1 << 18 };
+
+void rt_gc_init(RtThread* t);
+/// Collect the young generation, and the old one too if it has doubled.
+void rt_gc_collect_auto(RtThread* t);
+
+/// Before allocating an object of a tracked type (so no half-made object is seen).
+static inline void rt_gc_before_alloc(RtThread* t) {
+    if (++t->gc_since >= t->gc_young_limit && !t->gc_paused && !t->gc_collecting) rt_gc_collect_auto(t);
+}
+
+static inline void rt_gc_link(RtThread* t, AlderObject* obj, int gen) {
+    AlderObject* head = &t->gc_head[gen];
+    AlderObject* last = head->gc_prev;
+    obj->gc_prev = last;
+    obj->gc_next = head;
+    last->gc_next = obj;
+    head->gc_prev = obj;
+    obj->reserved = (uint32_t)gen;
+    ++t->gc_count[gen];
+}
+
+static inline void rt_gc_track(RtThread* t, AlderObject* obj) {
+    if (!t->gc_ready) rt_gc_init(t);
+    rt_gc_link(t, obj, RT_GC_YOUNG);
+}
+
+static inline void rt_gc_untrack(RtThread* t, AlderObject* obj) {
+    obj->gc_prev->gc_next = obj->gc_next;
+    obj->gc_next->gc_prev = obj->gc_prev;
+    obj->gc_prev = obj->gc_next = NULL;
+    --t->gc_count[obj->reserved];
+}
+
+/// Around runtime code that allocates while an object holds references it hasn't counted yet.
+static inline void rt_gc_pause(void) { ++rt_thread.gc_paused; }
+static inline void rt_gc_resume(void) { --rt_thread.gc_paused; }
+
 // ---- maps and sets (map.c) ----
+
+/// Call `visit` on each reference a map's values hold (keys are never tracked).
+void rt_map_visit_refs(AlderMap* m, void (*visit)(AlderObject* child, void* ctx), void* ctx);
+/// Release everything in the map and leave it empty.
+void rt_map_clear(AlderMap* m);
 
 void rt_map_free_contents(AlderMap* m);
 AlderObject* rt_map_deep_copy(AlderMap* m, CopyMemo* memo, int nested);

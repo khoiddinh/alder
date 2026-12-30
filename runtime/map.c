@@ -893,6 +893,42 @@ void rt_map_free_contents(AlderMap* m) {
 }
 
 typedef struct {
+    Type* type;
+    void (*visit)(AlderObject* child, void* ctx);
+    void* ctx;
+} RefsCtx;
+
+static void refs_visit(void* ctx, char* key, char* value) {
+    (void)key;
+    RefsCtx* c = ctx;
+    for (int64_t k = 0; k < rt_ref_count(c->type->elem); ++k) {
+        AlderObject* obj = value_object(c->type, value, k);
+        if (obj) c->visit(obj, c->ctx);
+    }
+}
+
+void rt_map_visit_refs(AlderMap* m, void (*visit)(AlderObject* child, void* ctx), void* ctx) {
+    Type* t = m->header.type;
+    if (!rt_ref_count(t->elem) || !m->len) return;
+    RefsCtx c = {t, visit, ctx};
+    map_each(m, refs_visit, &c);
+}
+
+void rt_map_clear(AlderMap* m) {
+    rt_map_free_contents(m);
+    m->len = 0;
+    ++m->version;
+    m->used = 0;
+    m->entry_cap = 0;
+    m->index_cap = 0;
+    m->index = NULL;
+    m->entries = NULL;
+    m->root = NULL;
+    m->cached_key = NULL;
+    m->cached_slot = NULL;
+}
+
+typedef struct {
     AlderMap* copy;
     CopyMemo* memo;
     char* value; // scratch space for one value

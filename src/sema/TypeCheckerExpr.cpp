@@ -1891,9 +1891,9 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
         if (arity(1, 1)) checkExpr(value(0), types_.stringType(), "the panic message");
         return types_.voidType();
     }
-    if (n == "gc_collect") {
+    if (n == "gc_collect") { // how many objects in cycles it freed
         arity(0, 0);
-        return types_.voidType();
+        return types_.intType();
     }
     if (n == "free") {
         if (!arity(1, 1)) return types_.voidType();

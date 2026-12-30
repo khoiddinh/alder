@@ -14,14 +14,7 @@
 // Per-thread state and allocation
 // ============================================================================
 
-/// Everything the runtime tracks per thread: allocation counts now; the cycle collector's
-/// lists and the current region later (§15, §20).
-typedef struct AlderThreadState {
-    int64_t allocs;
-    int64_t frees;
-} AlderThreadState;
-
-static _Thread_local AlderThreadState alder_thread;
+_Thread_local RtThread rt_thread;
 
 _Noreturn void rt_out_of_memory(void) {
     fflush(stdout);
@@ -47,9 +40,12 @@ void* rt_realloc(void* old, size_t size) {
     return p;
 }
 
-void rt_count_free(void) { ++alder_thread.frees; }
+void rt_count_free(void) { ++rt_thread.frees; }
 
 void* rt_alloc_object(const AlderTypeInfo* type, size_t size) {
+    RtThread* t = &rt_thread;
+    int gc_tracked = type->flags & ALDER_TYPE_GC;
+    if (gc_tracked) rt_gc_before_alloc(t);
     AlderObject* obj = rt_malloc(size);
     obj->rc = 1;
     obj->gc_prev = NULL;
@@ -57,18 +53,20 @@ void* rt_alloc_object(const AlderTypeInfo* type, size_t size) {
     obj->type = type;
     obj->flags = 0;
     obj->reserved = 0;
-    ++alder_thread.allocs;
+    if (gc_tracked) rt_gc_track(t, obj);
+    ++t->allocs;
     return obj;
 }
 
-int64_t alder_alloc_count(void) { return alder_thread.allocs; }
-int64_t alder_free_count(void) { return alder_thread.frees; }
+int64_t alder_alloc_count(void) { return rt_thread.allocs; }
+int64_t alder_free_count(void) { return rt_thread.frees; }
 
 void alder_rc_stats(void) {
+    alder_gc_collect(); // cycles left at exit aren't leaks
     fflush(stdout);
-    int64_t live = alder_thread.allocs - alder_thread.frees;
-    fprintf(stderr, "rc-stats: %lld allocated, %lld freed, %lld live\n", (long long)alder_thread.allocs,
-            (long long)alder_thread.frees, (long long)live);
+    int64_t live = rt_thread.allocs - rt_thread.frees;
+    fprintf(stderr, "rc-stats: %lld allocated, %lld freed, %lld live\n", (long long)rt_thread.allocs,
+            (long long)rt_thread.frees, (long long)live);
 }
 
 // ============================================================================
@@ -107,7 +105,9 @@ static void retain_elements(const AlderList* list, int64_t start, int64_t count)
 }
 
 void alder_free(AlderObject* obj) {
-    ++alder_thread.frees;
+    RtThread* t = &rt_thread;
+    ++t->frees;
+    if (obj->gc_next) rt_gc_untrack(t, obj);
     if (rt_is_object(obj)) {
         rt_object_free_fields(obj);
     } else if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET) {
@@ -205,7 +205,9 @@ AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
 
 AlderObject* alder_deep_copy(AlderObject* obj) {
     CopyMemo memo = {NULL, NULL, 0, 0};
+    rt_gc_pause(); // a copy holds its original's references, uncounted, until they're copied too
     AlderObject* copy = rt_deep_copy(obj, &memo, 0);
+    rt_gc_resume();
     free(memo.keys);
     free(memo.values);
     return copy;

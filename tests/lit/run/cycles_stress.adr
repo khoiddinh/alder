@@ -1,0 +1,38 @@
+# Many cycles, never collected by hand: the collector runs on its own as they're made, while
+# a long-lived structure (which it must keep) is changed under it. Run under AddressSanitizer
+# by the lit-asan suite, this catches the collector freeing something still in use.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+class Node:
+    value: int
+    links: list[Node]
+
+    fn __init__(self, value: int) -> void:
+        self.value = value
+        self.links = []
+
+fn main() -> void:
+    keep: list[Node] = []
+    for i in range(50):
+        keep.append(Node(i))
+    total = 0
+    for round in range(4000):
+        a = Node(round)
+        b = Node(round + 1)
+        a.links.append(b)
+        b.links.append(a)
+        b.links.append(keep[round % 50])
+        if round % 7 == 0:
+            keep[round % 50].links.append(keep[(round * 3) % 50])
+        if round % 11 == 0:
+            keep[round % 50] = a
+        total += len(a.links) + len(b.links)
+    sum = 0
+    for n in keep:
+        sum += n.value
+    print(total, sum)
+
+# CHECK: 12000 {{[0-9]+}}
+# CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

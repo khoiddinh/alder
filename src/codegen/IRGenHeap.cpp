@@ -22,7 +22,7 @@ constexpr unsigned kStringChars = 2;
 constexpr unsigned kListLen = 1, kListCap = 2, kListData = 3;
 constexpr unsigned kViewList = 0, kViewStart = 1, kViewLen = 2;
 constexpr uint32_t kKindList = 2, kKindView = 3, kKindMap = 4, kKindSet = 5, kObjImmortal = 8;
-constexpr uint32_t kTypeOrdered = 1;
+constexpr uint32_t kTypeOrdered = 1, kTypeGc = 2;
 constexpr uint32_t kKeyInt = 1, kKeyUInt = 2, kKeyFloat = 3, kKeyBool = 4, kKeyString = 5;
 
 int64_t countCodePoints(const std::string& text) {
@@ -95,6 +95,7 @@ llvm::Constant* IRGen::typeInfo(const Type* type) {
         elemSize = static_cast<int64_t>(sizeOf(lower(type->elem)));
         elemInfo = elementTypeInfo(type->elem);
     }
+    if (mayFormCycle({type, nullptr})) flags |= kTypeGc;
     llvm::Constant* value = llvm::ConstantStruct::get(
         typeInfoTy_, {cString(type->str()), builder_.getInt32(kind), builder_.getInt32(flags),
                       builder_.getInt64(elemSize), elemInfo, builder_.getInt32(keyKind), builder_.getInt32(keySize)});

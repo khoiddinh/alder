@@ -23,7 +23,7 @@ using llvm::dyn_cast_or_null;
 using llvm::isa;
 
 namespace {
-constexpr uint32_t kKindClass = 6;
+constexpr uint32_t kKindClass = 6, kTypeGc = 2; // runtime/alder_rt.h
 constexpr uint32_t kKindStruct = 8;
 constexpr uint64_t kHeaderSize = 40; // sizeof(AlderObject)
 } // namespace
@@ -514,7 +514,8 @@ llvm::Constant* IRGen::boxInfo(const Symbol* sym) {
         builder_.CreateRet(builder_.CreateCall(runtime(Runtime::BufToString), {buf}));
     });
     llvm::Constant* base = llvm::ConstantStruct::get(
-        typeInfoTy_, {cString(sym->name), builder_.getInt32(kKindClass), builder_.getInt32(0),
+        typeInfoTy_, {cString(sym->name), builder_.getInt32(kKindClass),
+                      builder_.getInt32(mayFormCycle({nullptr, sym}) ? kTypeGc : 0),
                       builder_.getInt64(static_cast<int64_t>(sizeOf(box))), llvm::ConstantPointerNull::get(ptr),
                       builder_.getInt32(0), builder_.getInt32(0)});
     llvm::Constant* info =

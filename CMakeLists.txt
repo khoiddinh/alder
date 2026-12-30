@@ -50,6 +50,7 @@ add_library(alder_core STATIC
   src/codegen/IRGenHeap.cpp
   src/codegen/IRGenMaps.cpp
   src/codegen/IRGenClasses.cpp
+  src/codegen/IRGenCycles.cpp
     src/codegen/IRGenOptionals.cpp
     src/codegen/IRGenErrors.cpp
     src/codegen/IRGenStructs.cpp
@@ -69,7 +70,7 @@ endif()
 target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 # ---- Runtime library (linked into every compiled Alder program) ----
-add_library(alder_rt STATIC runtime/core.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c)
+add_library(alder_rt STATIC runtime/core.c runtime/gc.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c)
 set_target_properties(alder_rt PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
 
@@ -93,6 +94,7 @@ FetchContent_MakeAvailable(googletest)
 enable_testing()
 add_executable(alder_unit_tests
   tests/unit/DiagnosticTest.cpp
+  tests/unit/GcTest.cpp
   tests/unit/LexerTest.cpp
   tests/unit/ParserTest.cpp
   tests/unit/ResolverTest.cpp
@@ -100,7 +102,8 @@ add_executable(alder_unit_tests
   tests/unit/TypeCheckerTest.cpp
   tests/unit/VersionTest.cpp
 )
-target_link_libraries(alder_unit_tests PRIVATE alder_core GTest::gtest_main)
+target_link_libraries(alder_unit_tests PRIVATE alder_core alder_rt GTest::gtest_main)
+target_include_directories(alder_unit_tests PRIVATE runtime)
 include(GoogleTest)
 gtest_discover_tests(alder_unit_tests)
 

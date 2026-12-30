@@ -5,7 +5,7 @@
 // where the fields holding counted references are; it doesn't need to know anything else
 // about the fields. Objects can form cycles, so every walk here copes with them: a deep copy
 // remembers each object before copying its fields, and freezing stops at frozen objects.
-// (Freeing a cycle never reaches count zero: cycles leak until the cycle collector, §15.)
+// (A cycle's counts never reach zero: the cycle collector, gc.c, frees those.)
 #include "internal.h"
 
 #include <string.h>

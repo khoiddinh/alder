@@ -483,7 +483,7 @@ llvm::Value* IRGen::emitBuiltinCall(CallExpr* call, const std::string& name) {
         llvm::Value* prompt = call->args.empty() ? llvm::ConstantPointerNull::get(builder_.getPtrTy()) : arg(0);
         return builder_.CreateCall(runtime(Runtime::Input), {prompt}, "line");
     }
-    if (name == "gc_collect") return nullptr; // nothing to collect until §15
+    if (name == "gc_collect") return builder_.CreateCall(runtime(Runtime::GcCollect), {}, "collected");
     if (name == "abs") {
         llvm::Value* v = arg(0);
         if (type->is(TypeKind::Float)) return builder_.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, v);

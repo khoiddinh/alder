@@ -29,6 +29,7 @@ namespace alder {
 namespace {
 
 constexpr uint32_t kKindClass = 6, kKindInterface = 7; // ALDER_KIND_* in runtime/alder_rt.h
+constexpr uint32_t kTypeGc = 2;                        // ALDER_TYPE_GC
 constexpr unsigned kHeaderType = 3;                    // field number in alder.header
 
 } // namespace
@@ -112,7 +113,8 @@ void IRGen::emitClassInfo(ClassLayout& layout) {
         return functions_.at(fn);
     };
     llvm::Constant* base = llvm::ConstantStruct::get(
-        typeInfoTy_, {cString(cls->name), builder_.getInt32(kKindClass), builder_.getInt32(0),
+        typeInfoTy_, {cString(cls->name), builder_.getInt32(kKindClass),
+                      builder_.getInt32(mayFormCycle({nullptr, cls}) ? kTypeGc : 0),
                       builder_.getInt64(static_cast<int64_t>(dl.getTypeAllocSize(layout.type))),
                       llvm::ConstantPointerNull::get(ptr), builder_.getInt32(0), builder_.getInt32(0)});
     llvm::Constant* info =

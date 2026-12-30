@@ -55,6 +55,8 @@ public:
     void check(ModuleNode* module);
     /// Where types are made (code generation needs a few the program doesn't name).
     TypeContext& types() { return types_; }
+    bool isSubclass(const Symbol* cls, const Symbol* base) const; // `cls` is `base` or derives from it
+    bool implements(const Symbol* cls, const Symbol* iface) const;
 
     /// The compile-time value of a `const` symbol, if it has one.
     const ConstValue* constValue(Symbol* sym);
@@ -198,8 +200,6 @@ private:
 
     // ---- rules ----
     bool assignable(const Type* from, const Type* to) const;
-    bool isSubclass(const Symbol* cls, const Symbol* base) const;
-    bool implements(const Symbol* cls, const Symbol* iface) const;
     void reportMismatch(Expr* expr, const Type* found, const Type* expected, const std::string& context);
     bool isPlace(Expr* expr) const;
     /// If modifying through `expr` is forbidden, the reason; otherwise nullopt.

@@ -1,0 +1,114 @@
+# The cycle collector frees objects that only refer to each other: two nodes, a self-loop, a
+# ring of many, cycles through a list, a map, an interface (a class and a boxed struct) and a
+# base-class field. `gc_collect()` says how many objects it freed; objects still reachable are
+# kept, and what only garbage reaches goes too. Cycles left at exit are collected before
+# `--rc-stats` counts.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+interface Thing:
+    fn name(self) -> string
+
+class Node:
+    value: int
+    next: Node?
+
+    fn __init__(self, value: int) -> void:
+        self.value = value
+        self.next = none
+
+class Holder{Thing}:
+    things: list[Thing]
+    fn __init__(self) -> void:
+        self.things = []
+    fn name(self) -> string:
+        return "holder"
+
+struct Tag{Thing}:
+    label: string
+    owner: list[Thing]
+    fn name(self) -> string:
+        return self.label
+
+class Graph:
+    edges: map[string, list[Graph]]
+    fn __init__(self) -> void:
+        self.edges = {}
+
+class Base:
+    pass
+
+class Linked(Base):
+    other: Base?
+    fn __init__(self) -> void:
+        self.other = none
+
+fn ring(n: int) -> Node:
+    first = Node(0)
+    last = first
+    for i in range(1, n):
+        node = Node(i)
+        last.next = node
+        last = node
+    last.next = first
+    return first
+
+fn main() -> void:
+    a = Node(1)
+    b = Node(2)
+    a.next = b
+    b.next = a
+    print("held:", gc_collect())
+    a = Node(3)
+    b = Node(4)
+    print("two nodes:", gc_collect())
+
+    me = Node(5)
+    me.next = me
+    me = Node(6)
+    print("self-loop:", gc_collect())
+
+    r = ring(1000)
+    print("ring held:", gc_collect(), r.value)
+    r = ring(1)
+    print("ring:", gc_collect())
+
+    h = Holder()
+    h.things.append(h)
+    h = Holder()
+    print("through a list:", gc_collect())
+
+    t = Tag("t", [])
+    t.owner.append(t)
+    t = Tag("u", [])
+    print("boxed struct:", gc_collect())
+
+    g = Graph()
+    g.edges["self"] = [g, Graph()]
+    g = Graph()
+    print("through a map:", gc_collect())
+
+    x = Linked()
+    y = Linked()
+    x.other = y
+    y.other = x
+    x = Linked()
+    y = Linked()
+    print("base-class field:", gc_collect())
+
+    left = Node(7)
+    left.next = left
+    print("left for exit:", left.value)
+
+# CHECK: held: 0
+# CHECK-NEXT: two nodes: 2
+# CHECK-NEXT: self-loop: 1
+# CHECK-NEXT: ring held: 0 0
+# CHECK-NEXT: ring: 1000
+# CHECK-NEXT: through a list: 2
+# CHECK-NEXT: boxed struct: 2
+# CHECK-NEXT: through a map: 5
+# CHECK-NEXT: base-class field: 2
+# CHECK-NEXT: left for exit: 7
+# CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

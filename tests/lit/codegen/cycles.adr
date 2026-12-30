@@ -1,0 +1,35 @@
+# Only objects whose type can lead back to itself are tracked by the cycle collector: their
+# type info has ALDER_TYPE_GC (the third field, 2). A class with a field of its own type is;
+# one with only numbers and strings isn't, nor a list of it; a list that a tracked class holds
+# and that holds it back is. A class is tracked if a subclass can be on a cycle through a
+# base-class field.
+#
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
+
+class Tree:
+    kids: list[Tree] = []
+    size: int = 0
+
+class Point:
+    x: int = 0
+    name: string = ""
+
+class Base:
+    pass
+
+class Child(Base):
+    up: Base? = none
+
+fn main() -> void:
+    t = Tree()
+    ps = [Point()]
+    c = Child()
+    c.up = Base()
+    print(len(t.kids), len(ps))
+
+# CHECK-DAG: @"alder.type.list[Tree]" = {{.*}} { ptr @{{.*}}, i32 2, i32 2,
+# CHECK-DAG: @"alder.type.list[Point]" = {{.*}} { ptr @{{.*}}, i32 2, i32 0,
+# CHECK-DAG: @alder.class_info.Tree = {{.*}} %alder.typeinfo { ptr @{{.*}}, i32 6, i32 2,
+# CHECK-DAG: @alder.class_info.Point = {{.*}} %alder.typeinfo { ptr @{{.*}}, i32 6, i32 0,
+# CHECK-DAG: @alder.class_info.Child = {{.*}} %alder.typeinfo { ptr @{{.*}}, i32 6, i32 2,
+# CHECK-DAG: @alder.class_info.Base = {{.*}} %alder.typeinfo { ptr @{{.*}}, i32 6, i32 0,
