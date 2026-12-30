@@ -1,0 +1,119 @@
+# Generic typing: type arguments inferred from arguments (named values first, then literals),
+# written out (`max[float]`, `Stack[int]()`), or taken from a struct's fields; each use makes
+# a copy for its type arguments, listed after the program. Generic bodies are checked once,
+# against their constraints: what a type parameter supports, constraints not satisfied, type
+# arguments that can't be inferred or disagree, `Self` interfaces only as constraints, and
+# generic code that keeps needing larger copies of itself.
+#
+# RUN: split-file %s %t
+# RUN: %alderc --dump-types %t/ok.adr 2>&1 | %FileCheck %s --check-prefix=OK
+# RUN: not %alderc --dump-types %t/errors.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=ERR
+# RUN: not %alderc --dump-types %t/deep.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=DEEP
+
+#--- ok.adr
+fn max[T: Comparable](a: T, b: T) -> T:
+    if a < b:
+        return b
+    return a
+
+class Stack[T]:
+    items: list[T]
+    fn __init__(self) -> void:
+        self.items = []
+    fn push(self, x: T) -> void:
+        self.items.append(x)
+
+struct Pair[A, B]:
+    first: A
+    second: B
+
+fn main() -> void:
+    small: int{8} = 1
+    a = max(small, 2)
+    b = max[float](1, 2.5)
+    s = Stack[string]()
+    s.push("x")
+    p = Pair("age", [1])
+    print(a, b, p.second)
+
+# OK: fn max[T: Comparable](a: T, b: T) -> T
+# OK: class Stack[T]
+# OK-NEXT:   field items: list[T]
+# OK: struct Pair[A, B]
+# OK: fn main() -> void
+# OK-NEXT:   18:5 small: int{8}
+# OK-NEXT:   19:5 a: int{8}
+# OK-NEXT:   20:5 b: float
+# OK-NEXT:   21:5 s: Stack[string]
+# OK-NEXT:   23:5 p: Pair[string, list[int]]
+# OK: fn max[int{8}](a: int{8}, b: int{8})
+# OK: fn max[float](a: float, b: float)
+# OK: class Stack[string]
+# OK-NEXT:   field items: list[string]
+# OK: struct Pair[string, list[int]]
+# OK-NEXT:   field first: string
+# OK-NEXT:   field second: list[int]
+
+#--- errors.adr
+class Box:
+    pass
+
+fn biggest[T](a: T, b: T) -> T:
+    if a < b:
+        return b
+    return a
+
+fn total[T: Number](xs: list[T]) -> T:
+    t = xs[0]
+    for x in xs:
+        t = t + x
+    return t + 1
+
+fn first[T: Comparable](xs: list[T]) -> T:
+    return xs[0]
+
+fn make[T]() -> list[T]:
+    return []
+
+fn name[T](x: T) -> int:
+    return x.size
+
+struct Pair[A, B]:
+    first: A
+    second: B
+
+    fn swapped(self) -> Pair[B, A]:
+        return Pair(self.second, self.first)
+
+fn main() -> void:
+    print(first([Box()]))
+    print(make())
+    x: Comparable = 3
+    print(first[int, int]([1]))
+
+# ERR: errors.adr:5:8: error: `T` values can't be compared with `<`
+# ERR: help: add a constraint: `T: Comparable`
+# ERR: errors.adr:13:16: error: the right side of `+` should be `T`, but it's `int`
+# ERR: errors.adr:22:14: error: `T` is a type parameter, so it has no fields
+# ERR: errors.adr:29:21: error: `self.second` is part of `self`, which is read-only in struct methods, but argument 1 (`first`) of `Pair` isn't `final`, so the function could modify it
+# ERR: help: pass `copy(self.second)` instead
+# ERR: errors.adr:32:11: error: `Box` can't be `T` in `first`: it isn't `Comparable`
+# ERR: errors.adr:15:10: note: `T` must be `Comparable`
+# ERR: help: `Box` has no method `__eq__`
+# ERR: errors.adr:33:11: error: can't tell what `T` is in this call to `make`
+# ERR: help: write it out, like `make[int](...)`
+# ERR: errors.adr:34:8: error: `Comparable` uses `Self`, so it can only be a constraint
+# ERR: help: write a generic function instead: `fn f[T: Comparable](x: T)`
+# ERR: errors.adr:35:11: error: `first` takes 1 type argument, but 2 were given
+
+#--- deep.adr
+fn deep[T](x: T, n: int) -> int:
+    if n == 0:
+        return 0
+    return deep([x], n - 1)
+
+fn main() -> void:
+    print(deep(1, 3))
+
+# DEEP: deep.adr:4:12: error: using `deep` here needs ever more copies of generic code
+# DEEP: note: starting from `deep[int]`, each copy needs another with larger type arguments

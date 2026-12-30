@@ -171,14 +171,15 @@ static void release_key(Type* t, const char* slot) {
     if (t->key_kind == ALDER_KEY_STRING) rt_release((AlderObject*)load_string(slot));
 }
 
-static AlderObject* value_object(const char* slot) {
+/// The `k`th reference a value holds (see rt_ref_count).
+static AlderObject* value_object(Type* t, const char* slot, int64_t k) {
     AlderObject* obj;
-    memcpy(&obj, slot, sizeof obj);
+    memcpy(&obj, rt_ref_at(t->elem, slot, k), sizeof obj); // values may be unaligned in a slot
     return obj;
 }
 
 static void release_value(Type* t, const char* slot) {
-    if (t->elem) rt_release(value_object(slot));
+    for (int64_t k = 0; k < rt_ref_count(t->elem); ++k) rt_release(value_object(t, slot, k));
 }
 
 static void format_key(AlderBuf* buf, Type* t, const void* key) {
@@ -679,7 +680,8 @@ void alder_map_pop(AlderMap* m, const void* key, void* value_out, const AlderLoc
 typedef struct {
     Type* type;
     AlderList* list;
-    int values;
+    int values;           // 0: keys, 1: values, 2: (key, value) tuples
+    int64_t value_offset; // for tuples: where the value goes in the element
 } ListCtx;
 
 static void append_to_list(void* ctx, char* key, char* value) {
@@ -688,9 +690,15 @@ static void append_to_list(void* ctx, char* key, char* value) {
     if (list->len == list->cap) alder_list_grow(list, list->len + 1); // `range` doesn't know its length
     int64_t size = list->header.type->elem_size;
     char* at = (char*)list->data + list->len * size;
-    if (c->values) {
+    if (c->values == 2) {
+        memset(at, 0, (size_t)size);
+        memcpy(at, key, (size_t)c->type->key_size);
+        retain_key(c->type, key);
+        memcpy(at + c->value_offset, value, (size_t)c->type->elem_size);
+        for (int64_t k = 0; k < rt_ref_count(c->type->elem); ++k) rt_retain(value_object(c->type, value, k));
+    } else if (c->values) {
         memcpy(at, value, (size_t)size);
-        if (c->type->elem) rt_retain(value_object(value));
+        for (int64_t k = 0; k < rt_ref_count(c->type->elem); ++k) rt_retain(value_object(c->type, value, k));
     } else {
         memcpy(at, key, (size_t)size);
         retain_key(c->type, key);
@@ -698,14 +706,17 @@ static void append_to_list(void* ctx, char* key, char* value) {
     ++list->len;
 }
 
-static AlderList* to_list(AlderMap* m, const AlderTypeInfo* list_type, int values) {
-    ListCtx ctx = {m->header.type, alder_list_new(list_type, m->len), values};
+static AlderList* to_list(AlderMap* m, const AlderTypeInfo* list_type, int values, int64_t value_offset) {
+    ListCtx ctx = {m->header.type, alder_list_new(list_type, m->len), values, value_offset};
     map_each(m, append_to_list, &ctx);
     return ctx.list;
 }
 
-AlderList* alder_map_keys(AlderMap* m, const AlderTypeInfo* list_type) { return to_list(m, list_type, 0); }
-AlderList* alder_map_values(AlderMap* m, const AlderTypeInfo* list_type) { return to_list(m, list_type, 1); }
+AlderList* alder_map_keys(AlderMap* m, const AlderTypeInfo* list_type) { return to_list(m, list_type, 0, 0); }
+AlderList* alder_map_values(AlderMap* m, const AlderTypeInfo* list_type) { return to_list(m, list_type, 1, 0); }
+AlderList* alder_map_items(AlderMap* m, const AlderTypeInfo* list_type, int64_t value_offset) {
+    return to_list(m, list_type, 2, value_offset);
+}
 
 // ---- set operations ----
 
@@ -765,7 +776,7 @@ static int bt_range(Type* t, AlderBNode* x, const void* lo, const void* hi, List
 }
 
 AlderList* alder_map_range(AlderMap* m, const void* lo, const void* hi, const AlderTypeInfo* list_type) {
-    ListCtx ctx = {m->header.type, alder_list_new(list_type, 0), 0};
+    ListCtx ctx = {m->header.type, alder_list_new(list_type, 0), 0, 0};
     bt_range(m->header.type, m->root, lo, hi, &ctx);
     return ctx.list;
 }
@@ -892,11 +903,13 @@ static void copy_visit(void* ctx, char* key, char* value) {
     Type* t = c->copy->header.type;
     if (c->value) {
         memcpy(c->value, value, (size_t)t->elem_size);
-        if (rt_holds_modifiable(t->elem)) {
-            AlderObject* obj = rt_deep_copy(value_object(value), c->memo, 1);
-            memcpy(c->value, &obj, sizeof obj); // a view's start and length are kept as they are
-        } else if (t->elem) {
-            rt_retain(value_object(value));
+        for (int64_t k = 0; k < rt_ref_count(t->elem); ++k) {
+            if (rt_holds_modifiable(t->elem)) {
+                AlderObject* obj = rt_deep_copy(value_object(t, value, k), c->memo, 1);
+                memcpy(rt_ref_at(t->elem, c->value, k), &obj, sizeof obj); // a view keeps its start and length
+            } else {
+                rt_retain(value_object(t, value, k));
+            }
         }
     }
     alder_map_set(c->copy, key, c->value);
@@ -915,27 +928,29 @@ AlderObject* rt_map_deep_copy(AlderMap* m, CopyMemo* memo, int nested) {
 
 typedef struct {
     int unique;
+    Type* type;
 } UniqueCtx;
 
 static void unique_visit(void* ctx, char* key, char* value) {
     (void)key;
     UniqueCtx* c = ctx;
-    if (c->unique && !rt_deeply_unique(value_object(value))) c->unique = 0;
+    for (int64_t k = 0; k < rt_ref_count(c->type->elem); ++k)
+        if (c->unique && !rt_deeply_unique(value_object(c->type, value, k))) c->unique = 0;
 }
 
 int rt_map_deeply_unique(const AlderMap* m) {
     if (!rt_holds_modifiable(m->header.type->elem)) return 1;
-    UniqueCtx ctx = {1};
+    UniqueCtx ctx = {1, m->header.type};
     map_each(m, unique_visit, &ctx);
     return ctx.unique;
 }
 
 static void freeze_visit(void* ctx, char* key, char* value) {
-    (void)ctx;
     (void)key;
-    rt_freeze(value_object(value));
+    Type* t = ctx;
+    for (int64_t k = 0; k < rt_ref_count(t->elem); ++k) rt_freeze(value_object(t, value, k));
 }
 
 void rt_map_freeze(AlderMap* m) {
-    if (rt_holds_modifiable(m->header.type->elem)) map_each(m, freeze_visit, NULL);
+    if (rt_holds_modifiable(m->header.type->elem)) map_each(m, freeze_visit, (void*)m->header.type);
 }

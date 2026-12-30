@@ -41,7 +41,7 @@ Each feature below comes with a short **Design note** explaining why it works th
 
 ## Compiling
 
-*(available now for programs using numbers, bools, strings, lists, views, maps, sets, classes, interfaces, optionals, functions, `ref` parameters, globals and control flow, §6–11; the rest as marked)*
+*(available now for programs using numbers, bools, strings, lists, views, maps, sets, classes, interfaces, optionals, errors, functions, `ref` parameters, globals and control flow, §6–12; the rest as marked)*
 
 ```
 alderc <source.adr>                 # compile to a binary named after the source file
@@ -724,7 +724,7 @@ for name in scores.range("a", "b"):      # a new list of the keys from "a" up to
 - **Missing keys panic** with the key in the message: `m[k]`, `m.pop(k)` and `s.remove(x)` (Python raises `KeyError`); so do `first()` and `last()` on an empty map or set.
 - `m[k] += v` looks `k` up, evaluates `v`, then stores with a second lookup, as Python does, so `v` may safely change the map.
 - `final` works as for lists: a final map or set is deeply unmodifiable.
-- `m.keys()` and `m.values()` return new lists. `m.items()` can only be used directly in a `for` loop until tuples arrive (§13); then it gives `(K, V)` tuples.
+- `m.keys()` and `m.values()` return new lists. `m.items()` returns a new `list[(K, V)]` of tuples; looping over it directly (`for k, v in m.items():`) walks the map in place without building the list.
 
 > **Design note.** Python's `dict` keeps insertion order and C++ offers both `std::map` (sorted) and `std::unordered_map`. Alder defaults to the fast hash table, and one modifier switches to a sorted B-tree when order matters, with range queries that a hash table can't offer.
 
@@ -732,7 +732,7 @@ for name in scores.range("a", "b"):      # a new list of the keys from "a" up to
 
 ## Classes
 
-*(available now, §10; generic classes §14, error classes §12)*
+*(available now)*
 
 Classes are modelled on Python, with two differences: fields are declared with types, and there is single inheritance plus interfaces.
 
@@ -874,8 +874,6 @@ fn main() -> int:
 
 ## Structs
 
-*(planned, §13)*
-
 A `struct` is a **value type**: like an `int`, it's stored directly in variables, fields and lists, and copied on assignment. There's no header, no reference count and no heap allocation. Use structs for small data such as points, colours, ranges and records, where C++ would use a plain `struct`.
 
 ```python
@@ -931,8 +929,6 @@ fn main() -> int:
 
 ## Tuples
 
-*(planned, §13)*
-
 A tuple groups a fixed number of values, possibly of different types, without declaring a struct. It's written with parentheses and commas, and its type is written the same way:
 
 ```python
@@ -950,14 +946,18 @@ for name, age in people:                      # loop bindings unpack each tuple
     print(name, age)
 for i, v in enumerate(xs):                    # enumerate gives (index, element) pairs
     print(i, v)
+for (i: int, v: float) in pairs:              # the typed form of the same unpacking
+    print(i, v)
+for pair in enumerate(xs):                    # one name gets the whole (int, T) tuple
+    print(pair)
 ```
 
 A tuple is an **anonymous struct** with numbered fields: a plain value, stored inline with no heap allocation and copied on assignment. Returning `(int, int)` costs the same as returning two ints in registers, and a `list[(int, float)]` is one contiguous block. Copying a tuple that holds a list or string copies the reference, not the object, just like a struct field.
 
-- **Immutable.** Elements can't be assigned (`p[0] = 5` is an error); build a new tuple instead. Since tuples are copied values, nothing else could see the change anyway, so allowing it would only be confusing.
+- **Immutable.** Elements can't be assigned (`p[0] = 5` is an error), and neither can a struct element's fields (`p[0].x = 5`); build a new tuple instead. A list or object element can still be changed through its reference (`p[1].append(4)`), as in Python. Since tuples are copied values, nothing else could see the change anyway, so allowing it would only be confusing.
 - **Constant indexes only.** `p[0]` and `p[1]` work, as does `p[-1]`. `p[i]` with a variable `i` is an error, because the elements can have different types. Unpack instead, or use a list.
 - **Exact unpacking.** `a, b = (1, 2, 3)` is a compile error, since the length is part of the type. Use `_` for values you don't need: `q, _ = divmod(17, 5)`.
-- **Unpacking declares or assigns** each name by the usual rules (see [Variables](#variables-and-type-inference)). Each name gets the element's value. A list, string or object element is shared, not copied, just as with `=`, so `ys, n = (xs, 5)` makes `ys` the same list as `xs`. There's no `ref` unpacking, because tuple elements can't be modified anyway. Large struct elements aren't physically copied when neither the tuple nor the new name is changed afterwards; the compiler reads them in place.
+- **Unpacking declares or assigns** each name by the usual rules (see [Variables](#variables-and-type-inference)). Each name gets the element's value. A list, string or object element is shared, not copied, just as with `=`, so `ys, n = (xs, 5)` makes `ys` the same list as `xs`. There's no `ref` unpacking, because tuple elements can't be modified anyway. Large struct elements aren't physically copied when neither the tuple nor the new name is changed afterwards; the compiler reads them in place *(planned, §23)*.
 - **`_` is the wildcard:** it matches one element and throws it away, so it's never declared or read and can appear several times (`_, y, _ = point3`).
 - **`final` applies to every name** when it starts the unpacking: `final a, _ = pair` declares `a` as final and discards the second element. As with `final x = v`, each name must be new. To make only some names final, or to write types, use the parenthesised form: `(final a: int, b: int) = pair`.
 
@@ -978,8 +978,6 @@ Use a struct when the values have meaning worth naming (`Point(x, y)` rather tha
 ---
 
 ## Generics
-
-*(planned, §14)*
 
 Functions, classes, structs and interfaces can take **type parameters** in `[]` (Python 3.12 syntax). Each concrete type gets its own compiled copy (like C++ templates), so generic code runs exactly as fast as hand-written code for each type.
 
@@ -1027,8 +1025,14 @@ fn main() -> int raises EmptyError:
   | `Printable` | `__str__` | all built-in types |
   | `Number` | `+ - * /` | int, float, sized numbers |
 
-- In an interface, `Self` means "the type implementing this interface": `interface Comparable: fn __lt__(self, other: Self) -> bool`.
+- In an interface, `Self` means "the type implementing this interface": `interface Comparable: fn __lt__(self, other: Self) -> bool`. An interface that uses `Self` can only be a constraint, not the type of a value, because a value of it wouldn't say which type `Self` is.
+- **A class satisfies a constraint** if it lists the interface in `{}`, or simply has its methods with matching signatures: `Money` with `__lt__`, `__le__`, `__gt__`, `__ge__` and `__eq__` is `Comparable` without saying so. Your own `interface Printable` replaces the std one of that name.
+- **Type arguments are inferred** from the arguments: named values decide first, then literals adapt, so `max(x, 0)` with `x: int{8}` uses `int{8}`. A struct's are inferred from its fields (`Pair("age", 42)`), a class's from its `__init__`. Write them out when nothing says (`make[int]()`), or to choose (`max[float](1, 2.5)`).
+- **Generic code assumes the worst about `T`**: since `T` could be a list or an object, the `final` rules treat it like one. A struct method returning its own fields in a new value writes `Pair(copy(self.second), copy(self.first))`; for numbers and strings, `copy` costs nothing.
+- **Generic methods** (`fn map[U](self, ...)`) are called directly, never through the vtable, so they can't be overridden, and can't be called through an interface value. Interfaces can be generic too: `class Box{Container[int]}`, `class Cell[T]{Container[T]}`.
+- **Each list of type arguments is compiled once**, as ordinary code (`max[int]`, `Stack[string]`). Generic code that keeps needing larger copies of itself (`f[list[T]]` inside `f[T]`) is a compile error.
 - `list[T]`, `view[T]`, `channel[T]` and `thread[T]` are ordinary generic types from std.
+- Not yet: constraints with type arguments (`T: Container[int]`), and explicit type arguments on a method call (`s.map[int](...)`; let them be inferred).
 
 > **Design note.** Without generics, reusable containers would have to go through interfaces, meaning a dynamic call per operation and boxed values. Generating a copy per type gives C++ template speed; checking against interface constraints gives Rust/Swift-quality error messages.
 
@@ -1073,7 +1077,7 @@ An optional **must be opened with `match`** (OCaml-style). Using `n.value` direc
 
 ## Errors
 
-*(panics from `panic`, `assert`, division and modulo by zero, bad shifts and a zero `range` step, out-of-range indexes, `pop` on an empty list, missing map keys and changing a map during a loop available now, §6–8b; integer overflow §17; stack traces §24; errors §12)*
+*(panics from `panic`, `assert`, division and modulo by zero, bad shifts and a zero `range` step, out-of-range indexes, `pop` on an empty list, missing map keys and changing a map during a loop available now, §6–8b; errors (`raise`, `try`) §12; integer overflow §17; stack traces §24)*
 
 Alder separates two kinds of errors:
 
@@ -1114,7 +1118,7 @@ fn parse_port(s: string) -> int raises ValueError, PortError:
     return n
 ```
 
-- `Error` (from std) has a `message: string` field and a `__str__`. Make your own error types by extending it or one of its subclasses.
+- `Error` (from std) has a `message: string` field, set by `Error(message)`, and a `__str__` that returns it. Make your own error types by extending it or one of its subclasses (`ValueError` and `IOError` are two).
 - Listing a base class covers its subclasses: `raises Error` covers everything.
 - **Checked by the compiler:** a function may only raise (or let through) errors its `raises` list covers. Calling a raising function without handling the error is a compile error that says which error is unhandled.
 
@@ -1147,7 +1151,9 @@ finally:
     print("done")                       # always runs: success, error, return or break
 ```
 
-- `except` clauses are checked in order; a clause for a base class also catches its subclasses. An `except` for an error nothing in the block can raise is a compile error.
+- `except` clauses are checked in order; a clause for a base class also catches its subclasses. An `except` for an error nothing in the block can raise, or one an earlier clause already catches, is a compile error.
+- Without a `try` prefix, a call inside the block must have **all** of its errors caught by the clauses. Write `try` on a call to let the errors the clauses don't catch go on to the caller.
+- An error raised inside an `except` or `finally` block goes past its own `try` statement, to the handlers outside.
 - Errors the clauses don't catch must be handled further out, or listed in the function's `raises`.
 - `finally` runs on every exit from the block.
 
@@ -1164,7 +1170,9 @@ match port:
 
 For a function that returns `void`, `try?` gives a `bool` (`true` means it succeeded).
 
-**4. `main` may raise.** An error that escapes `main` prints the error and exits with code 1:
+`try` or `try?` on something that can't raise gets a warning.
+
+**4. `main` may raise.** An error that escapes `main` is printed to stderr (`error: PortError: port out of range: 0`) and the program exits with code 1:
 
 ```python
 fn main() -> int raises Error:
@@ -1177,7 +1185,8 @@ fn main() -> int raises Error:
 
 - An overriding method, or a class method implementing an interface, may raise **the same or fewer** errors than the method it overrides, never more.
 - A spawned function's errors come back from `join()`: `result = try t.join()`. The compiler makes sure a thread that can raise is joined (so its errors can't be silently lost), and doesn't allow `spawn daemon` on a raising function.
-- Raising while computing a `const` at compile time is a compile error.
+- Raising while computing a `const` at compile time is a compile error. A global's value or a field's default can't pass an error anywhere, so a raising call there needs `try?`.
+- Operator methods (`__add__`, `__eq__`, `__str__`, `__len__` and the rest, but not `__init__`) can't raise: they run where no `try` could mark them.
 
 ### What it costs
 

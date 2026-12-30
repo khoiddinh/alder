@@ -41,6 +41,7 @@ llvm::Value* IRGen::emitRaw(Expr* expr) {
     case NodeKind::BoolLiteral: return emitLiteral(expr);
     case NodeKind::NoneLiteral: return llvm::Constant::getNullValue(lower(expr->type));
     case NodeKind::StringLiteral: return stringLiteral(cast<StringLiteralExpr>(expr)->value);
+    case NodeKind::Tuple: return emitTuple(cast<TupleExpr>(expr));
     case NodeKind::ListLiteral: return emitListLiteral(cast<ListLiteralExpr>(expr));
     case NodeKind::MapLiteral: return emitMapLiteral(cast<MapLiteralExpr>(expr));
     case NodeKind::SetLiteral: return emitSetLiteral(cast<SetLiteralExpr>(expr));
@@ -57,6 +58,7 @@ llvm::Value* IRGen::emitRaw(Expr* expr) {
     case NodeKind::CompareChain: return emitCompareChain(cast<CompareChainExpr>(expr));
     case NodeKind::Call: return emitCall(cast<CallExpr>(expr));
     case NodeKind::Member: return emitMember(cast<MemberExpr>(expr));
+    case NodeKind::Try: return emitTryExpr(cast<TryExpr>(expr));
     default: llvm_unreachable("expression rejected by checkSupported");
     }
 }
@@ -246,6 +248,11 @@ llvm::Value* IRGen::emitLogical(BinaryExpr* bin) {
 
 llvm::Value* IRGen::emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
     using P = llvm::CmpInst::Predicate;
+    if (type->is(TypeKind::Tuple)) {
+        if (op != BinaryOp::Eq && op != BinaryOp::Ne) return emitTupleOrder(op, lhs, rhs, type, at);
+        llvm::Value* equal = emitEquals(lhs, rhs, type, location(at));
+        return op == BinaryOp::Ne ? builder_.CreateNot(equal, "ne") : equal;
+    }
     if (type->is(TypeKind::Class) || type->is(TypeKind::Interface)) {
         // The class's dunder (`__lt__`, `__eq__`, …); `!=` is `not ==`, and `==` without
         // `__eq__` is identity, as in Python.
@@ -376,6 +383,7 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
     if (sym->kind == SymbolKind::BuiltinType) // int(x), float(x)
         return emitConversion(emitExpr(call->args[0].value), call->args[0].value->type, call->type);
     if (sym->kind == SymbolKind::Class) return emitConstruct(call, sym);
+    if (sym->kind == SymbolKind::Struct) return emitStructConstruct(call, sym);
     return emitUserCall(call, cast<FuncDecl>(sym->decl));
 }
 
@@ -391,12 +399,11 @@ llvm::Value* IRGen::emitCallWith(CallExpr* call, const Signature& sig, llvm::Fun
     // may have shrunk the list).
     struct WriteBack {
         llvm::Value* temp;
-        llvm::Value* base;
-        llvm::Value* index; // null for a field
-        Expr* expr;
+        std::function<llvm::Value*()> address; // where it goes back, worked out again after the call
         const Type* type;
     };
     std::vector<WriteBack> writeBacks;
+    std::vector<llvm::Value*> handedOver; // `copy` arguments, which the callee will own
 
     std::vector<llvm::Value*> args;
     if (self) args.push_back(self);
@@ -405,26 +412,18 @@ llvm::Value* IRGen::emitCallWith(CallExpr* call, const Signature& sig, llvm::Fun
         const Type* paramType = sig.params[k];
         switch (sig.modes[k]) {
         case ParamMode::Ref:
-            if (auto* index = dyn_cast<IndexExpr>(arg)) {
-                const Type* seqType = index->base->type;
-                llvm::Value* base = emitExpr(index->base);
-                llvm::Value* i = emitExpr(index->indices[0]);
-                llvm::Value* address = elementAddress(base, seqType, i, index->indices[0]->type, index->span);
-                llvm::Value* temp = createSlot(lower(seqType->elem), "ref.temp");
-                llvm::Value* element = builder_.CreateLoad(lower(seqType->elem), address);
-                if (isCounted(seqType->elem)) emitRetain(element, seqType->elem); // the temporary's count
-                builder_.CreateStore(element, temp);
-                writeBacks.push_back({temp, base, i, index, seqType->elem});
-                args.push_back(temp);
-            } else if (auto* member = dyn_cast<MemberExpr>(arg); member && !member->staticMember) {
-                llvm::Value* obj = emitExpr(member->base);
-                const ClassLayout& layout = layoutOf(member->base->type->decl);
-                const Symbol* field = member->base->type->decl->findMember(member->member);
+            if (isa<IndexExpr>(arg) || (isa<MemberExpr>(arg) && !cast<MemberExpr>(arg)->staticMember)) {
+                if (inVariable(arg)) { // a field of a struct variable: its own storage
+                    args.push_back(placeAddress(arg));
+                    break;
+                }
+                // Each part is worked out once; the address again after the call.
+                auto memo = std::make_shared<PlaceMemo>();
                 llvm::Value* temp = createSlot(lower(paramType), "ref.temp");
-                llvm::Value* value = builder_.CreateLoad(lower(paramType), fieldAddress(obj, layout, field));
-                if (isCounted(paramType)) emitRetain(value, paramType);
+                llvm::Value* value = builder_.CreateLoad(lower(paramType), placeAddress(arg, memo.get()));
+                if (isCounted(paramType)) emitRetain(value, paramType); // the temporary's count
                 builder_.CreateStore(value, temp);
-                writeBacks.push_back({temp, obj, nullptr, member, paramType});
+                writeBacks.push_back({temp, [this, arg, memo] { return placeAddress(arg, memo.get()); }, paramType});
                 args.push_back(temp);
             } else if (auto* member = dyn_cast<MemberExpr>(arg)) {
                 args.push_back(slotFor(member->staticMember)); // a static field is a global
@@ -434,25 +433,29 @@ llvm::Value* IRGen::emitCallWith(CallExpr* call, const Signature& sig, llvm::Fun
             break;
         case ParamMode::Copy:
             // The callee gets a deep copy it owns, or the object itself if nothing else can see it.
-            args.push_back(isCounted(paramType) ? emitCopyOf(arg, paramType) : emitExpr(arg));
+            // Until the call takes it, it's a temporary: a later argument may raise.
+            if (isCounted(paramType)) {
+                args.push_back(emitCopyOf(arg, paramType));
+                addTemp(args.back(), paramType);
+                handedOver.push_back(args.back());
+            } else {
+                args.push_back(emitExpr(arg));
+            }
             break;
         case ParamMode::Default:
-        case ParamMode::Final: args.push_back(emitExprAs(arg, paramType)); break;
+        case ParamMode::Final:
+            args.push_back(emitExprAs(arg, paramType));
+            if (byPointer(paramType, sig.modes[k])) args.back() = spill(args.back(), "arg"); // the caller's copy
+            break;
         }
     }
     llvm::CallInst* result = builder_.CreateCall(callee, args);
     if (!result->getType()->isVoidTy()) result->setName(name);
-    for (WriteBack& w : writeBacks) {
-        llvm::Value* address;
-        if (auto* index = dyn_cast<IndexExpr>(w.expr)) {
-            address = elementAddress(w.base, index->base->type, w.index, index->indices[0]->type, index->span);
-        } else {
-            auto* member = cast<MemberExpr>(w.expr);
-            const Symbol* cls = member->base->type->decl;
-            address = fieldAddress(w.base, layoutOf(cls), cls->findMember(member->member));
-        }
-        storeValue(builder_.CreateLoad(lower(w.type), w.temp), address, w.type);
-    }
+    for (llvm::Value* v : handedOver) // the callee has them now
+        std::erase_if(*fn_->temps, [&](const Counted& c) { return c.value == v; });
+    // Values passed back through `ref` are written back whether or not the call raises.
+    for (WriteBack& w : writeBacks) storeValue(builder_.CreateLoad(lower(w.type), w.temp), w.address(), w.type);
+    if (!sig.raises.empty()) return checkRaised(result);
     return result->getType()->isVoidTy() ? nullptr : result;
 }
 
@@ -563,6 +566,7 @@ llvm::Value* IRGen::emitMinMax(CallExpr* call, bool isMin) {
 
 llvm::Value* IRGen::emitConversion(llvm::Value* value, const Type* from, const Type* to) {
     if (from == to) return value;
+    if (from->is(TypeKind::String)) return emitParse(value, to); // raises ValueError
     llvm::Type* target = lower(to);
     if (to->isInteger()) {
         if (from->isInteger()) return builder_.CreateIntCast(value, target, from->isSigned, "conv");

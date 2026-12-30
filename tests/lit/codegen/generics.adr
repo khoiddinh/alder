@@ -1,0 +1,31 @@
+# Each generic function or type is compiled once per list of type arguments, as ordinary code:
+# `max[int]` and `max[float]` are separate functions called directly, and `Pair[int, float]`
+# is a plain struct type. The generic declarations themselves produce no code.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
+
+fn max[T: Comparable](a: T, b: T) -> T:
+    if a < b:
+        return b
+    return a
+
+struct Pair[A, B]:
+    first: A
+    second: B
+
+fn main() -> void:
+    print(max(3, 7), max(2.5, 1.5))
+    p = Pair(1, 2.5)
+    print(p.first)
+
+# CHECK: %"alder.struct.Pair[int, float]" = type { i64, double }
+# CHECK-NOT: @alder.max(
+# CHECK-LABEL: define internal void @alder.main()
+# CHECK: call i64 @"alder.max[int]"(i64 3, i64 7)
+# CHECK: call double @"alder.max[float]"(double 2.500000e+00, double 1.500000e+00)
+# CHECK-LABEL: define internal i64 @"alder.max[int]"(i64 %a, i64 %b)
+# CHECK: icmp slt i64
+# CHECK-LABEL: define internal double @"alder.max[float]"(double %a, double %b)
+# CHECK: fcmp olt double

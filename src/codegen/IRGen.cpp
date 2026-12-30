@@ -25,13 +25,6 @@ struct Planned {
     const char* section;
 };
 
-/// A class based on the builtin `Error` (§12).
-bool isErrorClass(const Symbol* cls) {
-    for (const Symbol* s = cls; s; s = s->base)
-        if (s->isBuiltin && s->name == "Error") return true;
-    return false;
-}
-
 std::optional<Planned> plannedFor(const Type* type) {
     switch (type->kind) {
     case TypeKind::Int:
@@ -45,15 +38,16 @@ std::optional<Planned> plannedFor(const Type* type) {
     case TypeKind::Map: return plannedFor(type->key) ? plannedFor(type->key) : plannedFor(type->elem);
     case TypeKind::None: return std::nullopt;
     case TypeKind::Optional: return plannedFor(type->elem);
-    case TypeKind::Class:
-        if (type->isStruct()) return Planned{"structs", "§13"};
-        if (isErrorClass(type->decl)) return Planned{"errors (`raise`, `try`)", "§12"};
+    case TypeKind::Tuple:
+        for (const Type* e : type->elems)
+            if (auto p = plannedFor(e)) return p;
         return std::nullopt;
+    case TypeKind::Class:
     case TypeKind::Interface: return std::nullopt;
     case TypeKind::Thread:
     case TypeKind::Channel: return Planned{"threads", "§22"};
     case TypeKind::Ptr: return Planned{"raw pointers", "§18"};
-    case TypeKind::TypeParam: return Planned{"generics", "§14"};
+    case TypeKind::TypeParam: llvm_unreachable("generic code isn't compiled, only its copies");
     case TypeKind::Range: return Planned{"`range(...)` outside a `for` loop", "§7"};
     case TypeKind::Error: return Planned{"this", "§6"};
     }
@@ -103,21 +97,11 @@ bool IRGen::checkSupported(ModuleNode* module) {
             if (fn->name == "main") userMain = fn;
             ok &= supportedFunction(fn);
         } else if (auto* cls = dyn_cast<ClassDecl>(item)) {
-            if (cls->isStruct) {
-                ok &= unsupported(cls->nameSpan, "structs", "§13");
-            } else if (!cls->typeParams.empty()) {
-                ok &= unsupported(cls->nameSpan, "generic classes", "§14");
-            } else if (isErrorClass(cls->symbol)) {
-                ok &= unsupported(cls->nameSpan, "errors (`raise`, `try`)", "§12");
-            } else {
-                for (FieldDecl* f : cls->fields) {
-                    ok &= supportedType(f->symbol->type, f->nameSpan);
-                    if (f->init) ok &= supportedExpr(f->init);
-                }
-                for (FuncDecl* m : cls->methods) ok &= supportedFunction(m);
+            for (FieldDecl* f : cls->fields) {
+                ok &= supportedType(f->symbol->type, f->nameSpan);
+                if (f->init) ok &= supportedExpr(f->init);
             }
-        } else if (auto* iface = dyn_cast<InterfaceDecl>(item)) {
-            if (!iface->typeParams.empty()) ok &= unsupported(iface->nameSpan, "generic interfaces", "§14");
+            for (FuncDecl* m : cls->methods) ok &= supportedFunction(m);
         } else if (auto* decl = dyn_cast<VarDeclStmt>(item)) {
             if (decl->storage == Storage::Const) {
                 ok &= supportedType(decl->symbol->type, decl->nameSpan); // emitted as a constant where used
@@ -157,7 +141,6 @@ bool IRGen::supportedFunction(FuncDecl* fn) {
     }
     if (fn->isExtern) return unsupported(fn->nameSpan, "`extern fn`", "§18");
     if (fn->isUnsafe) return unsupported(fn->nameSpan, "`unsafe fn`", "§18");
-    if (!fn->typeParams.empty()) return unsupported(fn->nameSpan, "generic functions", "§14");
     const Signature& sig = checker_.signature(fn);
     size_t i = 0;
     for (const Param& p : fn->params) {
@@ -192,6 +175,13 @@ bool IRGen::supportedStmt(Stmt* stmt) {
         if (d->storage == Storage::Const) return supportedType(d->symbol->type, d->nameSpan);
         return supportedType(d->symbol->type, d->nameSpan) && supportedExpr(d->init);
     }
+    case NodeKind::UnpackStmt: {
+        auto* u = cast<UnpackStmt>(stmt);
+        bool ok = supportedExpr(u->value);
+        for (UnpackTarget& t : u->targets)
+            if (t.symbol) ok &= supportedType(t.symbol->type, t.nameSpan);
+        return ok;
+    }
     case NodeKind::IfStmt: {
         auto* s = cast<IfStmt>(stmt);
         bool ok = true;
@@ -205,8 +195,6 @@ bool IRGen::supportedStmt(Stmt* stmt) {
     case NodeKind::ForStmt: {
         auto* s = cast<ForStmt>(stmt);
         bool ok = true;
-        for (ForBinding& b : s->bindings)
-            if (b.isRef) ok &= unsupported(b.nameSpan, "`for ref`", "§13");
         if (CallExpr* range = builtinCall(s->iterable, "range")) {
             for (CallArg& a : range->args) ok &= supportedExpr(a.value);
         } else if (CallExpr* enumerate = builtinCall(s->iterable, "enumerate")) {
@@ -230,8 +218,14 @@ bool IRGen::supportedStmt(Stmt* stmt) {
         for (MatchCase& c : s->cases) ok &= supportedBlock(c.body);
         return ok;
     }
-    case NodeKind::RaiseStmt: return unsupported(stmt->span, "errors (`raise`, `try`)", "§12");
-    case NodeKind::TryStmt: return unsupported(stmt->span, "errors (`raise`, `try`)", "§12");
+    case NodeKind::RaiseStmt: return supportedExpr(cast<RaiseStmt>(stmt)->value);
+    case NodeKind::TryStmt: {
+        auto* s = cast<TryStmt>(stmt);
+        bool ok = supportedBlock(s->body);
+        for (ExceptClause& c : s->excepts) ok &= supportedBlock(c.body);
+        if (s->finallyBody) ok &= supportedBlock(s->finallyBody);
+        return ok;
+    }
     case NodeKind::AssertStmt: {
         auto* s = cast<AssertStmt>(stmt);
         return supportedExpr(s->cond) && (!s->message || supportedExpr(s->message));
@@ -253,6 +247,8 @@ bool IRGen::supportedStmt(Stmt* stmt) {
     case NodeKind::DeferStmt: return unsupported(stmt->span, "`defer`", "§18");
     case NodeKind::NamedType:
     case NodeKind::OptionalType:
+    case NodeKind::TupleType:
+    case NodeKind::Tuple:
     case NodeKind::IntLiteral:
     case NodeKind::FloatLiteral:
     case NodeKind::StringLiteral:
@@ -299,6 +295,11 @@ bool IRGen::supportedExpr(Expr* expr) {
         for (Expr* e : cast<ListLiteralExpr>(expr)->elements) ok &= supportedExpr(e);
         return ok;
     }
+    case NodeKind::Tuple: {
+        bool ok = supportedType(expr->type, expr->span);
+        for (Expr* e : cast<TupleExpr>(expr)->elements) ok &= supportedExpr(e);
+        return ok;
+    }
     case NodeKind::MapLiteral: {
         auto* map = cast<MapLiteralExpr>(expr);
         bool ok = supportedType(expr->type, expr->span);
@@ -339,13 +340,15 @@ bool IRGen::supportedExpr(Expr* expr) {
         if (m->staticMember) return supportedType(expr->type, expr->span);
         return supportedExpr(m->base) && supportedType(expr->type, expr->span);
     }
-    case NodeKind::Try: return unsupported(expr->span, "errors (`raise`, `try`)", "§12");
+    case NodeKind::Try: return supportedExpr(cast<TryExpr>(expr)->operand);
     case NodeKind::Copy: return supportedExpr(cast<CopyExpr>(expr)->operand);
     case NodeKind::Spawn: return unsupported(expr->span, "threads", "§22");
     case NodeKind::Sized:
     case NodeKind::ErrorExpr: return false; // the type checker reported it
     case NodeKind::NamedType:
     case NodeKind::OptionalType:
+    case NodeKind::TupleType:
+    case NodeKind::UnpackStmt:
     case NodeKind::WildcardPattern:
     case NodeKind::NonePattern:
     case NodeKind::NamePattern:
@@ -411,11 +414,8 @@ bool IRGen::supportedCall(CallExpr* call) {
     switch (sym->kind) {
     case SymbolKind::Function: return args();
     case SymbolKind::Class: return args() && supportedType(call->type, call->span);
-    case SymbolKind::Struct: return unsupported(call->span, "structs", "§13");
-    case SymbolKind::BuiltinType:
-        if (!call->args.empty() && call->args[0].value->type->is(TypeKind::String))
-            return unsupported(call->span, "converting strings to numbers (it can raise `ValueError`)", "§12");
-        return args() && supportedType(call->type, call->span);
+    case SymbolKind::Struct: return args() && supportedType(call->type, call->span);
+    case SymbolKind::BuiltinType: return args() && supportedType(call->type, call->span);
     case SymbolKind::BuiltinValue: return true; // super(), only as `super().m(...)`
     case SymbolKind::BuiltinFunction: break;
     default: return false; // reported by the type checker
@@ -431,7 +431,21 @@ bool IRGen::supportedCall(CallExpr* call) {
 // Module and declarations
 // ============================================================================
 
-std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* module, std::unique_ptr<llvm::Module> into) {
+std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* source, std::unique_ptr<llvm::Module> into) {
+    // Generic declarations aren't compiled themselves: the type checker made a copy of each for
+    // every list of type arguments it's used with, and those are ordinary declarations.
+    ModuleNode filtered(source->span);
+    for (Node* item : source->items) {
+        auto* fn = dyn_cast<FuncDecl>(item);
+        auto* cls = dyn_cast<ClassDecl>(item);
+        auto* iface = dyn_cast<InterfaceDecl>(item);
+        if ((fn && !fn->typeParams.empty()) || (cls && !cls->typeParams.empty()) ||
+            (iface && !iface->typeParams.empty()))
+            continue;
+        if (cls) std::erase_if(cls->methods, [](FuncDecl* m) { return !m->typeParams.empty(); });
+        filtered.items.push_back(item);
+    }
+    ModuleNode* module = &filtered;
     if (!checkSupported(module)) return nullptr;
 
     module_ = std::move(into);
@@ -447,15 +461,17 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* module, std::unique_pt
             declareGlobal(assign->declared);
         }
     }
+    declareStructs(module);
     declareClasses(module);
     emitGlobalInitializer(module);
     for (Node* item : module->items) {
         if (auto* fn = dyn_cast<FuncDecl>(item)) emitFunction(fn);
-        if (auto* cls = dyn_cast<ClassDecl>(item); cls && !cls->isStruct)
+        if (auto* cls = dyn_cast<ClassDecl>(item))
             for (FuncDecl* m : cls->methods) emitFunction(m);
     }
     llvm::Function* dropGlobals = emitDropGlobals(module);
     emitEntryPoint(userMain, dropGlobals);
+    annotateAliasing();
     return std::move(module_);
 }
 
@@ -486,10 +502,17 @@ llvm::Type* IRGen::lower(const Type* type) {
     case TypeKind::String:
     case TypeKind::List:
     case TypeKind::Map:
-    case TypeKind::Set:
-    case TypeKind::Class: return builder_.getPtrTy();
+    case TypeKind::Set: return builder_.getPtrTy();
+    case TypeKind::Class:
+        if (type->isStruct()) return structLayout(type->decl).type;
+        return builder_.getPtrTy();
     case TypeKind::View: return viewTy_;
     case TypeKind::Interface: return interfaceTy_;
+    case TypeKind::Tuple: { // an anonymous struct
+        std::vector<llvm::Type*> elems;
+        for (const Type* e : type->elems) elems.push_back(lower(e));
+        return llvm::StructType::get(context_, elems);
+    }
     case TypeKind::Optional: // see IRGenOptionals.cpp
         if (isNullable(type)) return lower(type->elem);
         return llvm::StructType::get(context_, {builder_.getInt1Ty(), lower(type->elem)});
@@ -587,6 +610,7 @@ void IRGen::emitFunction(FuncDecl* fn) {
     const Symbol* owner = fn->symbol ? fn->symbol->owner : nullptr;
     FunctionState state{f, owner ? owner->name + "." + fn->name : fn->name, sig.ret};
     state.lifetimes = analyzeLifetimes(fn);
+    state.raises = !sig.raises.empty();
     llvm::SaveAndRestore current(fn_, &state);
 
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
@@ -595,6 +619,11 @@ void IRGen::emitFunction(FuncDecl* fn) {
     unsigned argNo = 0;
     for (const Param& p : fn->params) {
         llvm::Argument* arg = f->getArg(argNo++);
+        if (p.isSelf && owner->kind == SymbolKind::Struct) { // the receiver's own storage
+            slots_[p.symbol] = arg;
+            state.self = p.symbol;
+            continue;
+        }
         if (p.isSelf) { // borrowed from the caller, and never reassigned
             llvm::AllocaInst* slot = createSlot(arg->getType(), "self.addr");
             builder_.CreateStore(arg, slot);
@@ -605,6 +634,17 @@ void IRGen::emitFunction(FuncDecl* fn) {
         ParamMode mode = sig.modes[i++];
         if (mode == ParamMode::Ref) {
             slots_[p.symbol] = arg; // already the address of the caller's variable
+            continue;
+        }
+        if (byPointer(p.symbol->type, mode)) { // a large struct: the caller's copy, borrowed
+            if (!state.lifetimes.reassigned.count(p.symbol)) {
+                slots_[p.symbol] = arg;
+                continue;
+            }
+            llvm::Value* value = builder_.CreateLoad(lower(p.symbol->type), arg, p.name);
+            slots_[p.symbol] = createSlot(value->getType(), p.name + ".addr");
+            if (isCounted(p.symbol->type)) emitRetain(value, p.symbol->type);
+            initVariable(p.symbol, value);
             continue;
         }
         llvm::AllocaInst* slot = createSlot(arg->getType(), p.name + ".addr");
@@ -626,7 +666,7 @@ void IRGen::emitFunction(FuncDecl* fn) {
         // The type checker made sure non-void functions return on every path.
         if (sig.ret->is(TypeKind::Void)) {
             popScope();
-            builder_.CreateRetVoid();
+            if (blockOpen()) emitRet(nullptr);
         } else {
             builder_.CreateUnreachable();
         }
@@ -642,13 +682,21 @@ void IRGen::emitEntryPoint(FuncDecl* userMain, llvm::Function* dropGlobals) {
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
     if (globalInit_) builder_.CreateCall(globalInit_);
     llvm::Value* result = builder_.CreateCall(functions_.at(userMain));
+    // An error that escapes `main` is printed, and the exit code is 1.
+    llvm::Value* err = nullptr;
+    if (!checker_.signature(userMain).raises.empty()) {
+        err = result->getType()->isStructTy() ? builder_.CreateExtractValue(result, 1, "err") : result;
+        result = result->getType()->isStructTy() ? builder_.CreateExtractValue(result, 0, "result") : nullptr;
+        builder_.CreateCall(runtime(Runtime::ReportError), {err}); // does nothing for null
+    }
     if (dropGlobals) builder_.CreateCall(dropGlobals);
     if (options_.rcStats) builder_.CreateCall(runtime(Runtime::RcStats));
     const Type* ret = checker_.signature(userMain).ret;
-    if (ret->isInteger())
-        builder_.CreateRet(builder_.CreateIntCast(result, builder_.getInt32Ty(), ret->isSigned, "exit_code"));
-    else
-        builder_.CreateRet(builder_.getInt32(0));
+    llvm::Value* code = ret->isInteger()
+                            ? builder_.CreateIntCast(result, builder_.getInt32Ty(), ret->isSigned, "exit_code")
+                            : builder_.getInt32(0);
+    if (err) code = builder_.CreateSelect(builder_.CreateIsNotNull(err), builder_.getInt32(1), code, "exit_code");
+    builder_.CreateRet(code);
 }
 
 // ============================================================================
@@ -674,6 +722,7 @@ void IRGen::emitStmt(Stmt* stmt) {
         return;
     }
     case NodeKind::AssignStmt: return emitAssign(cast<AssignStmt>(stmt));
+    case NodeKind::UnpackStmt: return emitUnpack(cast<UnpackStmt>(stmt));
     case NodeKind::VarDeclStmt: {
         auto* d = cast<VarDeclStmt>(stmt);
         if (d->storage == Storage::Const) return; // uses become constants
@@ -703,6 +752,8 @@ void IRGen::emitStmt(Stmt* stmt) {
     case NodeKind::MatchStmt: return emitMatch(cast<MatchStmt>(stmt));
     case NodeKind::AssertStmt: return emitAssert(cast<AssertStmt>(stmt));
     case NodeKind::WithStmt: return emitWith(cast<WithStmt>(stmt));
+    case NodeKind::RaiseStmt: return emitRaiseStmt(cast<RaiseStmt>(stmt));
+    case NodeKind::TryStmt: return emitTry(cast<TryStmt>(stmt));
     default: llvm_unreachable("statement rejected by checkSupported");
     }
 }
@@ -718,7 +769,8 @@ void IRGen::emitAssign(AssignStmt* assign) {
     if (auto* index = dyn_cast<IndexExpr>(assign->target)) {
         Expr* base = index->base;
         Expr* i = index->indices[0];
-        llvm::Value* baseValue = emitExpr(base);
+        // A struct's `__setitem__` (`ref self`) changes the struct where it is.
+        llvm::Value* baseValue = base->type->isStruct() ? receiverAddress(base) : emitExpr(base);
         llvm::Value* indexValue = emitExpr(i);
         if (hasDunders(base->type)) { // `obj[i] = v` calls `__setitem__`; `obj[i] += v` gets first
             llvm::Value* value = emitExpr(assign->value);
@@ -924,12 +976,30 @@ void IRGen::emitForEach(ForStmt* stmt) {
     pushScope(); // holds the sequence for the whole loop
     llvm::Value* value = emitHeld(source, "for.seq");
     Symbol* indexVar = enumerate ? stmt->bindings[0].symbol : nullptr;
-    Symbol* elementVar = stmt->bindings[enumerate ? 1 : 0].symbol;
-    emitSequenceLoop(value, source->type, source->span, [&](llvm::Value* index, llvm::Value* element) {
-        if (indexVar) builder_.CreateStore(index, slotFor(indexVar));
-        initVariable(elementVar, element); // owned; released at the end of each iteration
-        emitBlock(stmt->body);
-    });
+    if (enumerate && stmt->pairAsTuple) indexVar = nullptr; // `for p in enumerate(xs)`: one tuple
+    const ForBinding& elementBinding = stmt->bindings[enumerate && !stmt->pairAsTuple ? 1 : 0];
+    Symbol* elementVar = elementBinding.symbol;
+    bool byRef = elementBinding.isRef; // `for ref p in pts`: the element itself, changed in place
+    emitSequenceLoop(
+        value, source->type, source->span,
+        [&](llvm::Value* index, llvm::Value* element) {
+            if (indexVar) builder_.CreateStore(index, slotFor(indexVar));
+            if (byRef) {
+                slots_[elementVar] = element; // its address
+            } else if (stmt->unpacks) {       // `for a, b in pairs`: each binding owns its element
+                for (size_t k = 0; k < stmt->bindings.size(); ++k)
+                    initVariable(stmt->bindings[k].symbol,
+                                 builder_.CreateExtractValue(element, static_cast<unsigned>(k)));
+            } else if (enumerate && stmt->pairAsTuple) {
+                llvm::Value* pair = llvm::PoisonValue::get(lower(elementVar->type));
+                pair = builder_.CreateInsertValue(pair, index, 0);
+                initVariable(elementVar, builder_.CreateInsertValue(pair, element, 1));
+            } else {
+                initVariable(elementVar, element); // owned; released at the end of each iteration
+            }
+            emitBlock(stmt->body);
+        },
+        byRef);
     popScope();
 }
 
@@ -1031,10 +1101,7 @@ void IRGen::emitReturn(ReturnStmt* stmt) {
         value = emitMovable(stmt->value, fn_->ret, /*returning=*/true); // the caller gets the count
     }
     releaseScopes(0);
-    if (value)
-        builder_.CreateRet(value);
-    else
-        builder_.CreateRetVoid();
+    if (blockOpen()) emitRet(value); // unless a `finally` returned or raised instead
 }
 
 void IRGen::emitAssert(AssertStmt* stmt) {
@@ -1210,7 +1277,11 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     auto noReturn = [](llvm::FunctionCallee callee) {
         auto* f = cast<llvm::Function>(callee.getCallee());
         f->setDoesNotReturn();
+        f->setDoesNotThrow();
         f->addFnAttr(llvm::Attribute::Cold);
+        // It reads its message and writes only to stderr before exiting, so a bounds check
+        // in a loop doesn't stop the optimiser keeping a list's length or fields in registers.
+        f->setMemoryEffects(llvm::MemoryEffects::readOnly() | llvm::MemoryEffects::inaccessibleMemOnly());
         return callee;
     };
     switch (fn) {
@@ -1259,6 +1330,7 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::MapPop: return declare("alder_map_pop", voidTy, {ptr, ptr, ptr, ptr});
     case Runtime::MapKeys: return declare("alder_map_keys", ptr, {ptr, ptr});
     case Runtime::MapValues: return declare("alder_map_values", ptr, {ptr, ptr});
+    case Runtime::MapItems: return declare("alder_map_items", ptr, {ptr, ptr, i64});
     case Runtime::SetUnion: return declare("alder_set_union", ptr, {ptr, ptr});
     case Runtime::SetIntersection: return declare("alder_set_intersection", ptr, {ptr, ptr});
     case Runtime::SetDifference: return declare("alder_set_difference", ptr, {ptr, ptr});
@@ -1273,6 +1345,10 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::PerfRecord: return declare("alder_perf_record", voidTy, {ptr, i64});
     case Runtime::ObjectNew: return declare("alder_object_new", ptr, {ptr});
     case Runtime::BufObject: return declare("alder_buf_object", voidTy, {ptr, ptr});
+    case Runtime::ParseInt:
+        return declare("alder_parse_int", ptr, {ptr, builder_.getInt32Ty(), builder_.getInt32Ty(), ptr});
+    case Runtime::ParseFloat: return declare("alder_parse_float", ptr, {ptr, ptr});
+    case Runtime::ReportError: return declare("alder_report_error", voidTy, {ptr});
     }
     llvm_unreachable("unknown runtime function");
 }

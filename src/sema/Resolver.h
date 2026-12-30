@@ -105,6 +105,7 @@ private:
     void resolveBlock(BlockStmt* block, const std::string& label, const std::function<void()>& predeclare = {});
     void resolveStmt(Stmt* stmt);
     void resolveAssign(AssignStmt* assign);
+    void resolveUnpack(UnpackStmt* unpack);
     void resolveVarDecl(VarDeclStmt* decl, bool topLevel);
     void resolvePattern(Pattern* pattern);
 

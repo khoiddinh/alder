@@ -196,6 +196,12 @@ llvm::Value* IRGen::emitMapMethod(CallExpr* call, MemberExpr* member) {
     }
     if (m == "keys") return builder_.CreateCall(runtime(Runtime::MapKeys), {self, typeInfo(call->type)}, "keys");
     if (m == "values") return builder_.CreateCall(runtime(Runtime::MapValues), {self, typeInfo(call->type)}, "values");
+    if (m == "items") { // a list of (key, value) tuples
+        auto* pair = cast<llvm::StructType>(lower(call->type->elem));
+        int64_t offset = static_cast<int64_t>(module_->getDataLayout().getStructLayout(pair)->getElementOffset(1));
+        return builder_.CreateCall(runtime(Runtime::MapItems), {self, typeInfo(call->type), builder_.getInt64(offset)},
+                                   "items");
+    }
     if (m == "add") {
         builder_.CreateCall(runtime(Runtime::MapSet), {self, keyArg(0), none});
         return nullptr;
@@ -259,13 +265,21 @@ void IRGen::emitMapLoop(ForStmt* stmt, Expr* source, bool items) {
         LoopTargets targets{end, cond, fn_->scopes.size()};
         llvm::SaveAndRestore inLoop(fn_->loop, &targets);
         pushScope(); // one iteration's: the loop variables and the body's variables
-        auto bind = [&](Symbol* sym, llvm::Value* slotOut, const Type* t) {
+        auto load = [&](llvm::Value* slotOut, const Type* t) {
             llvm::Value* v = builder_.CreateLoad(lower(t), builder_.CreateLoad(ptr, slotOut));
             if (isCounted(t)) emitRetain(v, t); // the loop variable has a count of its own
-            initVariable(sym, v);
+            return v;
         };
-        bind(stmt->bindings[0].symbol, keyOut, key);
-        if (items) bind(stmt->bindings[1].symbol, valueOut, type->elem);
+        llvm::Value* k = load(keyOut, key);
+        if (stmt->pairAsTuple) { // `for kv in m.items()`
+            const Type* pair = stmt->bindings[0].symbol->type;
+            llvm::Value* tuple = llvm::PoisonValue::get(lower(pair));
+            tuple = builder_.CreateInsertValue(tuple, k, 0);
+            initVariable(stmt->bindings[0].symbol, builder_.CreateInsertValue(tuple, load(valueOut, type->elem), 1));
+        } else {
+            initVariable(stmt->bindings[0].symbol, k);
+            if (items) initVariable(stmt->bindings[1].symbol, load(valueOut, type->elem));
+        }
         emitBlock(stmt->body);
         popScope();
     }

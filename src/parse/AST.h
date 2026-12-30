@@ -12,6 +12,7 @@ namespace alder {
 
 class Type;    // semantic type, filled in by the type checker (§5)
 struct Symbol; // filled in by name resolution (§4)
+class FuncDecl;
 
 // ============================================================================
 // Node kinds. Every AST node records its kind for llvm::isa / dyn_cast.
@@ -21,6 +22,7 @@ enum class NodeKind {
     // Type expressions
     NamedType,    // int, list[int], int{32}, Stack[T], map{ordered}[K, V]
     OptionalType, // T?
+    TupleType,    // (A, B)
 
     // Expressions
     IntLiteral,
@@ -43,6 +45,7 @@ enum class NodeKind {
     Try,    // try e, try? e
     Copy,   // copy(e)
     Spawn,  // spawn f(x), spawn daemon f(x)
+    Tuple,  // (a, b), and bare `a, b` after `return` and `=`
     ErrorExpr,
     FirstExpr = IntLiteral,
     LastExpr = ErrorExpr,
@@ -58,6 +61,7 @@ enum class NodeKind {
     ExprStmt,
     AssignStmt,
     VarDeclStmt, // x: T = v, final x = v, const X = v
+    UnpackStmt,  // a, b = e; final a, _ = e; (final a: int, b: int) = e
     IfStmt,
     WhileStmt,
     ForStmt,
@@ -106,7 +110,8 @@ private:
 class TypeExpr : public Node {
 public:
     static bool classof(const Node* n) {
-        return n->kind() == NodeKind::NamedType || n->kind() == NodeKind::OptionalType;
+        return n->kind() == NodeKind::NamedType || n->kind() == NodeKind::OptionalType ||
+               n->kind() == NodeKind::TupleType;
     }
 
 protected:
@@ -156,7 +161,8 @@ public:
     Expr* size = nullptr;        // the 32 in int{32}
     std::string modifier;        // `ordered` or `unordered` in map{ordered}[K, V]
     SourceSpan modifierSpan;
-    Symbol* symbol = nullptr; // the type this name refers to
+    Symbol* symbol = nullptr;    // the type this name refers to
+    const Type* bound = nullptr; // in an instantiated generic: the type argument `T` stands for
     ALDER_NODE_CLASSOF(NamedType)
 };
 
@@ -165,6 +171,14 @@ public:
     OptionalTypeExpr(SourceSpan span, TypeExpr* inner) : TypeExpr(NodeKind::OptionalType, span), inner(inner) {}
     TypeExpr* inner;
     ALDER_NODE_CLASSOF(OptionalType)
+};
+
+/// `(A, B, ...)`: two or more element types.
+class TupleTypeExpr : public TypeExpr {
+public:
+    explicit TupleTypeExpr(SourceSpan span) : TypeExpr(NodeKind::TupleType, span) {}
+    std::vector<TypeExpr*> elements;
+    ALDER_NODE_CLASSOF(TupleType)
 };
 
 // ============================================================================
@@ -213,6 +227,14 @@ public:
     ALDER_NODE_CLASSOF(ListLiteral)
 };
 
+/// `(a, b, ...)`: two or more elements (`(x)` is just `x`).
+class TupleExpr : public Expr {
+public:
+    explicit TupleExpr(SourceSpan span) : Expr(NodeKind::Tuple, span) {}
+    std::vector<Expr*> elements;
+    ALDER_NODE_CLASSOF(Tuple)
+};
+
 /// `{k: v, ...}`; `{}` is an empty map.
 class MapLiteralExpr : public Expr {
 public:
@@ -235,6 +257,7 @@ public:
     NameExpr(SourceSpan span, std::string name) : Expr(NodeKind::Name, span), name(std::move(name)) {}
     std::string name;
     Symbol* symbol = nullptr;
+    const Type* bound = nullptr; // in an instantiated generic: the type argument `T` stands for
     ALDER_NODE_CLASSOF(Name)
 };
 
@@ -285,6 +308,7 @@ public:
     CallExpr(SourceSpan span, Expr* callee) : Expr(NodeKind::Call, span), callee(callee) {}
     Expr* callee;
     std::vector<CallArg> args;
+    FuncDecl* instance = nullptr; // set by the type checker: the copy of a generic function or method it calls
     ALDER_NODE_CLASSOF(Call)
 };
 
@@ -293,6 +317,7 @@ public:
     IndexExpr(SourceSpan span, Expr* base) : Expr(NodeKind::Index, span), base(base) {}
     Expr* base;
     std::vector<Expr*> indices; // more than one only for type arguments: Pair[int, string]
+    int tupleIndex = -1;        // set by the type checker for `p[k]` on a tuple (k made non-negative)
     ALDER_NODE_CLASSOF(Index)
 };
 
@@ -426,6 +451,25 @@ public:
 
 enum class Storage { Var, Final, Const };
 
+/// One name on the left of an unpacking: a name, `_`, or `final name: T`.
+struct UnpackTarget {
+    std::string name; // "_" for the wildcard
+    SourceSpan nameSpan;
+    TypeExpr* type = nullptr; // optional annotation (parenthesised form)
+    bool isFinal = false;
+    Symbol* symbol = nullptr; // null for `_`
+    bool declares = false;    // a new variable, rather than an existing one assigned
+};
+
+/// `a, b = e`: each name gets one element of the tuple `e`, which is evaluated first.
+class UnpackStmt : public Stmt {
+public:
+    UnpackStmt(SourceSpan span, Expr* value) : Stmt(NodeKind::UnpackStmt, span), value(value) {}
+    std::vector<UnpackTarget> targets;
+    Expr* value;
+    ALDER_NODE_CLASSOF(UnpackStmt)
+};
+
 /// `x: T = v`, `final x = v`, `final x: T = v`, `const X = v`.
 class VarDeclStmt : public Stmt {
 public:
@@ -475,6 +519,10 @@ public:
     std::vector<ForBinding> bindings;
     Expr* iterable = nullptr;
     BlockStmt* body = nullptr;
+    // Set by the type checker: the bindings unpack each tuple element (`for a, b in pairs`), or
+    // one binding gets `enumerate`'s or `items()`'s pair as a tuple (`for p in enumerate(xs)`).
+    bool unpacks = false;
+    bool pairAsTuple = false;
     ALDER_NODE_CLASSOF(ForStmt)
 };
 
@@ -529,7 +577,8 @@ struct ExceptClause {
     std::string binding;          // empty if there's no `as`
     SourceSpan bindingSpan;
     BlockStmt* body = nullptr;
-    Symbol* symbol = nullptr; // the `as e` binding
+    Symbol* symbol = nullptr;        // the `as e` binding
+    std::vector<const Type*> caught; // the types listed (set by the type checker)
 };
 
 class TryStmt : public Stmt {
@@ -631,6 +680,7 @@ public:
     bool isExtern = false;
     bool isUnsafe = false;
     Symbol* symbol = nullptr;
+    FuncDecl* instanceOf = nullptr; // a generic function's copy for one list of type arguments
     ALDER_NODE_CLASSOF(FuncDecl)
 };
 
@@ -661,6 +711,8 @@ public:
     std::vector<FieldDecl*> fields;
     std::vector<FuncDecl*> methods;
     Symbol* symbol = nullptr;
+    bool builtin = false;            // from the prelude (`Error` and friends)
+    ClassDecl* instanceOf = nullptr; // a generic class's copy for one list of type arguments
     ALDER_NODE_CLASSOF(ClassDecl)
 };
 
@@ -673,6 +725,8 @@ public:
     std::vector<TypeParam> typeParams;
     std::vector<FuncDecl*> methods; // signatures only
     Symbol* symbol = nullptr;
+    InterfaceDecl* instanceOf = nullptr; // a generic interface's copy for one list of type arguments
+    bool builtin = false;                // from the prelude (`Comparable` and friends)
     ALDER_NODE_CLASSOF(InterfaceDecl)
 };
 

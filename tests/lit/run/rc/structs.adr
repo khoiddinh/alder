@@ -1,0 +1,204 @@
+# Counting through structs: string, list, class, view and optional fields are retained on
+# copy and released with the struct, in locals, globals, statics, class fields, list elements
+# (also concatenated, extended and deep-copied), map values and optionals; a raising
+# `__init__` releases what it had set; `copy` parameters own their struct.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+class Box:
+    label: string
+    fn __init__(self, label: string) -> void:
+        self.label = label
+
+struct Inner:
+    x: int
+    s: string
+
+struct Outer:
+    inner: Inner
+    box: Box
+    maybe: Inner?
+    view: view[int]
+    count: int = 0
+
+    fn bump(ref self) -> void:
+        self.count += 1
+        self.inner.x += 10
+
+    fn total(self) -> int:
+        return self.count + self.inner.x
+
+struct Money:
+    cents: int
+    static zero: int = 0
+
+    fn __init__(self, dollars: int, cents: int) -> void raises ValueError:
+        if cents >= 100:
+            raise ValueError("too many cents")
+        self.cents = dollars * 100 + cents
+
+    fn __add__(self, other: Money) -> Money:
+        return self.with_cents(self.cents + other.cents)
+
+    fn with_cents(self, c: int) -> Money:
+        m = self
+        m.cents = c
+        return m
+
+    fn __lt__(self, other: Money) -> bool:
+        return self.cents < other.cents
+
+    fn __eq__(self, other: Money) -> bool:
+        return self.cents / 100 == other.cents / 100
+
+    static fn zero_value() -> Money:
+        m = try? Money(0, 0)
+        match m:
+            case none:
+                return Money.zero_value()
+            case v:
+                return v
+
+    static fn free() -> Money:
+        m = try? Money(0, 0)
+        match m:
+            case none:
+                return Money.zero_value()
+            case v:
+                return v
+
+struct Labeled:
+    label: string
+
+    fn __init__(self, label: string, ok: bool) -> void raises ValueError:
+        self.label = label + "!"
+        if not ok:
+            raise ValueError("bad " + label)
+
+class Holder:
+    o: Outer
+    items: list[Inner]
+    fn __init__(self, o: Outer) -> void:
+        self.o = o
+        self.items = []
+
+struct Wide:
+    a: int
+    b: int
+    c: int
+    d: int
+    e: int
+    f: string
+
+fn widen(w: Wide) -> int:
+    w = Wide(w.a + 1, 0, 0, 0, 0, w.f + "?")
+    return w.a + len(w.f)
+
+fn keep(copy o: Outer) -> Outer:
+    o.inner.s = o.inner.s + "!"
+    return o
+
+fn fields() -> void:
+    nums = [1, 2, 3]
+    o = Outer(Inner(1, "one"), Box("b"), none, nums)
+    o.bump()
+    print(o.total(), o.inner, o.maybe, o.view, o.box.label)
+    o.maybe = Inner(5, "five")
+    match o.maybe:
+        case none:
+            print("none")
+        case m:
+            print("some", m.x, m.s)
+    h = Holder(o)
+    h.o.inner.x = 99
+    h.o.bump()
+    h.items.append(Inner(3, "three"))
+    h.items.append(o.inner)
+    h.items[0].s = "THREE"
+    print(h.o.inner, o.inner, h.items)
+    h2 = copy(h)
+    h2.items[1].s = "changed"
+    print(h.items[1].s, h2.items[1].s)
+    os: list[Outer?] = [none, o, none]
+    print(len(os))
+    for i, ref x in enumerate(h.items):
+        x.x = i * 100
+    print(h.items)
+    more = h.items + [Inner(7, "seven")]
+    more += h.items
+    print(more)
+    ws = copy(more)
+    print(ws == more, ws[0] == more[1])
+    m1 = try? Money(1, 50)
+    m2 = try? Money(1, 500)
+    print(m1, m2)
+    try:
+        a = try Money(2, 0)
+        print(a < Money(3, 0), a == Money(2, 99), a + Money(0, 5))
+    except ValueError as e:
+        print(e)
+    print(Money.free(), Money.zero)
+    final lst = [Inner(1, "a")]
+    print(lst)
+    d: map[string, Inner] = {"a": Inner(1, "a")}
+    g = d.get("a")
+    print(g, d.get("zz"))
+    print(widen(Wide(1, 2, 3, 4, 5, "five")))
+    kept = keep(o)
+    print(kept.inner.s, o.inner.s)
+    print(Outer(Inner(0, ""), Box("x"), none, nums).total())
+    bad = try? Labeled("x", false)
+    good = try? Labeled("y", true)
+    print(bad, good)
+
+struct Tag:
+    name: string
+    static default_name: string = "dflt" + str(1)
+    static count: int = 3
+
+    fn shout(self) -> string:
+        return self.name + "!"
+
+origin = Tag("origin")
+final frozen = [Tag("f")]
+
+fn rename(ref t: Tag, n: string) -> void:
+    t.name = n
+
+fn statics() -> void:
+    print(Tag.default_name, Tag.count, origin, frozen)
+    origin.name = origin.name + "2"
+    rename(ref origin, "o3")
+    print(origin, Tag("x").shout(), origin.shout())
+    t = Tag(Tag.default_name)
+    ts = [t, t]
+    rename(ref ts[1], "second")
+    print(ts)
+
+fn main() -> int:
+    fields()
+    statics()
+    return 0
+
+# CHECK:      12 Inner(x=11, s='one') none [1, 2, 3] b
+# CHECK-NEXT: some 5 five
+# CHECK-NEXT: Inner(x=109, s='one') Inner(x=11, s='one') [Inner(x=3, s='THREE'), Inner(x=11, s='one')]
+# CHECK-NEXT: one changed
+# CHECK-NEXT: 3
+# CHECK-NEXT: [Inner(x=0, s='THREE'), Inner(x=100, s='one')]
+# CHECK-NEXT: [Inner(x=0, s='THREE'), Inner(x=100, s='one'), Inner(x=7, s='seven'), Inner(x=0, s='THREE'), Inner(x=100, s='one')]
+# CHECK-NEXT: true false
+# CHECK-NEXT: Money(cents=150) none
+# CHECK-NEXT: true true Money(cents=205)
+# CHECK-NEXT: Money(cents=0) 0
+# CHECK-NEXT: [Inner(x=1, s='a')]
+# CHECK-NEXT: Inner(x=1, s='a') none
+# CHECK-NEXT: 7
+# CHECK-NEXT: one! one
+# CHECK-NEXT: 0
+# CHECK-NEXT: none Labeled(label='y!')
+# CHECK-NEXT: dflt1 3 Tag(name='origin') [Tag(name='f')]
+# CHECK-NEXT: Tag(name='o3') x! o3!
+# CHECK-NEXT: [Tag(name='dflt1'), Tag(name='second')]
+# CHECK-NEXT: rc-stats: 30 allocated, 30 freed, 0 live

@@ -1,0 +1,49 @@
+# Errors at run time: `except` picks the first matching clause (subclasses included), `finally`
+# runs on every way out, `try?` gives `none` (or `false` for `void`), one `try` covers its
+# whole expression, `int(s)` and `float(s)` raise ValueError, and an error escaping `main` is
+# printed to stderr with exit code 1, after the output so far.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+class PortError(ValueError):
+    pass
+
+fn parse_port(s: string) -> int raises ValueError:
+    n = try int(s)
+    if n < 1 or n > 65535:
+        raise PortError("port out of range: " + str(n))
+    return n
+
+fn describe(s: string) -> string:
+    try:
+        return "port " + str(parse_port(s))
+    except PortError as e:
+        return "bad port: " + e.message
+    except ValueError as e:
+        return "not a number: " + str(e)
+    finally:
+        print("checked", s)
+
+fn main() -> void raises Error:
+    print(describe("80"))
+    print(describe("99999"))
+    print(describe("abc"))
+    print(try? parse_port("8080"), try? parse_port("x"))
+    total = try parse_port("1") + parse_port("2")
+    print(total)
+    f = try float(" 2.5 ")
+    print(f)
+    raise ValueError("bye")
+
+# CHECK:      checked 80
+# CHECK-NEXT: port 80
+# CHECK-NEXT: checked 99999
+# CHECK-NEXT: bad port: port out of range: 99999
+# CHECK-NEXT: checked abc
+# CHECK-NEXT: not a number: invalid literal for int(): 'abc'
+# CHECK-NEXT: 8080 none
+# CHECK-NEXT: 3
+# CHECK-NEXT: 2.5
+# CHECK-NEXT: error: ValueError: bye
+# CHECK-NEXT: exit code: 1

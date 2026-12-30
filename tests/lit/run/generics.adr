@@ -1,0 +1,169 @@
+# Generics at run time: `max` on int, float, string, a sized int, an explicit `max[float]` and a
+# class that is Comparable by its methods; generic functions calling generic functions;
+# `Number`; recursion through the generic; `Stack[T]` with `Stack[Stack[int]]` and a generic
+# method; `Pair[A, B]` (inferred, with a method returning `Pair[B, A]`, holding lists, in a
+# list); a recursive generic struct; generic interfaces, implemented by a plain class
+# (`{Container[int]}`) and a generic one (`{Container[T]}`). Every count balances.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+interface Container[T]:
+    fn get(self) -> T
+    fn put(self, x: T) -> void
+
+class Box{Container[int]}:
+    value: int = 0
+    fn get(self) -> int:
+        return self.value
+    fn put(self, x: int) -> void:
+        self.value = x
+
+class Cell[T]{Container[T]}:
+    value: T
+    fn __init__(self, v: T) -> void:
+        self.value = v
+    fn get(self) -> T:
+        return self.value
+    fn put(self, x: T) -> void:
+        self.value = x
+
+fn fill(c: Container[string], s: string) -> void:
+    c.put(s + "!")
+
+class EmptyError(Error):
+    pass
+
+fn max[T: Comparable](a: T, b: T) -> T:
+    if a < b:
+        return b
+    return a
+
+fn largest[T: Comparable](xs: list[T]) -> T:
+    best = xs[0]
+    for x in xs:
+        best = max(best, x)
+    return best
+
+fn total[T: Number](xs: list[T], start: T) -> T:
+    t = start
+    for x in xs:
+        t = t + x
+    return t
+
+fn count[T](xs: list[T]) -> int:
+    if len(xs) == 0:
+        return 0
+    return 1 + count(xs[1:])
+
+class Stack[T]:
+    items: list[T]
+
+    fn __init__(self) -> void:
+        self.items = []
+
+    fn push(self, x: T) -> void:
+        self.items.append(x)
+
+    fn pop(self) -> T raises EmptyError:
+        if len(self.items) == 0:
+            raise EmptyError("empty")
+        return self.items.pop()
+
+    fn size(final self) -> int:
+        return len(self.items)
+
+    fn map[U](final self, seed: U) -> Stack[U]:
+        out = Stack[U]()
+        for _ in self.items:
+            out.push(seed)
+        return out
+
+struct Pair[A, B]:
+    first: A
+    second: B
+
+    fn swapped(self) -> Pair[B, A]:
+        return Pair(copy(self.second), copy(self.first))
+
+class Money:
+    cents: int
+
+    fn __init__(self, cents: int) -> void:
+        self.cents = cents
+
+    fn __eq__(self, other: Money) -> bool:
+        return self.cents == other.cents
+
+    fn __lt__(self, other: Money) -> bool:
+        return self.cents < other.cents
+
+    fn __le__(self, other: Money) -> bool:
+        return self.cents <= other.cents
+
+    fn __gt__(self, other: Money) -> bool:
+        return self.cents > other.cents
+
+    fn __ge__(self, other: Money) -> bool:
+        return self.cents >= other.cents
+
+    fn __str__(self) -> string:
+        return "$" + str(self.cents)
+
+struct Node[T]:
+    value: T
+    next: list[Node[T]]
+
+fn wrap[T](x: T) -> Pair[T, T]:
+    return Pair(x, x)
+
+fn main() -> void raises EmptyError:
+    b: Container[int] = Box()
+    b.put(5)
+    c = Cell("a" + "b")
+    fill(c, "hi")
+    print(b.get(), c.get())
+    print(max(3, 7), max(2.5, 1.5), max("a", "b"))
+    small: int{8} = 5
+    print(max(small, 9))
+    print(max[float](1, 2.5))
+    print(largest([3, 9, 2]), largest(["x", "yy"]), largest([Money(5), Money(12), Money(7)]))
+    print(total([1, 2, 3], 0), total([0.5, 0.25], 1.0))
+    print(count([1, 2, 3, 4]), count(["a"]))
+    s = Stack[string]()
+    s.push("p" + "q")
+    s.push("r")
+    print(s.size(), try s.pop(), s.size())
+    nested = Stack[Stack[int]]()
+    inner = Stack[int]()
+    inner.push(4)
+    nested.push(inner)
+    print((try nested.pop()).size())
+    m = s.map(2.5)
+    print(m.size(), try m.pop())
+    p = Pair("age", 42)
+    q = p.swapped()
+    print(p, q, q.first + 1)
+    w = wrap([1, 2])
+    w.first.append(3)
+    print(w)
+    n = Node(1, [Node(2, [])])
+    print(n.value, n.next[0].value, len(n.next[0].next))
+    ps = [Pair(1, "one"), Pair(2, "two")]
+    print(ps[1].second, ps)
+
+# CHECK: 5 hi!
+# CHECK-NEXT: 7 2.5 b
+# CHECK-NEXT: 9
+# CHECK-NEXT: 2.5
+# CHECK-NEXT: 9 yy $12
+# CHECK-NEXT: 6 1.75
+# CHECK-NEXT: 4 1
+# CHECK-NEXT: 2 r 1
+# CHECK-NEXT: 1
+# CHECK-NEXT: 1 2.5
+# CHECK-NEXT: Pair(first='age', second=42) Pair(first=42, second='age') 43
+# CHECK-NEXT: Pair(first=[1, 2, 3], second=[1, 2, 3])
+# CHECK-NEXT: 1 2 0
+# CHECK-NEXT: two [Pair(first=1, second='one'), Pair(first=2, second='two')]
+# CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

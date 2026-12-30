@@ -4,6 +4,7 @@
 #include "basic/SourceManager.h"
 #include "lex/Lexer.h"
 #include "parse/Parser.h"
+#include "sema/Prelude.h"
 #include "sema/Resolver.h"
 #include "sema/TypeDumper.h"
 
@@ -57,6 +58,7 @@ std::unique_ptr<Checked> check(const std::string& text) {
     Parser parser(lexer.lexAll(), c->ast, c->diags);
     c->module = parser.parseModule();
     EXPECT_FALSE(c->diags.hasErrors()) << "syntax error in test input:\n" << c->all();
+    addPrelude(c->module, c->sources, c->ast, c->diags);
     Resolver(c->symbols, c->diags, c->sources).resolve(c->module);
     EXPECT_FALSE(c->diags.hasErrors()) << "resolver error in test input:\n" << c->all();
     c->checker = std::make_unique<TypeChecker>(c->types, c->diags, c->sources);

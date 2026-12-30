@@ -1,0 +1,43 @@
+# Tuples: types `(A, B)` (nested, optional), `(x)` is just x, bare `a, b` on the right of `=`
+# and after `return`, and unpacking (`a, b = ...`, `(a, b) = ...`, `final`, typed targets).
+#
+# RUN: split-file %s %t
+# RUN: %alderc --dump-ast --stop-after=parse %t/ok.adr | %FileCheck %s
+# RUN: not %alderc --dump-ast --stop-after=parse %t/errors.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=ERR
+# RUN: not %alderc %t/global.adr 2>&1 | %FileCheck %s --check-prefix=GLOBAL
+
+#--- ok.adr
+fn f(p: (int, string), q: (int, (float, bool))?) -> (int, string):
+    a, b = 1, 2
+    a, b = b, a + b
+    (c, d) = p
+    final e, _ = p
+    (final g: int, h) = (1, "x")
+    x = (1)
+    y = (1 + 2, x)
+    return p[0], p[-1]
+
+# CHECK: fn f(p: (int, string), q: (int, (float, bool))?) -> (int, string)
+# CHECK-NEXT:   unpack a b = (tuple 1 2)
+# CHECK-NEXT:   unpack a b = (tuple b (+ a b))
+# CHECK-NEXT:   unpack c d = p
+# CHECK-NEXT:   unpack final e final _ = p
+# CHECK-NEXT:   unpack final g: int h = (tuple 1 "x")
+# CHECK-NEXT:   assign x = 1
+# CHECK-NEXT:   assign y = (tuple (+ 1 2) x)
+# CHECK-NEXT:   return (tuple (index p 0) (index p (neg 1)))
+
+#--- errors.adr
+fn f() -> void:
+    t = (1,)
+    a.b, c = 1, 2
+
+# ERR: errors.adr:2:12: error: a tuple needs two or more elements, and there's no `(x,)`; use the value itself
+# ERR: errors.adr:3:5: error: only names can be unpacked into
+# ERR: help: unpack into new names, then assign them
+
+#--- global.adr
+a, b = 1, 2
+
+# GLOBAL: global.adr:1:1: error: unpacking can't declare globals
+# GLOBAL: help: declare each global on its own line, like `a = 1`

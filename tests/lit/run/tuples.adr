@@ -1,0 +1,111 @@
+# Tuples at run time: swap, a raising function returning a tuple, tuple-shaped loops (a list
+# of tuples, `enumerate` and `items()` as one tuple), unpacking a class field (sharing its
+# list), `final` and `_` targets, struct and nested elements, an optional tuple through
+# `match`, tuples as map values and list elements, deep `copy`, Python-style printing and
+# comparison; `m.items()` as a list of tuples; the typed loop form. Every count balances.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+struct Point:
+    x: int
+    y: int
+
+class Box:
+    pair: (string, list[int])
+
+    fn __init__(self, s: string) -> void:
+        self.pair = (s, [1, 2])
+
+fn split(s: string) -> (string, string) raises ValueError:
+    if len(s) < 2:
+        raise ValueError("short: " + s)
+    return s[0], s[1:]
+
+fn names() -> list[(string, int)]:
+    return [("a" + "x", 1), ("b" + "y", 2)]
+
+fn first(p: (string, Point)) -> string:
+    return p[0] + str(p[1].x)
+
+fn main() -> void:
+    a = "left" + "!"
+    b = "right" + "!"
+    a, b = b, a
+    print(a, b)
+    try:
+        h, t = try split("hello")
+        print(h, t)
+        h, t = try split("x")
+        print("unreached", h, t)
+    except ValueError as e:
+        print("caught", e)
+    for n, k in names():
+        print(n, k)
+    for pair in names():
+        print(pair, pair[0], pair[-1])
+    m = {"one": 1, "two": 2}
+    for kv in m.items():
+        print(kv)
+    box = Box("boxed" + "?")
+    s, xs = box.pair
+    xs.append(3)
+    print(s, xs, box.pair)
+    final f, _ = box.pair
+    print(f)
+    _, g = box.pair
+    print(g)
+    print(first(("pt" + "", Point(4, 5))))
+    nested = ((1, "n" + "1"), ["l"])
+    print(nested, nested[0][1], nested == ((1, "n1"), ["l"]))
+    opt: (string, int)? = none
+    print(opt)
+    opt = ("o" + "k", 9)
+    match opt:
+        case none:
+            print("none")
+        case o:
+            print(o[0], o[1])
+    tm = {"k": ("v" + "1", [1])}
+    tm["k2"] = ("v" + "2", [2])
+    print(tm)
+    ps = [(Point(1, 2), "a" + "b")]
+    ps.append((Point(3, 4), "c" + "d"))
+    q = copy(ps)
+    print(q == ps, q[1], (1, "b") < (1, "c"), (2, 1.5) >= (2, 1.5), (1, 2) > (1, 3))
+    c = (copy(xs), "z")
+    c[0].append(4)
+    print(c, xs)
+    print(divmod(17, 5), divmod(-7, 2))
+    its = {"k" + "": [1], "j" + "": [2]}.items()
+    print(its, {true: 1.5}.items())
+    for (i: int, w: int) in [(1, 2)]:
+        print(i + w)
+
+fn divmod(a: int, b: int) -> (int, int):
+    q = a / b
+    return q, a - q * b
+
+# CHECK: right! left!
+# CHECK-NEXT: h ello
+# CHECK-NEXT: caught short: x
+# CHECK-NEXT: ax 1
+# CHECK-NEXT: by 2
+# CHECK-NEXT: ('ax', 1) ax 1
+# CHECK-NEXT: ('by', 2) by 2
+# CHECK-NEXT: ('one', 1)
+# CHECK-NEXT: ('two', 2)
+# CHECK-NEXT: boxed? [1, 2, 3] ('boxed?', [1, 2, 3])
+# CHECK-NEXT: boxed?
+# CHECK-NEXT: [1, 2, 3]
+# CHECK-NEXT: pt4
+# CHECK-NEXT: ((1, 'n1'), ['l']) n1 true
+# CHECK-NEXT: none
+# CHECK-NEXT: ok 9
+# CHECK-NEXT: {'k': ('v1', [1]), 'k2': ('v2', [2])}
+# CHECK-NEXT: true (Point(x=3, y=4), 'cd') true true false
+# CHECK-NEXT: ([1, 2, 3, 4], 'z') [1, 2, 3]
+# CHECK-NEXT: (3, 2) (-3, -1)
+# CHECK-NEXT: [('k', [1]), ('j', [2])] [(true, 1.5)]
+# CHECK-NEXT: 3
+# CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

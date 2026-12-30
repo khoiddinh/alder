@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 
 namespace alder {
 
@@ -38,7 +39,9 @@ const char* severityName(Severity severity) {
 
 // ---- DiagnosticBuilder ----
 
-Diagnostic& DiagnosticBuilder::diagnostic() { return engine_.diagnostics_[index_]; }
+Diagnostic& DiagnosticBuilder::diagnostic() {
+    return index_ == SIZE_MAX ? engine_.dropped_ : engine_.diagnostics_[index_];
+}
 
 DiagnosticBuilder& DiagnosticBuilder::note(SourceSpan span, std::string message) {
     diagnostic().children.push_back({Severity::Note, std::move(message), span, {}});
@@ -58,7 +61,12 @@ DiagnosticBuilder& DiagnosticBuilder::help(std::string message) {
 // ---- DiagnosticEngine ----
 
 DiagnosticBuilder DiagnosticEngine::add(Severity severity, std::optional<SourceSpan> span, std::string message) {
+    if (inInstance_ && (muted_ || severity != Severity::Error)) {
+        dropped_ = {};
+        return DiagnosticBuilder(*this, SIZE_MAX);
+    }
     diagnostics_.push_back({severity, std::move(message), span, {}});
+    if (inInstance_) diagnostics_.back().children.push_back({Severity::Note, instanceNote_, std::nullopt, {}});
     return DiagnosticBuilder(*this, diagnostics_.size() - 1);
 }
 

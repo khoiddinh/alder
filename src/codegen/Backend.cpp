@@ -85,14 +85,19 @@ void Backend::optimize(llvm::Module& module) const {
     llvm::FunctionAnalysisManager functions;
     llvm::CGSCCAnalysisManager cgscc;
     llvm::ModuleAnalysisManager modules;
-    llvm::PassBuilder builder(machine_.get());
+    // Vectorisation is off unless asked for; clang turns it on from -O2, and so do we.
+    unsigned opt = options_.optLevel;
+    llvm::PipelineTuningOptions tuning;
+    tuning.LoopVectorization = opt >= 2;
+    tuning.SLPVectorization = opt >= 2;
+    tuning.LoopInterleaving = opt >= 2;
+    llvm::PassBuilder builder(machine_.get(), tuning);
     builder.registerModuleAnalyses(modules);
     builder.registerCGSCCAnalyses(cgscc);
     builder.registerFunctionAnalyses(functions);
     builder.registerLoopAnalyses(loops);
     builder.crossRegisterProxies(loops, functions, cgscc, modules);
 
-    unsigned opt = options_.optLevel;
     llvm::OptimizationLevel level = opt == 0   ? llvm::OptimizationLevel::O0
                                     : opt == 1 ? llvm::OptimizationLevel::O1
                                     : opt == 2 ? llvm::OptimizationLevel::O2

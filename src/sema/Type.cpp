@@ -2,6 +2,8 @@
 
 #include "sema/Symbol.h"
 
+#include <algorithm>
+
 namespace alder {
 
 bool Type::isStruct() const { return kind == TypeKind::Class && decl && decl->kind == SymbolKind::Struct; }
@@ -10,7 +12,10 @@ bool Type::isClass() const { return kind == TypeKind::Class && decl && decl->kin
 
 bool Type::isModifiableHeap() const {
     return kind == TypeKind::List || kind == TypeKind::View || kind == TypeKind::Map || kind == TypeKind::Set ||
-           kind == TypeKind::Interface || isClass();
+           kind == TypeKind::Interface || isClass() ||
+           kind == TypeKind::TypeParam || // generic code is checked for every type it could be
+           ((kind == TypeKind::Class || kind == TypeKind::Tuple) && !elems.empty() &&
+            std::any_of(elems.begin(), elems.end(), [](const Type* e) { return e->isModifiableHeap(); }));
 }
 
 std::string Type::str() const {
@@ -31,8 +36,19 @@ std::string Type::str() const {
     case TypeKind::Thread: return "thread[" + elem->str() + "]";
     case TypeKind::Channel: return "channel[" + elem->str() + "]";
     case TypeKind::Optional: return elem->str() + "?";
+    case TypeKind::Tuple: {
+        std::string out = "(";
+        for (size_t i = 0; i < elems.size(); ++i) out += (i ? ", " : "") + elems[i]->str();
+        return out + ")";
+    }
     case TypeKind::Class:
-    case TypeKind::Interface:
+    case TypeKind::Interface: {
+        if (!decl) return "?";
+        if (elems.empty()) return decl->name;
+        std::string s = decl->name + "[";
+        for (size_t i = 0; i < elems.size(); ++i) s += (i ? ", " : "") + elems[i]->str();
+        return s + "]";
+    }
     case TypeKind::TypeParam: return decl ? decl->name : "?";
     case TypeKind::Range: return "range";
     case TypeKind::Error: return "<error>";
@@ -103,6 +119,26 @@ const Type* TypeContext::set(const Type* elem, bool ordered) {
     t->elem = elem;
     t->ordered = ordered;
     return keyed_[k] = t;
+}
+
+const Type* TypeContext::tuple(const std::vector<const Type*>& elems) {
+    for (const Type* e : elems)
+        if (e->kind == TypeKind::Error) return e; // already reported
+    if (auto it = tuples_.find(elems); it != tuples_.end()) return it->second;
+    Type* t = create(TypeKind::Tuple);
+    t->elems = elems;
+    return tuples_[elems] = t;
+}
+
+const Type* TypeContext::applied(TypeKind kind, Symbol* decl, const std::vector<const Type*>& args) {
+    for (const Type* a : args)
+        if (a->kind == TypeKind::Error) return a;
+    auto key = std::make_tuple(static_cast<int>(kind), decl, args);
+    if (auto it = applied_.find(key); it != applied_.end()) return it->second;
+    Type* t = create(kind);
+    t->decl = decl;
+    t->elems = args;
+    return applied_[key] = t;
 }
 
 const Type* TypeContext::named(TypeKind kind, Symbol* decl) {

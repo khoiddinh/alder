@@ -69,6 +69,10 @@ std::unordered_map<std::string, SourceSpan> firstAssignments(const Stmt* body) {
             note(d->name, d->nameSpan);
             break;
         }
+        case NodeKind::UnpackStmt:
+            for (const UnpackTarget& t : cast<UnpackStmt>(stmt)->targets)
+                if (t.name != "_") note(t.name, t.nameSpan);
+            break;
         case NodeKind::IfStmt: {
             auto* s = cast<IfStmt>(stmt);
             for (const CondBlock& b : s->branches) block(b.body);
@@ -176,13 +180,6 @@ void Resolver::declarePrelude() {
         add(SymbolKind::BuiltinFunction, f);
     add(SymbolKind::BuiltinValue, "threads");
 
-    Symbol* error = add(SymbolKind::Class, "Error");
-    Symbol* message = symbols_.make(SymbolKind::Field, "message");
-    message->owner = error;
-    message->isBuiltin = true;
-    error->members["message"] = message;
-    error->memberOrder.push_back(message);
-    for (const char* e : {"ValueError", "IOError"}) add(SymbolKind::Class, e)->base = error;
     for (const char* i : {"Equatable", "Comparable", "Hashable", "Printable", "Number"}) add(SymbolKind::Interface, i);
 }
 
@@ -244,6 +241,7 @@ void Resolver::collectTopLevel(ModuleNode* module) {
         } else if (auto* cls = dyn_cast<ClassDecl>(item)) {
             cls->symbol =
                 symbols_.make(cls->isStruct ? SymbolKind::Struct : SymbolKind::Class, cls->name, cls->nameSpan, cls);
+            cls->symbol->isBuiltin = cls->builtin;
             declareTopLevel(cls->symbol);
             collectMembers(cls->symbol, cls);
         } else if (auto* iface = dyn_cast<InterfaceDecl>(item)) {
@@ -522,6 +520,7 @@ void Resolver::resolveStmt(Stmt* stmt) {
     case NodeKind::ExprStmt: resolveExpr(cast<ExprStmt>(stmt)->expr); return;
     case NodeKind::AssignStmt: resolveAssign(cast<AssignStmt>(stmt)); return;
     case NodeKind::VarDeclStmt: resolveVarDecl(cast<VarDeclStmt>(stmt), false); return;
+    case NodeKind::UnpackStmt: resolveUnpack(cast<UnpackStmt>(stmt)); return;
     case NodeKind::IfStmt: {
         auto* s = cast<IfStmt>(stmt);
         for (size_t i = 0; i < s->branches.size(); ++i) {
@@ -603,7 +602,10 @@ void Resolver::resolveStmt(Stmt* stmt) {
         Stmt* body = cast<DeferStmt>(stmt)->body;
         resolveStmt(body);
         auto* assign = dyn_cast<AssignStmt>(body);
-        if (isa<VarDeclStmt>(body) || (assign && assign->declares))
+        auto* unpack = dyn_cast<UnpackStmt>(body);
+        bool declares = unpack && std::any_of(unpack->targets.begin(), unpack->targets.end(),
+                                              [](const UnpackTarget& t) { return t.declares; });
+        if (isa<VarDeclStmt>(body) || (assign && assign->declares) || declares)
             diags_.error(body->span, "`defer` can't declare a variable")
                 .note("the deferred statement runs when the function exits, after every other use");
         return;
@@ -676,6 +678,44 @@ void Resolver::resolveAssign(AssignStmt* assign) {
     target->symbol = local;
 }
 
+void Resolver::resolveUnpack(UnpackStmt* unpack) {
+    resolveExpr(unpack->value); // the whole right side first: `a, b = b, a` swaps
+    for (size_t i = 0; i < unpack->targets.size(); ++i) {
+        UnpackTarget& t = unpack->targets[i];
+        if (t.type) resolveType(t.type);
+        if (t.name == "_") continue; // the wildcard: thrown away, never declared or read
+        for (size_t j = 0; j < i; ++j)
+            if (unpack->targets[j].name == t.name) {
+                diags_.error(t.nameSpan, quoted(t.name) + " appears twice in this unpacking")
+                    .note(unpack->targets[j].nameSpan, "it's first here");
+                break;
+            }
+        Symbol* sym = lookup(t.name);
+        if (sym && sym->kind == SymbolKind::BuiltinFunction) sym = nullptr; // a new local, as with `=`
+        if (sym && (t.isFinal || t.type)) { // `final` and typed names declare, so each must be new
+            diags_
+                .error(t.nameSpan, quoted(t.name) + " already exists, so it can't be declared " +
+                                       (t.isFinal ? "`final` here" : "with a type here"))
+                .note(sym->span, quoted(t.name) + " is declared here")
+                .help("use a new name, or leave out " + std::string(t.isFinal ? "`final`" : "the type") +
+                      " to assign the existing variable");
+            continue;
+        }
+        if (sym) {
+            t.symbol = sym;
+            if (auto reason = notAssignableReason(sym, "reassigned")) {
+                auto d = diags_.error(t.nameSpan, *reason);
+                if (!sym->isBuiltin && sym->span.length() > 0)
+                    d.note(sym->span, quoted(sym->name) + " is declared here");
+            }
+            continue;
+        }
+        t.symbol = declareLocal(SymbolKind::Local, t.name, t.nameSpan, unpack, "variable");
+        t.declares = true;
+        if (t.isFinal) t.symbol->storage = Storage::Final;
+    }
+}
+
 void Resolver::resolveVarDecl(VarDeclStmt* decl, bool topLevel) {
     if (decl->type) resolveType(decl->type);
     if (decl->init) resolveExpr(decl->init);
@@ -721,6 +761,9 @@ void Resolver::resolveExpr(Expr* expr) {
     case NodeKind::Name: resolveName(cast<NameExpr>(expr)); return;
     case NodeKind::ListLiteral:
         for (Expr* e : cast<ListLiteralExpr>(expr)->elements) resolveExpr(e);
+        return;
+    case NodeKind::Tuple:
+        for (Expr* e : cast<TupleExpr>(expr)->elements) resolveExpr(e);
         return;
     case NodeKind::MapLiteral: {
         auto* map = cast<MapLiteralExpr>(expr);
@@ -859,12 +902,22 @@ void Resolver::resolveRefArgument(Expr* arg) {
 void Resolver::resolveType(TypeExpr* type) {
     if (!type) return;
     if (auto* opt = dyn_cast<OptionalTypeExpr>(type)) return resolveType(opt->inner);
+    if (auto* tuple = dyn_cast<TupleTypeExpr>(type)) {
+        for (TypeExpr* e : tuple->elements) resolveType(e);
+        return;
+    }
     auto* named = cast<NamedTypeExpr>(type);
     for (TypeExpr* arg : named->args) resolveType(arg);
     if (named->size) resolveExpr(named->size);
 
     if (named->name == "Self") {
         if (!typeOwner_) diags_.error(named->span, "`Self` can only be used inside a class or interface");
+        if (typeOwner_ && typeOwner_->kind == SymbolKind::Interface) {
+            // The type implementing the interface: a type parameter of its own.
+            if (!typeOwner_->selfType) typeOwner_->selfType = symbols_.make(SymbolKind::TypeParam, "Self", {});
+            named->symbol = typeOwner_->selfType;
+            return;
+        }
         named->symbol = typeOwner_;
         return;
     }
@@ -945,7 +998,8 @@ void Resolver::warnUnused() {
     for (const FunctionContext::LocalInfo& local : fn_->locals) {
         Symbol* sym = local.symbol;
         if (sym->kind != SymbolKind::Local || sym->read || sym->name.empty() || sym->name[0] == '_') continue;
-        bool assigned = sym->decl && (isa<AssignStmt>(sym->decl) || isa<VarDeclStmt>(sym->decl));
+        bool assigned =
+            sym->decl && (isa<AssignStmt>(sym->decl) || isa<VarDeclStmt>(sym->decl) || isa<UnpackStmt>(sym->decl));
         auto d = diags_.warning(sym->span,
                                 quoted(sym->name) + (assigned ? " is assigned but never read" : " is never used"));
         if (assigned) {

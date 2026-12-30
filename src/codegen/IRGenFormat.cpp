@@ -67,8 +67,13 @@ void IRGen::emitFormat(llvm::Value* buf, llvm::Value* value, const Type* type, b
         builder_.CreateCall(runtime(Runtime::BufMap), {buf, value, formatValue, loc});
         return;
     }
+    case TypeKind::Tuple: formatStruct(buf, value, type, loc); return;
     case TypeKind::Class:
     case TypeKind::Interface: // the object's own class decides: its `__str__`, or `<Name object>`
+        if (type->isStruct()) {
+            formatStruct(buf, value, type, loc);
+            return;
+        }
         if (type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
         builder_.CreateCall(runtime(Runtime::BufObject), {buf, value});
         return;
@@ -154,7 +159,9 @@ llvm::Value* IRGen::emitEquals(llvm::Value* lhs, llvm::Value* rhs, const Type* t
         llvm::Value* eq = builder_.CreateCall(runtime(Runtime::MapEq), {lhs, rhs, valueEq, loc});
         return builder_.CreateICmpNE(eq, builder_.getInt8(0), "eq");
     }
+    case TypeKind::Tuple: return structEquals(lhs, rhs, type, loc);
     case TypeKind::Class:
+        if (type->isStruct()) return structEquals(lhs, rhs, type, loc);
         if (llvm::Value* eq = emitDunderCall(lhs, type, "__eq__", {rhs})) return eq;
         return builder_.CreateICmpEQ(lhs, rhs, "same"); // identity, as in Python
     case TypeKind::Interface:

@@ -66,6 +66,11 @@ private:
     Stmt* parseSimpleStatement();
     void expectEndOfStatement();
     Stmt* parseVarDecl(Storage storage);
+    /// The rest of `a, b = e` once `first` (and the comma after it) has been seen.
+    Stmt* parseUnpack(SourceSpan start, std::vector<UnpackTarget> targets);
+    /// `(final a: int, b) = e`: the parenthesised, per-name form.
+    Stmt* parseParenUnpack();
+    UnpackTarget unpackTarget(Expr* expr);
     Stmt* parseIf();
     Stmt* parseWhile();
     Stmt* parseFor();
@@ -80,6 +85,8 @@ private:
 
     // ---- expressions ----
     Expr* parseExpr(int minPrecedence = 0);
+    /// An expression, or a bare tuple `a, b, ...` (after `return` and on the right of `=`).
+    Expr* parseExprOrTuple();
     Expr* parsePrefix();
     Expr* parsePostfix(Expr* base);
     Expr* parsePrimary();

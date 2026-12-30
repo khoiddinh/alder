@@ -17,6 +17,7 @@ enum {
     ALDER_KIND_SET = 5,
     ALDER_KIND_CLASS = 6,     // a class instance; its type info is an AlderClassInfo
     ALDER_KIND_INTERFACE = 7, // only as an element type: {object*, itable*}, the object's own type says the rest
+    ALDER_KIND_STRUCT = 8,    // only as an element type: a value holding several references; an AlderClassInfo
 };
 
 /// How a map's keys (or a set's elements) are hashed, compared and printed.
@@ -41,7 +42,8 @@ typedef struct AlderTypeInfo {
     int64_t elem_size; // lists: bytes per element; maps: bytes per value; sets: 0
     // Lists: the element type when elements hold a counted reference, else NULL (maps: the same
     // for values). Such an element starts with its object pointer (a string, a list, a map or set,
-    // or a view's list).
+    // or a view's list), or for ALDER_KIND_STRUCT holds them at the info's `ref_offsets`. A null
+    // reference is `none`.
     const struct AlderTypeInfo* elem;
     uint32_t key_kind; // maps and sets: ALDER_KEY_*
     uint32_t key_size; // maps and sets: bytes per key (1 to 8)
@@ -54,6 +56,8 @@ struct AlderString;
 
 /// The type info of a class (ALDER_KIND_CLASS). Generated code emits one per class, followed
 /// by the class's vtable: the address of each instance method, base class methods first.
+/// A struct element (ALDER_KIND_STRUCT) uses the same layout, with the hooks NULL and offsets
+/// relative to the element.
 typedef struct AlderClassInfo {
     AlderTypeInfo base;          // `elem_size` is the object's size, header included
     int64_t ref_count;           // fields holding a counted reference (an interface field's object counts)
@@ -189,6 +193,8 @@ void alder_map_pop(AlderMap* m, const void* key, void* value_out, const AlderLoc
 /// New lists of the keys or the values, in iteration order.
 AlderList* alder_map_keys(AlderMap* m, const AlderTypeInfo* list_type);
 AlderList* alder_map_values(AlderMap* m, const AlderTypeInfo* list_type);
+/// A new list of (key, value) tuples: the key at offset 0, the value at `value_offset`.
+AlderList* alder_map_items(AlderMap* m, const AlderTypeInfo* list_type, int64_t value_offset);
 /// New sets: `a | b`, `a & b` and `a - b`, of `a`'s type.
 AlderMap* alder_set_union(AlderMap* a, AlderMap* b);
 AlderMap* alder_set_intersection(AlderMap* a, AlderMap* b);
@@ -268,6 +274,17 @@ void alder_buf_map(AlderBuf* buf, AlderMap* m, void (*format_value)(AlderBuf*, c
                    const AlderLoc* loc);
 void alder_buf_print_line(AlderBuf* buf);
 AlderString* alder_buf_to_string(AlderBuf* buf);
+
+// ---- errors (§12) ----
+
+/// Parse a base-10 integer as `int(s)` does, into a `bits`-wide signed or unsigned value. NULL
+/// on success; else the ValueError message (+1).
+AlderString* alder_parse_int(const AlderString* s, int32_t bits, int32_t is_signed, int64_t* out);
+/// Parse a float as `float(s)` does. NULL on success; else the ValueError message (+1).
+AlderString* alder_parse_float(const AlderString* s, double* out);
+/// An error escaped `main`: print it to stderr ("error: ValueError: message") and release it.
+/// Does nothing for NULL.
+void alder_report_error(AlderObject* err);
 
 // ---- statistics ----
 int64_t alder_alloc_count(void);

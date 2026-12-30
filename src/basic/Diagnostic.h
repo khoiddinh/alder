@@ -75,6 +75,16 @@ public:
     /// ANSI colours in rendered output (the driver turns this on for terminals).
     void setUseColor(bool useColor) { useColor_ = useColor; }
 
+    /// While checking a generic's copy for some type arguments: warnings were already given for
+    /// the generic code, so they're dropped, and each error gets `note` saying which copy. With
+    /// `mute`, errors are dropped too (when the generic code already failed).
+    void beginInstance(std::string note, bool mute) {
+        instanceNote_ = std::move(note);
+        muted_ = mute;
+        inInstance_ = true;
+    }
+    void endInstance() { inInstance_ = false; }
+
 private:
     friend class DiagnosticBuilder;
 
@@ -85,6 +95,10 @@ private:
     const SourceManager& sources_;
     std::vector<Diagnostic> diagnostics_;
     bool useColor_ = false;
+    bool inInstance_ = false;
+    bool muted_ = false;
+    std::string instanceNote_;
+    Diagnostic dropped_; // where a dropped diagnostic's notes go
 };
 
 } // namespace alder

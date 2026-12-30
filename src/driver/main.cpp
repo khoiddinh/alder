@@ -6,6 +6,7 @@
 #include "lex/Lexer.h"
 #include "parse/ASTPrinter.h"
 #include "parse/Parser.h"
+#include "sema/Prelude.h"
 #include "sema/Resolver.h"
 #include "sema/TypeChecker.h"
 #include "sema/TypeDumper.h"
@@ -165,11 +166,14 @@ int main(int argc, char* argv[]) {
     // Name resolution only runs on a clean parse: a partial tree would produce misleading
     // "not defined" errors for declarations that failed to parse.
     alder::SymbolTable symbols;
-    if (!opts.stopAfterParse && !diags.hasErrors()) alder::Resolver(symbols, diags, sources).resolve(module);
+    if (!opts.stopAfterParse && !diags.hasErrors()) {
+        alder::addPrelude(module, sources, ast, diags);
+        alder::Resolver(symbols, diags, sources).resolve(module);
+    }
 
     // Type checking needs every name resolved; after resolver errors it would mostly repeat them.
     alder::TypeContext types;
-    alder::TypeChecker checker(types, diags, sources);
+    alder::TypeChecker checker(types, diags, sources, &ast, &symbols);
     if (!opts.stopAfterParse && !diags.hasErrors()) checker.check(module);
 
     if (opts.dumpTypes) {

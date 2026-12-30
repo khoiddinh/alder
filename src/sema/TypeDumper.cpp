@@ -25,19 +25,42 @@ std::string modePrefix(ParamMode mode) {
 
 } // namespace
 
+namespace {
+
+/// `[T: Comparable, U]`, or nothing for a non-generic declaration.
+std::string typeParamList(const std::vector<TypeParam>& params) {
+    if (params.empty()) return "";
+    std::string s = "[";
+    for (size_t i = 0; i < params.size(); ++i) {
+        s += (i ? ", " : "") + params[i].name;
+        for (size_t k = 0; k < params[i].constraints.size(); ++k) {
+            auto* named = llvm::dyn_cast<NamedTypeExpr>(params[i].constraints[k]);
+            s += (k ? " + " : ": ") + (named ? named->name : std::string("?"));
+        }
+    }
+    return s + "]";
+}
+
+} // namespace
+
 std::string TypeDumper::dump(const ModuleNode* module) {
     out_.clear();
     for (const Node* item : module->items) {
         if (auto* fn = dyn_cast<FuncDecl>(item)) {
             function(fn, "");
+        } else if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->builtin) {
+            continue; // the prelude's
         } else if (auto* cls = dyn_cast<ClassDecl>(item)) {
-            out_ += std::string(cls->isStruct ? "struct " : "class ") + cls->name + "\n";
+            out_ +=
+                std::string(cls->isStruct ? "struct " : "class ") + cls->name + typeParamList(cls->typeParams) + "\n";
             for (const FieldDecl* f : cls->fields)
                 out_ += std::string("  ") + (f->isStatic ? "static " : "") + "field " + f->name + ": " +
                         typeStr(f->symbol ? f->symbol->type : nullptr) + "\n";
             for (const FuncDecl* m : cls->methods) function(m, "  ");
+        } else if (auto* iface = dyn_cast<InterfaceDecl>(item); iface && iface->builtin) {
+            continue;
         } else if (auto* iface = dyn_cast<InterfaceDecl>(item)) {
-            out_ += "interface " + iface->name + "\n";
+            out_ += "interface " + iface->name + typeParamList(iface->typeParams) + "\n";
             for (const FuncDecl* m : iface->methods) function(m, "  ");
         } else if (auto* s = dyn_cast<Stmt>(item)) {
             stmt(s, "");
@@ -47,7 +70,7 @@ std::string TypeDumper::dump(const ModuleNode* module) {
 }
 
 void TypeDumper::function(const FuncDecl* fn, const std::string& indent) {
-    out_ += indent + (fn->isStatic ? "static fn " : "fn ") + fn->name + "(";
+    out_ += indent + (fn->isStatic ? "static fn " : "fn ") + fn->name + typeParamList(fn->typeParams) + "(";
     bool first = true;
     for (const Param& p : fn->params) {
         if (!first) out_ += ", ";
@@ -87,6 +110,10 @@ void TypeDumper::stmt(const Stmt* s, const std::string& indent) {
         if (a->declares && a->declared) binding(indent, a->target->span, "", a->declared->name, a->declared);
         return;
     }
+    case NodeKind::UnpackStmt:
+        for (const UnpackTarget& t : cast<UnpackStmt>(s)->targets)
+            if (t.declares && t.symbol) binding(indent, t.nameSpan, t.isFinal ? "final " : "", t.name, t.symbol);
+        return;
     case NodeKind::VarDeclStmt: {
         auto* d = cast<VarDeclStmt>(s);
         std::string what = d->storage == Storage::Const ? "const " : d->storage == Storage::Final ? "final " : "";

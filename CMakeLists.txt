@@ -34,12 +34,16 @@ add_library(alder_core STATIC
   src/parse/AST.cpp
   src/parse/ASTPrinter.cpp
   src/parse/Parser.cpp
+  src/sema/Clone.cpp
+  src/sema/Prelude.cpp
   src/sema/Resolver.cpp
   src/sema/Type.cpp
   src/sema/TypeChecker.cpp
   src/sema/TypeCheckerExpr.cpp
+  src/sema/TypeCheckerGenerics.cpp
   src/sema/TypeCheckerMaps.cpp
   src/sema/TypeCheckerClasses.cpp
+  src/sema/TypeCheckerErrors.cpp
   src/sema/TypeDumper.cpp
   src/codegen/IRGen.cpp
   src/codegen/IRGenExpr.cpp
@@ -47,6 +51,8 @@ add_library(alder_core STATIC
   src/codegen/IRGenMaps.cpp
   src/codegen/IRGenClasses.cpp
     src/codegen/IRGenOptionals.cpp
+    src/codegen/IRGenErrors.cpp
+    src/codegen/IRGenStructs.cpp
   src/codegen/IRGenFormat.cpp
   src/codegen/IRGenRefCount.cpp
   src/codegen/Backend.cpp
@@ -63,7 +69,7 @@ endif()
 target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 # ---- Runtime library (linked into every compiled Alder program) ----
-add_library(alder_rt STATIC runtime/core.c runtime/map.c runtime/object.c runtime/perftime.c)
+add_library(alder_rt STATIC runtime/core.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c)
 set_target_properties(alder_rt PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
 

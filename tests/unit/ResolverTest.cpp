@@ -5,6 +5,7 @@
 #include "lex/Lexer.h"
 #include "parse/ASTPrinter.h"
 #include "parse/Parser.h"
+#include "sema/Prelude.h"
 
 #include <gtest/gtest.h>
 #include <llvm/Support/Casting.h>
@@ -60,6 +61,7 @@ std::unique_ptr<Resolved> resolve(const std::string& text) {
     Parser parser(lexer.lexAll(), r->ast, r->diags);
     r->module = parser.parseModule();
     EXPECT_FALSE(r->diags.hasErrors()) << "syntax error in test input:\n" << text;
+    addPrelude(r->module, r->sources, r->ast, r->diags);
     Resolver(r->symbols, r->diags, r->sources).resolve(r->module);
     return r;
 }
@@ -382,7 +384,7 @@ TEST(ResolverTest, BaseAndInterfaceKinds) {
     EXPECT_EQ(r->errors(), (std::vector<std::string>{"`I` is an interface, not a base class",
                                                      "classes can't inherit from structs, and `S` is a struct",
                                                      "`C` is a class, not an interface", "unknown type `Nope`"}));
-    auto* f = cast<ClassDecl>(r->module->items.back());
+    auto* f = cast<ClassDecl>(r->module->items[7]); // F (the prelude follows)
     ASSERT_NE(f->symbol->base, nullptr);
     EXPECT_EQ(f->symbol->base->name, "C");
     ASSERT_EQ(f->symbol->interfaces.size(), 1u);

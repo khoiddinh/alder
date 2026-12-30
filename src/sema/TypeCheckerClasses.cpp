@@ -119,6 +119,8 @@ void TypeChecker::checkClassRules(ClassDecl* cls) {
                                         ", so it must have the same signature")
                 .note(baseFn->nameSpan, "the base method is `" + describe(baseFn, theirs) + "`")
                 .help("this one is `" + describe(m, mine) + "`; give it another name if it's a different method");
+        else
+            checkRaisesSubset(m, mine, baseFn, theirs, "the method it overrides in " + quoted(inherited->owner->name));
     }
 
     // Interfaces: every method, with the interface's signature, here or in a base class.
@@ -146,11 +148,37 @@ void TypeChecker::checkClassRules(ClassDecl* cls) {
                 diags_.error(fn->nameSpan, quoted(req->name) + " doesn't match its signature in " + quoted(iface->name))
                     .note(req->nameSpan, "the interface wants `" + describe(req, wanted) + "`")
                     .help("this one is `" + describe(fn, have) + "`");
+            else
+                checkRaisesSubset(fn, have, req, wanted, quoted(iface->name) + "'s " + quoted(req->name));
         }
+    }
+
+    // Operators are called where no `try` can mark them, so their methods can't raise.
+    for (FuncDecl* m : cls->methods) {
+        bool dunder = m->name.size() > 4 && m->name.starts_with("__") && m->name.ends_with("__");
+        if (dunder && m->name != "__init__" && !m->raises.empty())
+            diags_.error(m->raises[0]->span, quoted(m->name) + " can't raise errors")
+                .note("it's called by an operator or a builtin, where no `try` can mark it")
+                .help("raise from a named method instead, and call that with `try`");
     }
 
     if (init && init->body && init->symbol) checkInitializer(cls, init);
     (void)kind;
+}
+
+void TypeChecker::checkRaisesSubset(FuncDecl* fn, const Signature& sig, FuncDecl* base, const Signature& baseSig,
+                                    const std::string& what) {
+    // Callers of the base method handle only what it lists.
+    for (size_t i = 0; i < sig.raises.size(); ++i) {
+        const Type* e = sig.raises[i];
+        if (coveredBy(e, baseSig.raises)) continue;
+        SourceSpan at = i < fn->raises.size() ? fn->raises[i]->span : fn->nameSpan;
+        auto d =
+            diags_.error(at, quoted(fn->name) + " can't raise " + quoted(e->str()) + ": " + what +
+                                 (baseSig.raises.empty() ? " doesn't raise anything" : " doesn't list it in `raises`"));
+        d.note(base->nameSpan, "declared here");
+        d.help("an override may raise the same errors as the method it replaces, or fewer");
+    }
 }
 
 // ============================================================================

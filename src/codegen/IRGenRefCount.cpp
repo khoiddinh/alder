@@ -42,8 +42,15 @@ constexpr unsigned kHeaderFlags = 4;                 // field number in alder.he
 
 bool IRGen::isCounted(const Type* type) {
     return type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View) || type->isMapOrSet() ||
-           (type->is(TypeKind::Class) && !type->isStruct()) || type->is(TypeKind::Interface) ||
-           (type->is(TypeKind::Optional) && isCounted(type->elem));
+           type->is(TypeKind::Interface) || (type->is(TypeKind::Optional) && isCounted(type->elem)) ||
+           (type->is(TypeKind::Class) && (!type->isStruct() || structCounted(type))) ||
+           (type->is(TypeKind::Tuple) && structCounted(type));
+}
+
+bool IRGen::structCounted(const Type* type) {
+    for (const Type* f : recordFields(type))
+        if (isCounted(f)) return true;
+    return false;
 }
 
 llvm::Function* IRGen::refCountFunction(bool retain) {
@@ -104,13 +111,19 @@ llvm::Function* IRGen::refCountFunction(bool retain) {
 }
 
 void IRGen::emitRetain(llvm::Value* value, const Type* type) {
+    if (isRecord(type) || (type->is(TypeKind::Optional) && !isNullable(type))) { // each reference inside
+        forEachRef(value, type, false, [&](llvm::Value* ref, bool maybeNull) {
+            builder_.CreateCall(maybeNull ? retainOptionalFunction() : refCountFunction(true), {ref});
+        });
+        return;
+    }
     bool optional = type->is(TypeKind::Optional); // then counted only, so null for `none`
     if (optional) type = type->elem;
     if (type->is(TypeKind::View) || type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
-    if (!optional) {
-        builder_.CreateCall(refCountFunction(true), {value});
-        return;
-    }
+    builder_.CreateCall(optional ? retainOptionalFunction() : refCountFunction(true), {value});
+}
+
+llvm::Function* IRGen::retainOptionalFunction() {
     if (!retainMaybeFn_) {
         llvm::Function* retain = refCountFunction(true);
         auto* fnType = llvm::FunctionType::get(builder_.getVoidTy(), {builder_.getPtrTy()}, false);
@@ -126,10 +139,15 @@ void IRGen::emitRetain(llvm::Value* value, const Type* type) {
             builder_.CreateRetVoid();
         });
     }
-    builder_.CreateCall(retainMaybeFn_, {value});
+    return retainMaybeFn_;
 }
 
 void IRGen::emitRelease(llvm::Value* value, const Type* type) { // release accepts null: `none` too
+    if (isRecord(type) || (type->is(TypeKind::Optional) && !isNullable(type))) {
+        forEachRef(value, type, false,
+                   [&](llvm::Value* ref, bool) { builder_.CreateCall(refCountFunction(false), {ref}); });
+        return;
+    }
     if (type->is(TypeKind::Optional)) type = type->elem;
     if (type->is(TypeKind::View) || type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
     builder_.CreateCall(refCountFunction(false), {value});
@@ -150,6 +168,7 @@ void IRGen::storeValue(llvm::Value* value, llvm::Value* address, const Type* typ
 // ============================================================================
 
 bool IRGen::producesOwned(const Expr* expr) {
+    if (auto* t = dyn_cast<TryExpr>(expr)) return t->optional ? isCounted(expr->type) : producesOwned(t->operand);
     return isCounted(expr->type) && !isa<StringLiteralExpr>(expr) && !isa<NameExpr>(expr);
 }
 
@@ -177,6 +196,11 @@ void IRGen::addTemp(llvm::Value* value, const Type* type) {
 llvm::Value* IRGen::emitExpr(Expr* expr) { return emitExprAs(expr, expr->type); }
 
 llvm::Value* IRGen::emitExprAs(Expr* expr, const Type* target) {
+    if (boxes(expr->type, target)) { // a new object, holding its own copy of the struct
+        llvm::Value* box = emitOwned(expr, target);
+        addTemp(box, target);
+        return box;
+    }
     llvm::Value* value = emitRaw(expr);
     const Type* type = expr->type;
     if (converts(type, target)) {
@@ -217,6 +241,8 @@ llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
     llvm::Value* result;
     if (!isCounted(type)) {
         result = emitExpr(operand); // a number, or an optional one: copying is the value
+    } else if (isRecord(base)) {    // field by field (or `__copy__`)
+        result = copyValue(emitExpr(operand), type);
     } else if (base->is(TypeKind::String)) {
         result = emitMovable(operand, nullptr, false); // immutable: sharing it is a copy
     } else if (base->is(TypeKind::Interface)) {        // copy the object; the itable stays right for it
@@ -256,6 +282,11 @@ llvm::Value* IRGen::copyView(llvm::Value* view, const Type* type, Expr* operand)
 }
 
 llvm::Value* IRGen::emitFreeze(llvm::Value* value, const Type* type) {
+    if (!isCounted(type)) return value;
+    if (isRecord(type)) return freezeStruct(value, type);
+    if (type->is(TypeKind::Optional) && !isNullable(type))
+        return mapSome(value, type, lower(type),
+                       [&](llvm::Value* v) { return wrapSome(freezeStruct(v, type->elem), type); });
     if (type->is(TypeKind::Optional)) { // the runtime leaves `none` alone
         if (!isCounted(type)) return value;
         type = type->elem;
@@ -273,11 +304,19 @@ llvm::Value* IRGen::emitFreeze(llvm::Value* value, const Type* type) {
 // Full expressions and scopes
 // ============================================================================
 
-IRGen::FullExpr::FullExpr(IRGen& gen) : gen_(gen), outer_(gen.fn_->temps) { gen.fn_->temps = &temps_; }
+IRGen::FullExpr::FullExpr(IRGen& gen) : gen_(gen), outer_(gen.fn_->temps) {
+    gen.fn_->temps = &temps_;
+    gen.fn_->fullExprs.push_back(this);
+}
 
 IRGen::FullExpr::~FullExpr() {
     if (!finished_) finish();
     gen_.fn_->temps = outer_;
+    gen_.fn_->fullExprs.pop_back();
+}
+
+void IRGen::FullExpr::emitReleases() {
+    for (auto it = temps_.rbegin(); it != temps_.rend(); ++it) gen_.emitRelease(it->value, it->type);
 }
 
 void IRGen::FullExpr::finish() {
@@ -295,8 +334,8 @@ void IRGen::popScope() {
 }
 
 void IRGen::releaseScopes(size_t from) {
-    if (!blockOpen()) return;
     for (size_t i = fn_->scopes.size(); i-- > from;) {
+        if (!blockOpen()) return; // a `finally` returned, raised or left a loop
         std::vector<Counted>& slots = fn_->scopes[i].slots;
         for (auto it = slots.rbegin(); it != slots.rend(); ++it)
             emitRelease(builder_.CreateLoad(lower(it->type), it->value), it->type);
@@ -304,6 +343,7 @@ void IRGen::releaseScopes(size_t from) {
         for (auto it = timers.rbegin(); it != timers.rend(); ++it)
             builder_.CreateCall(runtime(Runtime::PerfRecord),
                                 {it->site, builder_.CreateLoad(builder_.getInt64Ty(), it->start)});
+        if (fn_->scopes[i].finally) emitFinally(i);
     }
 }
 
@@ -367,6 +407,28 @@ public:
             declare(d->symbol);
             return;
         }
+        case NodeKind::UnpackStmt: {
+            auto* u = cast<UnpackStmt>(s);
+            expr(u->value);
+            for (UnpackTarget& t : u->targets) {
+                if (!t.symbol) continue;
+                if (t.declares)
+                    declare(t.symbol);
+                else
+                    out_.reassigned.insert(t.symbol);
+            }
+            return;
+        }
+        case NodeKind::TryStmt: {
+            auto* t = cast<TryStmt>(s);
+            block(t->body);
+            for (ExceptClause& c : t->excepts) {
+                if (c.symbol) declare(c.symbol);
+                block(c.body);
+            }
+            return block(t->finallyBody);
+        }
+        case NodeKind::RaiseStmt: return expr(cast<RaiseStmt>(s)->value);
         case NodeKind::IfStmt: {
             auto* i = cast<IfStmt>(s);
             for (CondBlock& b : i->branches) {
@@ -460,7 +522,7 @@ public:
         }
         case NodeKind::Member: return expr(cast<MemberExpr>(e)->base);
         case NodeKind::Copy: return expr(cast<CopyExpr>(e)->operand);
-        default: return; // literals
+        default: forEachChild(e, [&](Expr* x) { expr(x); }); return; // tuples, `try`; literals have none
         }
     }
 

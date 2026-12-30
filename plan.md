@@ -224,36 +224,61 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
   - *Note:* 1.82× C++ (1.85× before): direct calls instead of interface calls, but each `case` binding counts its node.
 
 ## §12. Errors
-- [ ] Std-side `Error` base class (`message`, `__str__`) defined in the temporary prelude, plus `ValueError`, `IOError` (moves to std in §19)
-- [ ] Sema: `raises` lists (base class covers subclasses); every `raise` / `try` covered by `raises` or an enclosing `except`; unhandled-call error naming the error type; one `try` covers its whole expression; calls inside a covering `try:` block need no prefix
-- [ ] `except` checks: in-order matching, unreachable `except` is an error; multi-type clauses get the nearest common base type
-- [ ] `try?` → `T?` (or `bool` for `void`)
-- [ ] Overrides and interface implementations may raise only a subset of the base's errors
-- [ ] `main` may raise: uncaught error printed, exit code 1
-- [ ] Lowering: raising functions return `{value, Error*}`; a branch after each call; `finally` and object cleanup on the error path through the cleanup stack (§8)
-- [ ] `int(string)` / `float(string)` raise `ValueError`
-- [ ] Tests: errors (unhandled call, raise not in `raises`, unreachable except, override raising more, `try` in non-raising function); run tests (propagation through 3 frames, except subclass matching, `finally` on return/break/error, `try?` both ways, `main` raising → exit 1); `--rc-stats` balanced on error paths
+- [x] Std-side `Error` base class (`message`, `__str__`) defined in the temporary prelude, plus `ValueError`, `IOError` (moves to std in §19)
+  - *Note:* `src/sema/Prelude.cpp`: Alder source parsed with the program and added after its own items (classes marked `builtin`, left out of `--dump-types` and `--dump-ast`). `Error(message)` requires the message (no optional parameters yet); `__str__` returns it. Being ordinary classes, they compile with the §10 machinery.
+- [x] Sema: `raises` lists (base class covers subclasses); every `raise` / `try` covered by `raises` or an enclosing `except`; unhandled-call error naming the error type; one `try` covers its whole expression; calls inside a covering `try:` block need no prefix
+  - *Note:* `src/sema/TypeCheckerErrors.cpp`, a walk after type checking. `try f()` and `raise` pass errors to the enclosing `except` clauses, then the function's `raises`; an unmarked call needs enclosing clauses that catch everything it raises (the hint says to write `try` when `raises` already covers it); `try?` handles everything. `except` and `finally` bodies are outside their own `try`. Globals' values and field defaults have no `raises`, so only `try?` works there. A `try`/`try?` with nothing that can raise is a warning. Operator methods (`__add__`, `__str__`, …; not `__init__`) can't raise: nothing could mark them with `try`.
+- [x] `except` checks: in-order matching, unreachable `except` is an error; multi-type clauses get the nearest common base type
+  - *Note:* an `except` type is an error if an earlier clause catches a base of it, or if nothing the block raises is it, a subclass, or a base (a `raises Error` call could raise anything). The common base for `as e` was already there.
+- [x] `try?` → `T?` (or `bool` for `void`)
+  - *Note:* the operand is a full expression of its own; on failure its temporaries and the error are released and the result is `none` (`false` for `void`).
+- [x] Overrides and interface implementations may raise only a subset of the base's errors
+  - *Note:* `checkRaisesSubset` in TypeCheckerClasses.cpp: each listed error must be covered by the base's list.
+- [x] `main` may raise: uncaught error printed, exit code 1
+  - *Note:* `alder_report_error` (runtime/errors.c) prints `error: PortError: message` to stderr after flushing stdout; globals are still released and `--rc-stats` still printed; exit code 1.
+- [x] Lowering: raising functions return `{value, Error*}`; a branch after each call; `finally` and object cleanup on the error path through the cleanup stack (§8)
+  - *Note:* `src/codegen/IRGenErrors.cpp`. `{value, Error*}`, or `Error*` for `void`; constructors of a class whose `__init__` raises return `{object, Error*}` and release the half-made object. One unlikely-weighted branch per call. `emitRaise` goes to the innermost handler (a `try:` block with `except`s, or a `try?`), else returns the error: it releases the temporaries of the full expressions it leaves (FunctionState keeps the chain), then the scopes, and each scope of a `try` statement runs the `finally` (emitted once per way out, with the scopes, handlers and loop as they are outside it). `except` matching compares the class info with the clause's class and its subclasses. Arguments passed as `copy` are temporaries until the call takes them, so a later argument raising releases them. `ref` arguments are written back even when the call raises.
+- [x] `int(string)` / `float(string)` raise `ValueError`
+  - *Note:* `alder_parse_int`/`alder_parse_float`: whitespace, sign and underscores between digits as in Python; out of range for `int`/`uint` is a ValueError too; hexadecimal floats are rejected. Messages follow Python (`invalid literal for int(): 'abc'`).
+- [x] Tests: errors (unhandled call, raise not in `raises`, unreachable except, override raising more, `try` in non-raising function); run tests (propagation through 3 frames, except subclass matching, `finally` on return/break/error, `try?` both ways, `main` raising → exit 1); `--rc-stats` balanced on error paths
+  - *Note:* `types/raises.adr`, `run/errors.adr` (`main` raising: message and exit code 1), `run/rc/errors.adr` (3-frame propagation, subclass matching, `finally` on return/break/continue/error, rethrow, raising constructors and interface methods, `try?` both ways, parsing: 44 allocated, 44 freed), `run/rc/errors-arguments.adr`, `codegen/errors.adr`. All pass under ASan and match at -O2. `codegen/unsupported.adr` uses threads for its once-per-feature case now.
 
 ## §13. Structs and tuples
-- [ ] Sema: `struct` declarations; fields, methods (`self` read-only), `ref self` methods, interfaces in `{}`; no inheritance; self-containing struct is an error; memberwise constructor when no `__init__`; default `==` field by field
-- [ ] Layout: LLVM struct type stored inline in locals, fields, lists and optionals; copy on assignment (retaining heap fields)
-- [ ] Large structs passed by hidden pointer when the callee doesn't modify them
-- [ ] `pts[i].x = …` in place; `for ref p in pts`
-- [ ] Struct → interface value: box into a heap object (documented cost)
-- [ ] Spawn arguments: struct values copied
-- [ ] Tests: errors (modifying `self` without `ref self`, recursive struct, inheritance attempt); run tests (copy semantics, list of structs in place, `for ref`, interfaces, `==`); `--emit-llvm` shows `list[Vec3]` as one contiguous array and no heap allocation for local structs
-- [ ] Tuples, front end: `(T1, T2)` types (two or more elements); tuple expressions `(a, b)` and bare `a, b` after `return` and on the right of `=`; unpacking `a, b = e` (declares or assigns each name by the usual rules; `_` is a wildcard that discards one element and may repeat; a leading `final` makes every name final, as in `final a, _ = e`, and each name must be new; `(final a: int, b: int) = e` is the per-name form with types); the whole right side is evaluated before any target is assigned, so `a, b = b, a` swaps; exact arity checked; `p[k]` only with a constant `k` (negative allowed), with an error suggesting unpacking for a variable index; elements immutable; `==`/`<` element by element
-- [ ] Tuples in `for`: `for a, b in xs` unpacks `list[(A, B)]`; `enumerate` yields `(int, T)`, replacing its special-cased bindings; `for (i: int, v: int) in …` is the typed form of the same unpacking
-- [ ] Tuples, codegen: an anonymous LLVM struct (shared layout code with structs); returned in registers when small; heap elements retained on copy; an unpacked large struct element that's never modified (nor the tuple) is read in place instead of copied, like the hidden-reference parameter rule; `print` as `(3, 'three')`
-- [ ] Tuples, tests: parser (precedence of bare `a, b`, `(x)` is not a tuple), sema (arity mismatch, variable index, element assignment, mixed-type comparison, `final a, _ = e` makes `a` final, `final` unpacking onto an existing name), run tests (swap, divmod, list of tuples, `enumerate`, nested tuples, tuple of strings refcounted), VS Code grammar unchanged (no new keywords)
+- [x] Sema: `struct` declarations; fields, methods (`self` read-only), `ref self` methods, interfaces in `{}`; no inheritance; self-containing struct is an error; memberwise constructor when no `__init__`; default `==` field by field
+  - *Note:* a struct `__init__` may set fields through `self`; constructing a struct whose `__init__` raises raises. Generic structs report "can't be compiled yet" until §14.
+- [x] Layout: LLVM struct type stored inline in locals, fields, lists and optionals; copy on assignment (retaining heap fields)
+  - *Note:* `T?` for a struct is `{i1, S}`. List elements and map values holding several references use an `ALDER_KIND_STRUCT` type info listing their offsets; class `ref_offsets` flatten struct fields. Field accesses carry struct-path TBAA tags and list headers a tag of their own (`annotateAliasing`); `-O2` now runs the loop and SLP vectorisers. Bounds checks inside loops still block LICM: see §23.
+- [x] Large structs passed by hidden pointer when the callee doesn't modify them
+  - *Note:* over 32 bytes, for default and `final` parameters; a callee that reassigns the parameter copies it first.
+- [x] `pts[i].x = …` in place; `for ref p in pts`
+- [x] Struct → interface value: box into a heap object (documented cost)
+  - *Note:* a `{header, struct}` box with its own class info, `__str__` hook and thunk itables.
+- [x] Spawn arguments: struct values copied
+  - *Note:* deferred to §22 with `spawn` itself; nothing to copy until threads exist.
+- [x] Tests: errors (modifying `self` without `ref self`, recursive struct, inheritance attempt); run tests (copy semantics, list of structs in place, `for ref`, interfaces, `==`); `--emit-llvm` shows `list[Vec3]` as one contiguous array and no heap allocation for local structs
+  - *Note:* `tests/lit/types/structs.adr`, `run/structs.adr`, `run/rc/structs.adr`, `codegen/structs.adr`.
+- [x] Tuples, front end: `(T1, T2)` types (two or more elements); tuple expressions `(a, b)` and bare `a, b` after `return` and on the right of `=`; unpacking `a, b = e` (declares or assigns each name by the usual rules; `_` is a wildcard that discards one element and may repeat; a leading `final` makes every name final, as in `final a, _ = e`, and each name must be new; `(final a: int, b: int) = e` is the per-name form with types); the whole right side is evaluated before any target is assigned, so `a, b = b, a` swaps; exact arity checked; `p[k]` only with a constant `k` (negative allowed), with an error suggesting unpacking for a variable index; elements immutable; `==`/`<` element by element
+  - *Note:* a struct inside a tuple is read-only too (`p[0].x = 5`, `p[0].grow()`); list and object elements can still be changed through their reference. A tuple expression is checked against an expected tuple type element by element, so `(1, none)` can be `(int, string?)`.
+- [x] Tuples in `for`: `for a, b in xs` unpacks `list[(A, B)]`; `enumerate` yields `(int, T)`, replacing its special-cased bindings; `for (i: int, v: int) in …` is the typed form of the same unpacking
+  - *Note:* one loop name over `enumerate`/`items()` gets the whole pair as a tuple. `m.items()` outside a loop now returns a `list[(K, V)]` (`alder_map_items`).
+- [x] Tuples, codegen: an anonymous LLVM struct (shared layout code with structs); returned in registers when small; heap elements retained on copy; an unpacked large struct element that's never modified (nor the tuple) is read in place instead of copied, like the hidden-reference parameter rule; `print` as `(3, 'three')`
+  - *Note:* not done: reading a large struct element in place instead of copying it when unpacking (moved to §23). Unpacking takes the right side owned and moves its elements into the targets; `_` releases its element. The lifetime analysis now also walks `try`/`raise` statements and every child expression.
+- [x] Tuples, tests: parser (precedence of bare `a, b`, `(x)` is not a tuple), sema (arity mismatch, variable index, element assignment, mixed-type comparison, `final a, _ = e` makes `a` final, `final` unpacking onto an existing name), run tests (swap, divmod, list of tuples, `enumerate`, nested tuples, tuple of strings refcounted), VS Code grammar unchanged (no new keywords)
+  - *Note:* `tests/lit/parse/tuples.adr`, `types/tuples.adr`, `run/tuples.adr` (rc-balanced), `codegen/tuples.adr`.
 
 ## §14. Generics
-- [ ] Sema: type parameters with interface constraints (`T: A + B`); `Self` in interfaces; generic bodies type-checked once against their constraints
-- [ ] Inference of type arguments at calls and constructions; explicit `f[int](…)` / `Stack[int]()`
-- [ ] Built-in types implement std constraint interfaces (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Number`); temporary prelude definitions until §19
-- [ ] Monomorphisation: one instantiation per distinct type-argument list, cached; name mangling; recursion guard
-- [ ] Generic classes, structs, methods and interfaces
-- [ ] Tests: errors (using an operation not in the constraints, constraint not satisfied, can't infer `T`); run tests (`max` on int/float/string, `Stack[T]`, `Pair[A, B]`, generic method, nested generics); `--emit-llvm` shows separate specialised functions with no dynamic calls
+- [x] Sema: type parameters with interface constraints (`T: A + B`); `Self` in interfaces; generic bodies type-checked once against their constraints
+  - *Note:* type parameters are opaque inside generic code; operators and methods on them come from their constraints' methods (`Self` bound to the parameter), and the `final` rules treat them as possibly heap values, so a generic body that passes its own checks passes for every type argument. `Self` in an interface is a type parameter of its own (`Symbol::selfType`), and such interfaces are constraints only.
+- [x] Inference of type arguments at calls and constructions; explicit `f[int](…)` / `Stack[int]()`
+  - *Note:* named arguments are unified first, then literals adapt (so `max(x, 0)` with `x: int{8}` is `int{8}`); a struct's from its fields, a class's from `__init__`. Inference synthesizes the arguments once (`presynthesized_`), and `checkArgs` then checks them against the copy's signature.
+- [x] Built-in types implement std constraint interfaces (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Number`); temporary prelude definitions until §19
+  - *Note:* the prelude defines the five interfaces; built-in types satisfy them by a table (`satisfies`), classes and structs nominally (`{I}`) or by having the methods. A user declaration with the same name replaces the prelude's.
+- [x] Monomorphisation: one instantiation per distinct type-argument list, cached; name mangling; recursion guard
+  - *Note:* each copy is a deep clone of the declaration (`sema/Clone.cpp`) with fresh local and member symbols and its type parameters bound, checked as ordinary code (worklist in `checkInstances`) and appended to the module; IRGen skips generic declarations and compiles the copies. Names like `max[int]`; cached per (declaration, type arguments); copies more than 32 deep are an error. Errors inside a copy carry a note naming it.
+- [x] Generic classes, structs, methods and interfaces
+  - *Note:* generic methods are called directly (no vtable slot), through `CallExpr::instance`. Not yet: constraints with type arguments, explicit type arguments on method calls. Copies of generic structs print as `Pair(...)`.
+- [x] Tests: errors (using an operation not in the constraints, constraint not satisfied, can't infer `T`); run tests (`max` on int/float/string, `Stack[T]`, `Pair[A, B]`, generic method, nested generics); `--emit-llvm` shows separate specialised functions with no dynamic calls
+  - *Note:* `tests/lit/types/generics.adr`, `run/generics.adr` (rc-balanced), `codegen/generics.adr`.
 
 ## §15. Cycle collector
 - [ ] Acyclic-type inference: a class whose reference fields' types can't reach the class again is never tracked
@@ -327,7 +352,8 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
 - [ ] Escape analysis → stack allocation of non-escaping class instances and lists (reuses the §18/§20 escape analysis)
 - [ ] RC optimiser: hand over (no count) on last use; remove matching retain/release pairs; borrowed loop variables and `match` bindings (both retain now, even when the list or subject outlives them; see `codegen/optionals.adr`)
 - [ ] Whole-program devirtualisation: methods without overrides are called directly; class-hierarchy analysis for interface calls with one implementer
-- [ ] Bounds-check elimination for provably in-range indexes (`for i in range(len(xs))`)
+- [ ] Bounds-check elimination for provably in-range indexes (`for i in range(len(xs))`) and loop-invariant hoisting of the checks (in nbody's inner loop they keep LICM from hoisting list loads; §13)
+- [ ] Unpacking a large struct tuple element that neither the tuple nor the new name changes reads it in place instead of copying (moved from §13)
 - [ ] Type-specialised maps and sets: hashing, probing and key comparison generated inline per key type, like list element access (§8b calls the runtime, which switches on the key kind); cached string hashes
 - [ ] Fast per-thread size-class allocator in `runtime/core.c`
 - [ ] Attributes: `@inline`, `@noinline`, `@cold` (LLVM function attributes), `@unchecked` (no bounds/overflow checks), `@fastmath` (fast-math flags)

@@ -46,7 +46,11 @@ void ASTPrinter::line(const std::string& text) {
 std::string ASTPrinter::print(const ModuleNode* module) {
     out_.clear();
     indent_ = 0;
-    for (const Node* item : module->items) printItem(item);
+    for (const Node* item : module->items) {
+        if (auto* cls = llvm::dyn_cast<ClassDecl>(item); cls && cls->builtin) continue; // the prelude's
+        if (auto* iface = llvm::dyn_cast<InterfaceDecl>(item); iface && iface->builtin) continue;
+        printItem(item);
+    }
     return out_;
 }
 
@@ -55,6 +59,8 @@ std::string ASTPrinter::print(const ModuleNode* module) {
 std::string ASTPrinter::printType(const TypeExpr* type) {
     if (!type) return "<none>";
     if (auto* opt = dyn_cast<OptionalTypeExpr>(type)) return printType(opt->inner) + "?";
+    if (auto* tuple = dyn_cast<TupleTypeExpr>(type))
+        return "(" + join(tuple->elements, ", ", [&](const TypeExpr* t) { return printType(t); }) + ")";
     auto* named = cast<NamedTypeExpr>(type);
     std::string out = named->name;
     if (!named->modifier.empty()) out += "{" + named->modifier + "}";
@@ -76,6 +82,12 @@ std::string ASTPrinter::printExpr(const Expr* expr) {
     case NodeKind::NoneLiteral: return "none";
     case NodeKind::Name: return cast<NameExpr>(expr)->name;
     case NodeKind::ErrorExpr: return "<error>";
+    case NodeKind::Tuple: {
+        auto* tuple = cast<TupleExpr>(expr);
+        std::string out = "(tuple";
+        for (const Expr* e : tuple->elements) out += " " + printExpr(e);
+        return out + ")";
+    }
     case NodeKind::ListLiteral: {
         auto* list = cast<ListLiteralExpr>(expr);
         std::string out = "(list";
@@ -245,6 +257,15 @@ std::string ASTPrinter::stmtHeader(const Stmt* stmt) {
         std::string op = a->op ? std::string(binaryOpSpelling(*a->op)) + "=" : "=";
         return std::string(a->declares ? "declare " : "assign ") + printExpr(a->target) + " " + op + " " +
                printExpr(a->value);
+    }
+    case NodeKind::UnpackStmt: {
+        auto* u = cast<UnpackStmt>(stmt);
+        std::string s = "unpack";
+        for (const UnpackTarget& t : u->targets) {
+            s += std::string(" ") + (t.isFinal ? "final " : "") + (t.declares ? "declare " : "") + t.name;
+            if (t.type) s += ": " + printType(t.type);
+        }
+        return s + " = " + printExpr(u->value);
     }
     case NodeKind::VarDeclStmt: {
         auto* d = cast<VarDeclStmt>(stmt);

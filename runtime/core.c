@@ -92,16 +92,18 @@ void alder_release_slow(AlderObject* obj) {
 #define out_of_memory rt_out_of_memory
 #define alder_alloc rt_alloc_object
 
-/// The object a list element refers to, for lists whose elements hold references.
-static inline AlderObject* element_object(const AlderList* list, int64_t i) {
-    return *(AlderObject**)((char*)list->data + i * list->header.type->elem_size);
+/// Element `i` of a list.
+static inline char* element_at(const AlderList* list, int64_t i) {
+    return (char*)list->data + i * list->header.type->elem_size;
 }
 
 /// Retain the references held by `count` elements starting at `start` (after they've been
 /// copied into another list).
 static void retain_elements(const AlderList* list, int64_t start, int64_t count) {
-    if (!list->header.type->elem) return;
-    for (int64_t i = start; i < start + count; ++i) retain(element_object(list, i));
+    const AlderTypeInfo* elem = list->header.type->elem;
+    int64_t refs = rt_ref_count(elem);
+    for (int64_t i = start; i < start + count; ++i)
+        for (int64_t k = 0; k < refs; ++k) retain(*rt_ref_at(elem, element_at(list, i), k));
 }
 
 void alder_free(AlderObject* obj) {
@@ -112,8 +114,10 @@ void alder_free(AlderObject* obj) {
         rt_map_free_contents((AlderMap*)obj);
     } else if (obj->type->kind == ALDER_KIND_LIST) {
         AlderList* list = (AlderList*)obj;
-        if (obj->type->elem)
-            for (int64_t i = 0; i < list->len; ++i) release(element_object(list, i));
+        const AlderTypeInfo* elem = obj->type->elem;
+        int64_t refs = rt_ref_count(elem);
+        for (int64_t i = 0; i < list->len; ++i)
+            for (int64_t k = 0; k < refs; ++k) release(*rt_ref_at(elem, element_at(list, i), k));
         free(list->data);
     }
     free(obj);
@@ -186,9 +190,12 @@ AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
     // Remember this copy before copying what it holds, so a list reached twice is copied once.
     if (nested || has_lists) rt_memo_put(memo, obj, &copy->header);
     if (has_lists) {
+        int64_t refs = rt_ref_count(elem);
         for (int64_t i = 0; i < list->len; ++i) {
-            AlderObject** slot = (AlderObject**)((char*)copy->data + i * size);
-            *slot = rt_deep_copy(*slot, memo, 1); // a view's start and length are kept as they are
+            for (int64_t k = 0; k < refs; ++k) {
+                AlderObject** slot = rt_ref_at(elem, (char*)copy->data + i * size, k);
+                *slot = rt_deep_copy(*slot, memo, 1); // a view's start and length are kept as they are
+            }
         }
     } else {
         retain_elements(copy, 0, copy->len);
@@ -214,9 +221,11 @@ int rt_deeply_unique(const AlderObject* obj) {
     if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET)
         return rt_map_deeply_unique((const AlderMap*)obj);
     const AlderList* list = (const AlderList*)obj;
-    if (rt_holds_modifiable(obj->type->elem))
+    const AlderTypeInfo* elem = obj->type->elem;
+    if (rt_holds_modifiable(elem))
         for (int64_t i = 0; i < list->len; ++i)
-            if (!rt_deeply_unique(element_object(list, i))) return 0;
+            for (int64_t k = 0; k < rt_ref_count(elem); ++k)
+                if (!rt_deeply_unique(*rt_ref_at(elem, element_at(list, i), k))) return 0;
     return 1;
 }
 
@@ -241,8 +250,10 @@ void rt_freeze(AlderObject* obj) {
         return;
     }
     const AlderList* list = (const AlderList*)obj;
-    if (rt_holds_modifiable(obj->type->elem))
-        for (int64_t i = 0; i < list->len; ++i) rt_freeze(element_object(list, i));
+    const AlderTypeInfo* elem = obj->type->elem;
+    if (rt_holds_modifiable(elem))
+        for (int64_t i = 0; i < list->len; ++i)
+            for (int64_t k = 0; k < rt_ref_count(elem); ++k) rt_freeze(*rt_ref_at(elem, element_at(list, i), k));
 }
 
 AlderObject* alder_freeze(AlderObject* obj) {

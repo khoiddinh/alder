@@ -1,0 +1,19 @@
+# A `copy` argument is made before the call; if a later argument raises, it's released.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+fn fail() -> int raises ValueError:
+    raise ValueError("x")
+
+fn take(copy xs: list[int], n: int) -> int:
+    return len(xs) + n
+
+fn main() -> void:
+    xs = [1, 2, 3]
+    print(try? take(xs, fail()))
+    print(take(xs, 1))
+
+# CHECK:      none
+# CHECK-NEXT: 4
+# CHECK-NEXT: rc-stats: 3 allocated, 3 freed, 0 live

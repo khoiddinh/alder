@@ -25,6 +25,7 @@ enum class TypeKind {
     Thread,   // thread[T]
     Channel,  // channel[T]
     Optional, // T?
+    Tuple,    // (A, B, ...): two or more elements
     Class,    // a class or struct (see Symbol::kind)
     Interface,
     TypeParam, // T inside a generic declaration
@@ -37,12 +38,13 @@ enum class TypeKind {
 class Type {
 public:
     TypeKind kind;
-    unsigned bits = 0;          // Int, Float
-    bool isSigned = true;       // Int
-    const Type* elem = nullptr; // List, View, Ptr, Thread, Channel, Optional; a Map's values; a Set's elements
-    const Type* key = nullptr;  // Map
-    bool ordered = false;       // Map, Set: a B-tree sorted by key rather than a hash table
-    Symbol* decl = nullptr;     // Class, Interface, TypeParam
+    unsigned bits = 0;              // Int, Float
+    bool isSigned = true;           // Int
+    const Type* elem = nullptr;     // List, View, Ptr, Thread, Channel, Optional; a Map's values; a Set's elements
+    const Type* key = nullptr;      // Map
+    bool ordered = false;           // Map, Set: a B-tree sorted by key rather than a hash table
+    Symbol* decl = nullptr;         // Class, Interface, TypeParam
+    std::vector<const Type*> elems; // Tuple; a generic Class or Interface's type arguments (`Stack[T]`)
 
     bool is(TypeKind k) const { return kind == k; }
     bool isInteger() const { return kind == TypeKind::Int; }
@@ -93,6 +95,10 @@ public:
     const Type* map(const Type* key, const Type* value, bool ordered);
     const Type* set(const Type* elem, bool ordered);
     const Type* named(TypeKind kind, Symbol* decl); // Class, Interface, TypeParam
+    const Type* tuple(const std::vector<const Type*>& elems);
+    /// A generic class or interface applied to type arguments that mention type parameters, as
+    /// in `Stack[T]` inside generic code. (With concrete arguments it's an instance instead.)
+    const Type* applied(TypeKind kind, Symbol* decl, const std::vector<const Type*>& args);
 
 private:
     Type* create(TypeKind kind); // a new, not yet interned type
@@ -103,6 +109,8 @@ private:
     std::map<std::pair<int, const Type*>, const Type*> wrapped_;
     std::map<std::pair<int, Symbol*>, const Type*> named_;
     std::map<std::tuple<int, const Type*, const Type*, bool>, const Type*> keyed_; // maps and sets
+    std::map<std::vector<const Type*>, const Type*> tuples_;
+    std::map<std::tuple<int, Symbol*, std::vector<const Type*>>, const Type*> applied_;
     const Type *int64_, *float64_, *bool_, *string_, *void_, *none_, *range_, *error_;
 };
 

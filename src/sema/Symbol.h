@@ -45,7 +45,8 @@ struct Symbol {
     std::vector<Symbol*> memberOrder;
     Symbol* base = nullptr;
     std::vector<Symbol*> interfaces;
-    Symbol* owner = nullptr; // for fields/methods: the type they belong to
+    Symbol* owner = nullptr;    // for fields/methods: the type they belong to
+    Symbol* selfType = nullptr; // interfaces: what `Self` names in them (a type parameter)
 
     // Usage tracking for the "assigned but never read" warning.
     bool read = false;

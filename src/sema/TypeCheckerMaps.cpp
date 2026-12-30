@@ -48,8 +48,12 @@ const Type* TypeChecker::typeFromExpr(Expr* expr) {
         return n && n->symbol && n->symbol->kind == SymbolKind::BuiltinType ? &n->name : nullptr;
     };
     if (auto* name = dyn_cast<NameExpr>(expr)) {
+        if (name->bound) return expr->type = name->bound; // a type parameter, in a generic's copy
         Symbol* sym = name->symbol;
         if (!sym || !sym->isType()) return fail("expected a type here");
+        if (const std::vector<TypeParam>* params = typeParamsOf(sym); params && !params->empty())
+            return fail(quoted(sym->name) + " needs type arguments here, like `" + sym->name + "[" + (*params)[0].name +
+                        "]`");
         if (sym->kind != SymbolKind::BuiltinType) return expr->type = typeOfSymbol(sym);
         const std::string& n = name->name;
         if (n == "int") return expr->type = types_.intType();
@@ -82,6 +86,17 @@ const Type* TypeChecker::typeFromExpr(Expr* expr) {
         if (auto* sized = dyn_cast<SizedExpr>(base); sized && !sized->modifier.empty()) {
             modifier = sized->modifier;
             base = sized->base;
+        }
+        if (auto* g = dyn_cast<NameExpr>(base); g && g->symbol && modifier.empty()) {
+            const std::vector<TypeParam>* params = typeParamsOf(g->symbol);
+            if (params && !params->empty() && g->symbol->kind != SymbolKind::Function) {
+                if (index->indices.size() != params->size())
+                    return fail(quoted(g->symbol->name) + " takes " + std::to_string(params->size()) +
+                                " type argument" + (params->size() == 1 ? "" : "s"));
+                std::vector<const Type*> args;
+                for (Expr* e : index->indices) args.push_back(typeFromExpr(e));
+                return expr->type = applyTypeArgs(g->symbol, args, expr->span);
+            }
         }
         const std::string* n = builtinName(base);
         if (!n || (*n != "list" && *n != "view" && *n != "map" && *n != "set")) return fail("expected a type here");
@@ -282,13 +297,8 @@ const Type* TypeChecker::synthMapMethod(CallExpr* call, MemberExpr* callee, cons
         }
         if (m == "items") {
             arity(0, 0, "no arguments");
-            if (call != forIterable_) {
-                diags_
-                    .error(call->span, "`items()` can only be used directly in a `for` loop until tuples arrive (§13)")
-                    .help("write `for k, v in " + std::string(sources_.text(callee->base->span)) + ".items():`");
-                return types_.errorType();
-            }
-            return base;
+            if (call != forIterable_) return types_.list(types_.tuple({key, base->elem})); // a new list
+            return base;                                                                   // looped over in place
         }
     } else {
         if (m == "add" || m == "remove" || m == "discard") {

@@ -84,14 +84,9 @@ std::string ConstValue::str() const {
     return "?";
 }
 
-TypeChecker::TypeChecker(TypeContext& types, DiagnosticEngine& diags, const SourceManager& sources)
-    : types_(types), diags_(diags), sources_(sources) {
-    errorConstructor_.params = {types_.stringType()};
-    errorConstructor_.modes = {ParamMode::Default};
-    errorConstructor_.names = {"message"};
-    errorConstructor_.minArgs = 0;
-    errorConstructor_.ret = types_.voidType();
-}
+TypeChecker::TypeChecker(TypeContext& types, DiagnosticEngine& diags, const SourceManager& sources, ASTContext* ast,
+                         SymbolTable* symbols)
+    : types_(types), diags_(diags), sources_(sources), ast_(ast), symbolTable_(symbols) {}
 
 void TypeChecker::noteDeclaredHere(DiagnosticBuilder& d, const Symbol* sym) {
     if (sym && !sym->isBuiltin && sym->span.length() > 0) d.note(sym->span, quoted(sym->name) + " is declared here");
@@ -102,6 +97,9 @@ void TypeChecker::noteDeclaredHere(DiagnosticBuilder& d, const Symbol* sym) {
 // ============================================================================
 
 void TypeChecker::check(ModuleNode* module) {
+    registerGenerics(module);
+    for (Node* item : module->items)
+        if (auto* cls = dyn_cast<ClassDecl>(item)) resolveInterfaceArgs(cls);
     for (Node* item : module->items) {
         if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->symbol)
             typeOfSymbol(cls->symbol);
@@ -120,6 +118,14 @@ void TypeChecker::check(ModuleNode* module) {
             for (FuncDecl* m : iface->methods) signature(m);
         }
     }
+    // Copies of generic code for the type arguments it's used with, checked as ordinary code
+    // and compiled like the rest.
+    checkInstances();
+    module->items.insert(module->items.end(), newItems_.begin(), newItems_.end());
+    newItems_.clear();
+    for (auto& [cls, fn] : newMethods_) cls->methods.push_back(fn);
+    newMethods_.clear();
+    checkRaisesOfModule(module); // needs every expression's type
 }
 
 const Type* TypeChecker::typeOfSymbol(Symbol* sym) {
@@ -127,10 +133,19 @@ const Type* TypeChecker::typeOfSymbol(Symbol* sym) {
     switch (sym->kind) {
     case SymbolKind::Class:
     case SymbolKind::Struct:
-        if (!sym->type) sym->type = types_.named(TypeKind::Class, sym);
-        return sym->type;
     case SymbolKind::Interface:
-        if (!sym->type) sym->type = types_.named(TypeKind::Interface, sym);
+        if (!sym->type) {
+            TypeKind kind = sym->kind == SymbolKind::Interface ? TypeKind::Interface : TypeKind::Class;
+            // A generic type, inside its own code, is itself applied to its own parameters.
+            const std::vector<TypeParam>* params = typeParamsOf(sym);
+            if (params && !params->empty()) {
+                std::vector<const Type*> own;
+                for (const TypeParam& tp : *params) own.push_back(typeOfSymbol(tp.symbol));
+                sym->type = types_.applied(kind, sym, own);
+            } else {
+                sym->type = types_.named(kind, sym);
+            }
+        }
         return sym->type;
     case SymbolKind::TypeParam:
         if (!sym->type) sym->type = types_.named(TypeKind::TypeParam, sym);
@@ -149,7 +164,20 @@ const Type* TypeChecker::typeFrom(TypeExpr* type) {
         }
         return types_.optional(inner);
     }
+    if (auto* tuple = dyn_cast<TupleTypeExpr>(type)) {
+        std::vector<const Type*> elems;
+        for (TypeExpr* e : tuple->elements) {
+            const Type* t = typeFrom(e);
+            if (t->is(TypeKind::Void)) {
+                diags_.error(e->span, "a tuple element can't be `void`");
+                t = types_.errorType();
+            }
+            elems.push_back(t);
+        }
+        return types_.tuple(elems);
+    }
     auto* named = cast<NamedTypeExpr>(type);
+    if (named->bound) return named->bound; // a type parameter, in a generic's copy
     Symbol* sym = named->symbol;
     if (!sym) return types_.errorType(); // already reported by the resolver
 
@@ -236,15 +264,27 @@ const Type* TypeChecker::typeFrom(TypeExpr* type) {
     if (sym->kind == SymbolKind::Class || sym->kind == SymbolKind::Struct || sym->kind == SymbolKind::Interface) {
         auto* cls = dyn_cast_or_null<ClassDecl>(sym->decl);
         auto* iface = dyn_cast_or_null<InterfaceDecl>(sym->decl);
-        bool generic = (cls && !cls->typeParams.empty()) || (iface && !iface->typeParams.empty());
-        if (generic || !named->args.empty()) {
-            if (generic)
-                diags_.error(named->span, "generic types like " + quoted(named->name) + " are planned (§14)");
-            else
+        const std::vector<TypeParam>* params = cls ? &cls->typeParams : iface ? &iface->typeParams : nullptr;
+        size_t wanted = params ? params->size() : 0;
+        if (named->args.size() != wanted) {
+            if (wanted == 0)
                 diags_.error(named->span, quoted(named->name) + " doesn't take type arguments");
+            else
+                diags_.error(named->span, quoted(named->name) + " needs " + std::to_string(wanted) + " type argument" +
+                                              (wanted == 1 ? "" : "s") + ", like `" + named->name + "[" +
+                                              (*params)[0].name + "]`");
             return types_.errorType();
         }
-        return typeOfSymbol(sym);
+        if (iface && sym->selfType) {
+            diags_.error(named->span, quoted(named->name) + " uses `Self`, so it can only be a constraint")
+                .note("a value of it wouldn't know which type `Self` is")
+                .help("write a generic function instead: `fn f[T: " + named->name + "](x: T)`");
+            return types_.errorType();
+        }
+        if (wanted == 0) return typeOfSymbol(sym);
+        std::vector<const Type*> args;
+        for (TypeExpr* a : named->args) args.push_back(typeFrom(a));
+        return applyTypeArgs(sym, args, named->span);
     }
     if (sym->kind == SymbolKind::TypeParam) {
         noArgs();
@@ -318,11 +358,10 @@ void TypeChecker::checkGlobal(Stmt* stmt) {
 void TypeChecker::checkClass(ClassDecl* cls) {
     Symbol* sym = cls->symbol;
     if (!sym) return;
-    bool generic = !cls->typeParams.empty();
     for (FieldDecl* f : cls->fields) {
         if (!f->symbol) continue;
         const Type* t = fieldType(f->symbol);
-        if (f->init && !generic) checkExpr(f->init, t, "the default value of " + quoted(f->name));
+        if (f->init) checkExpr(f->init, t, "the default value of " + quoted(f->name));
     }
     for (FuncDecl* m : cls->methods) checkFunction(m, sym);
     checkClassRules(cls);
@@ -346,8 +385,10 @@ void TypeChecker::checkFunction(FuncDecl* fn, Symbol* ownerType) {
                 diags_.error(p.span, "`ref self` is only for struct methods")
                     .help("class methods can already modify `self`; remove `ref`");
             if (p.mode == ParamMode::Copy) diags_.error(p.span, "`copy self` isn't allowed");
-            // Struct methods see a read-only `self` unless they say `ref self`.
-            p.symbol->readOnly = p.mode == ParamMode::Final || (isStruct && p.mode != ParamMode::Ref);
+            // Struct methods see a read-only `self` unless they say `ref self` (or are `__init__`,
+            // which sets up the new value).
+            p.symbol->readOnly =
+                p.mode == ParamMode::Final || (isStruct && p.mode != ParamMode::Ref && fn->name != "__init__");
             continue;
         }
         const Type* t = i < sig.params.size() ? sig.params[i] : types_.errorType();
@@ -360,7 +401,7 @@ void TypeChecker::checkFunction(FuncDecl* fn, Symbol* ownerType) {
                                                           : "plain values are always copied when passed"));
     }
 
-    if (!fn->body || isGenericContext(fn, ownerType)) return; // generic bodies are checked in §14
+    if (!fn->body) return;
 
     llvm::SaveAndRestore current(fn_, FunctionState{fn, ownerType, sig.ret});
     checkBlock(fn->body);
@@ -416,6 +457,7 @@ void TypeChecker::checkStmt(Stmt* stmt) {
     }
     case NodeKind::AssignStmt: return checkAssign(cast<AssignStmt>(stmt));
     case NodeKind::VarDeclStmt: return checkVarDecl(cast<VarDeclStmt>(stmt), false);
+    case NodeKind::UnpackStmt: return checkUnpack(cast<UnpackStmt>(stmt));
     case NodeKind::IfStmt: {
         auto* s = cast<IfStmt>(stmt);
         for (CondBlock& b : s->branches) {
@@ -485,6 +527,68 @@ const Type* TypeChecker::synthForDeclaration(Expr* value, const std::string& nam
     return t;
 }
 
+void TypeChecker::checkUnpack(UnpackStmt* unpack) {
+    // With written types, a tuple expression's elements are checked against them.
+    const Type* vt;
+    auto* literal = dyn_cast<TupleExpr>(unpack->value);
+    bool typed = std::any_of(unpack->targets.begin(), unpack->targets.end(),
+                             [](const UnpackTarget& t) { return t.type != nullptr; });
+    if (literal && typed && literal->elements.size() == unpack->targets.size()) {
+        std::vector<const Type*> elems;
+        for (size_t i = 0; i < literal->elements.size(); ++i) {
+            const UnpackTarget& t = unpack->targets[i];
+            elems.push_back(t.type ? checkExpr(literal->elements[i], typeFrom(t.type), "the value of " + quoted(t.name))
+                                   : synth(literal->elements[i]));
+        }
+        vt = literal->type = types_.tuple(elems);
+    } else {
+        vt = synth(unpack->value);
+    }
+    size_t n = unpack->targets.size();
+    auto fail = [&] {
+        for (UnpackTarget& t : unpack->targets)
+            if (t.symbol && t.declares) t.symbol->type = types_.errorType();
+    };
+    if (vt->isError()) return fail();
+    if (!vt->is(TypeKind::Tuple)) {
+        auto d = diags_.error(unpack->value->span, "only tuples can be unpacked, but this is " + quoted(vt));
+        if (vt->is(TypeKind::List) || vt->is(TypeKind::View)) d.help("index the list instead: `a = xs[0]`");
+        return fail();
+    }
+    if (vt->elems.size() != n) {
+        diags_
+            .error(unpack->value->span, "this unpacks " + std::to_string(n) + " values, but " + quoted(vt) + " has " +
+                                            std::to_string(vt->elems.size()))
+            .help("the number of names must match the tuple; use `_` for values you don't need");
+        return fail();
+    }
+    for (size_t i = 0; i < n; ++i) {
+        UnpackTarget& t = unpack->targets[i];
+        const Type* elem = vt->elems[i];
+        if (t.type) {
+            const Type* declared = typeFrom(t.type);
+            if (!literal && !assignable(elem, declared))
+                diags_.error(t.type->span, "the tuple's element " + std::to_string(i + 1) + " is " + quoted(elem) +
+                                               ", but this says " + quoted(declared));
+            elem = declared;
+        }
+        if (!t.symbol) continue; // `_`, or an error already reported
+        if (t.declares) {
+            if (elem->is(TypeKind::None)) {
+                diags_.error(t.nameSpan, "can't tell what type " + quoted(t.name) + " should have from `none`")
+                    .help("write the type, in the form `(" + t.name + ": T?, ...) = ...`");
+                elem = types_.errorType();
+            }
+            t.symbol->type = elem;
+            continue;
+        }
+        const Type* existing = t.symbol->type ? t.symbol->type : types_.errorType();
+        if (!assignable(elem, existing))
+            diags_.error(t.nameSpan, quoted(t.name) + " is " + quoted(existing) + ", but the tuple's element " +
+                                         std::to_string(i + 1) + " is " + quoted(elem));
+    }
+}
+
 void TypeChecker::checkVarDecl(VarDeclStmt* decl, bool topLevel) {
     Symbol* sym = decl->symbol;
     if (decl->storage == Storage::Const && sym && constValues_.count(sym)) return; // evaluated on demand earlier
@@ -522,6 +626,12 @@ void TypeChecker::checkCompoundAssign(AssignStmt* assign) {
     if (auto* member = dyn_cast<MemberExpr>(target); member && !member->staticMember) {
         requireModifiable(member->base, "modified", target->span);
     } else if (auto* index = dyn_cast<IndexExpr>(target)) {
+        if (index->base->type && index->base->type->is(TypeKind::Tuple)) {
+            synth(assign->value);
+            diags_.error(target->span, "tuple elements can't be changed")
+                .help("build a new tuple instead, like `p = (p[0] + 1, p[1])`");
+            return;
+        }
         if (index->base->type && index->base->type->is(TypeKind::String)) {
             synth(assign->value);
             diags_.error(target->span, "strings can't be modified")
@@ -601,6 +711,13 @@ void TypeChecker::checkAssign(AssignStmt* assign) {
     if (isa<IndexExpr>(assign->target)) {
         auto* index = cast<IndexExpr>(assign->target);
         const Type* base = synth(index->base);
+        if (base->is(TypeKind::Tuple)) {
+            synth(index);
+            synth(assign->value);
+            diags_.error(assign->target->span, "tuple elements can't be changed")
+                .help("build a new tuple instead, like `p = (5, p[1])`");
+            return;
+        }
         if (base->is(TypeKind::String)) {
             for (Expr* e : index->indices) synth(e);
             synth(assign->value);
@@ -708,6 +825,24 @@ void TypeChecker::checkFor(ForStmt* loop) {
         bindingTypes = {t->key, elem};
     else
         bindingTypes = {elem};
+    if ((isEnumerate || isItems) && loop->bindings.size() == 1) { // the pair as one tuple
+        bindingTypes = {types_.tuple(bindingTypes)};
+        loop->pairAsTuple = true;
+    } else if (!isEnumerate && !isItems && elem->is(TypeKind::Tuple) && loop->bindings.size() > 1) {
+        if (loop->bindings.size() != elem->elems.size()) {
+            diags_.error(loop->bindings[0].nameSpan,
+                         "each element is " + quoted(elem) + ", with " + std::to_string(elem->elems.size()) +
+                             " values, but there are " + std::to_string(loop->bindings.size()) + " loop variables");
+            bindingTypes = std::vector<const Type*>(loop->bindings.size(), types_.errorType());
+        } else {
+            bindingTypes = elem->elems;
+        }
+        loop->unpacks = true;
+        for (ForBinding& b : loop->bindings)
+            if (b.isRef)
+                diags_.error(b.nameSpan, "`ref` can't unpack a tuple: its elements can't be changed")
+                    .help("loop with `for ref p in ...` and build a new tuple");
+    }
 
     if (loop->bindings.size() != bindingTypes.size() && !t->isError()) {
         if (isEnumerate)
@@ -878,6 +1013,7 @@ void TypeChecker::checkTry(TryStmt* stmt) {
                 common = types_.errorType();
                 continue;
             }
+            c.caught.push_back(t);
             if (!common) {
                 common = t;
             } else if (!common->isError()) {

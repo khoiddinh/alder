@@ -106,6 +106,32 @@ private:
     struct Scope {
         std::vector<Counted> slots;
         std::vector<Timer> timers;
+        BlockStmt* finally = nullptr; // a `try` statement's: run whenever the scope is left
+        LoopTargets* loop = nullptr;  // the loop around that `try` (for `break` in `finally`)
+    };
+
+    /// Where an error raised inside a `try:` block (or a `try?` operand) goes: its error is
+    /// stored in `errSlot`, the scopes from `scopeDepth` on and the full expressions from
+    /// `fullExprDepth` on are left, and control goes to `dispatch`.
+    struct Handler {
+        size_t scopeDepth;
+        size_t fullExprDepth;
+        llvm::BasicBlock* dispatch;
+        llvm::AllocaInst* errSlot;
+    };
+
+    class FullExpr;
+
+    /// A struct's value layout and generated functions (IRGenStructs.cpp).
+    struct StructLayout {
+        const Symbol* sym = nullptr;
+        llvm::StructType* type = nullptr;                       // the fields, inline
+        std::vector<const Symbol*> fields;                      // instance fields, in order
+        std::unordered_map<const Symbol*, unsigned> fieldIndex; // field -> struct element
+        FuncDecl* init = nullptr;                               // `__init__`, if any
+        llvm::Function* ctor = nullptr;                         // alder.S.new, with `__init__`
+        llvm::StructType* boxType = nullptr;                    // {header, struct}, as an interface value
+        llvm::GlobalVariable* boxInfo = nullptr;
     };
 
     /// State for the function being generated.
@@ -121,6 +147,9 @@ private:
         Lifetimes lifetimes;
         std::unordered_set<const Symbol*> owned; // variables whose slot holds a count of its own
         Symbol* self = nullptr;                  // in a method: its `self` parameter
+        bool raises = false;                     // returns its error with its value (§12)
+        std::vector<Handler> handlers;           // innermost last
+        std::vector<FullExpr*> fullExprs;        // the full expressions being evaluated, innermost last
     };
 
     /// The temporaries of one full expression: counted values made while evaluating it, which
@@ -132,6 +161,8 @@ private:
         FullExpr(const FullExpr&) = delete;
         FullExpr& operator=(const FullExpr&) = delete;
         void finish();
+        /// Release the temporaries made so far, on a path that leaves the expression (an error).
+        void emitReleases();
 
     private:
         IRGen& gen_;
@@ -192,6 +223,7 @@ private:
         MapPop,
         MapKeys,
         MapValues,
+        MapItems,
         SetUnion,
         SetIntersection,
         SetDifference,
@@ -207,6 +239,9 @@ private:
         PerfRecord,
         ObjectNew,
         BufObject,
+        ParseInt,
+        ParseFloat,
+        ReportError,
     };
 
     // ---- support check (before any IR is made) ----
@@ -242,6 +277,82 @@ private:
     void emitMatch(MatchStmt* stmt);
     void emitMatchString(MatchStmt* stmt, llvm::Value* subject);
     void emitMatchOptional(MatchStmt* stmt, llvm::Value* subject);
+
+    /// Type-based alias information: a list's length, capacity and data pointer are never
+    /// the same memory as an element or a field, so storing to `pts[i].x` doesn't make the
+    /// optimiser load the list's data pointer and length again (IRGenStructs.cpp).
+    void annotateAliasing();
+
+    // ---- tuples (IRGenStructs.cpp) ----
+    /// Structs and tuples: plain LLVM structs, counted through their fields.
+    static bool isRecord(const Type* type) { return isStructType(type) || type->is(TypeKind::Tuple); }
+    /// A struct's field types, or a tuple's element types.
+    std::vector<const Type*> recordFields(const Type* type);
+    llvm::Value* emitTuple(TupleExpr* tuple);
+    void emitUnpack(UnpackStmt* unpack);
+    /// `<`, `<=`, `>`, `>=` on tuples: element by element, as in Python.
+    llvm::Value* emitTupleOrder(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
+
+    // ---- structs (IRGenStructs.cpp) ----
+    StructLayout& structLayout(const Symbol* sym);
+    static bool isStructType(const Type* type) { return type->is(TypeKind::Class) && type->isStruct(); }
+    void declareStructs(ModuleNode* module);
+    void storeDefaults(llvm::Value* address, const StructLayout& layout);
+    void emitStructConstructor(ClassDecl* cls);
+    llvm::Value* emitStructConstruct(CallExpr* call, Symbol* sym);
+    /// The address of a variable, field or list element `expr` names, or null if it isn't one.
+    /// `memo` keeps the values of the parts (lists, indices, objects) to work it out again later.
+    using PlaceMemo = std::unordered_map<const Expr*, llvm::Value*>;
+    llvm::Value* placeAddress(Expr* expr, PlaceMemo* memo = nullptr);
+    /// Whether `expr` is a variable, or a field of a struct that is (so stays where it is).
+    static bool inVariable(const Expr* expr);
+    /// A struct method's `self`: the receiver's own storage, or a temporary copy.
+    llvm::Value* receiverAddress(Expr* expr);
+    /// Each counted reference inside a value (`maybeNull` where `none` may leave it null).
+    void forEachRef(llvm::Value* value, const Type* type, bool maybeNull,
+                    const std::function<void(llvm::Value*, bool)>& fn);
+    /// The byte offsets of the counted references inside a value of `type`, from `base`.
+    void refOffsets(const Type* type, int64_t base, std::vector<int64_t>& out);
+    llvm::Constant* refOffsetArray(const std::vector<int64_t>& offsets, const std::string& name);
+    /// The ALDER_KIND_STRUCT type info for list elements or map values of `type`.
+    llvm::Constant* structElementInfo(const Type* type);
+    FuncDecl* structMethod(const Type* type, const char* name);
+    /// A deep copy (+1) of a borrowed value.
+    llvm::Value* copyValue(llvm::Value* value, const Type* type);
+    llvm::Value* freezeStruct(llvm::Value* value, const Type* type);
+    llvm::Value* structEquals(llvm::Value* lhs, llvm::Value* rhs, const Type* type, llvm::Value* loc);
+    void formatStruct(llvm::Value* buf, llvm::Value* value, const Type* type, llvm::Value* loc);
+    llvm::StructType* boxType(const Symbol* sym);
+    llvm::Constant* boxInfo(const Symbol* sym);
+    llvm::Constant* boxItable(const Symbol* sym, const Symbol* iface);
+    /// A new box (+1) holding the (owned) struct value, as an interface value.
+    llvm::Value* boxStruct(llvm::Value* value, const Symbol* sym, const Symbol* iface);
+    /// Whether converting `from` to `to` boxes a struct (which makes a new object).
+    static bool boxes(const Type* from, const Type* to);
+    /// Whether a parameter is passed as the address of a copy the caller keeps (large structs
+    /// the callee can't modify).
+    bool byPointer(const Type* type, ParamMode mode);
+
+    // ---- errors (IRGenErrors.cpp) ----
+    /// What a function returns: its value, or with `raises`, `{value, Error*}` (just the error
+    /// for `void`).
+    llvm::Type* returnType(const Signature& sig);
+    /// After a call to a raising function: on an error, raise it here; else its value.
+    llvm::Value* checkRaised(llvm::Value* result);
+    /// Raise `err` (owned) from here: to the innermost handler, or out of the function, leaving
+    /// scopes (and running `finally` blocks) on the way. Leaves the block closed.
+    void emitRaise(llvm::Value* err);
+    /// Return `value` (null for none) from the function being generated, with no error.
+    void emitRet(llvm::Value* value);
+    void emitRaiseStmt(RaiseStmt* stmt);
+    void emitTry(TryStmt* stmt);
+    llvm::Value* emitTryExpr(TryExpr* expr);
+    /// Whether the error object `err` is a `cls` (or a subclass).
+    llvm::Value* isInstance(llvm::Value* err, const Symbol* cls);
+    /// `int(s)`, `float(s)`: parse, raising ValueError on bad input.
+    llvm::Value* emitParse(llvm::Value* text, const Type* to);
+    /// Run scope `index`'s `finally` with only the scopes outside it.
+    void emitFinally(size_t index);
     void emitReturn(ReturnStmt* stmt);
     /// A condition (or `match` subject) as its own full expression, finished before branching.
     llvm::Value* emitCondition(Expr* cond);
@@ -258,7 +369,8 @@ private:
     /// Run `body` once per element of a sequence, with the loop's break/continue targets set
     /// and a scope of its own. The element passed to `body` has a count of its own.
     void emitSequenceLoop(llvm::Value* seqValue, const Type* seqType, SourceSpan at,
-                          const std::function<void(llvm::Value* index, llvm::Value* element)>& body);
+                          const std::function<void(llvm::Value* index, llvm::Value* element)>& body,
+                          bool byRef = false); // byRef: the element's address, not a counted copy
 
     // ---- expressions ----
     /// `expr`'s value, borrowed: valid until the current full expression ends (a value made
@@ -320,9 +432,7 @@ private:
     llvm::Value* emitDunderCall(llvm::Value* self, const Type* type, const char* name,
                                 const std::vector<llvm::Value*>& args, const std::vector<const Type*>& argTypes = {});
     /// Whether values of this type are objects whose methods implement operators.
-    static bool hasDunders(const Type* type) {
-        return (type->is(TypeKind::Class) && !type->isStruct()) || type->is(TypeKind::Interface);
-    }
+    static bool hasDunders(const Type* type) { return type->is(TypeKind::Class) || type->is(TypeKind::Interface); }
     llvm::Constant* itable(const Symbol* cls, const Symbol* iface);
     llvm::Function* virtualThunk(const Symbol* cls, FuncDecl* fn);
     llvm::Value* toInterface(llvm::Value* obj, const Symbol* cls, const Symbol* iface);
@@ -334,7 +444,7 @@ private:
 
     // ---- optionals (IRGenOptionals.cpp) ----
     /// Whether this optional type is its value's own type, with null for `none`.
-    static bool isNullable(const Type* optional);
+    bool isNullable(const Type* optional);
     llvm::Value* isSome(llvm::Value* value, const Type* optional);
     /// The value inside an optional that isn't `none`.
     llvm::Value* unwrap(llvm::Value* value, const Type* optional);
@@ -409,14 +519,16 @@ private:
     llvm::Function* equalsFunction(const Type* seqType);
 
     // ---- reference counting (IRGenRefCount.cpp) ----
-    static bool isCounted(const Type* type);
+    bool isCounted(const Type* type);
+    bool structCounted(const Type* type);
+    llvm::Function* retainOptionalFunction();
     void emitRetain(llvm::Value* value, const Type* type);
     /// Accepts null (a variable that was moved from).
     void emitRelease(llvm::Value* value, const Type* type);
     llvm::Function* refCountFunction(bool retain);
     /// Whether `emitRaw(expr)` gives a value with a count of its own (+1), like a call's result
     /// or a new list, rather than one borrowed from a variable or a constant.
-    static bool producesOwned(const Expr* expr);
+    bool producesOwned(const Expr* expr);
     /// `expr` with a count of its own, for storing.
     llvm::Value* emitOwned(Expr* expr, const Type* as);
     /// Like `emitOwned`, but a variable's last use (or any use in `return`) moves its value
@@ -492,6 +604,7 @@ private:
     llvm::StructType* classInfoTy_ = nullptr; // AlderClassInfo (its vtable follows)
     llvm::StructType* interfaceTy_ = nullptr; // an interface value: {object, itable}
     std::unordered_map<const Symbol*, ClassLayout> classes_;
+    std::unordered_map<const Symbol*, StructLayout> structs_;
     std::unordered_map<std::string, llvm::Constant*> itables_;
 
     std::unordered_map<const FuncDecl*, llvm::Function*> functions_;

@@ -6,6 +6,9 @@ const char* nodeKindName(NodeKind kind) {
     switch (kind) {
     case NodeKind::NamedType: return "NamedType";
     case NodeKind::OptionalType: return "OptionalType";
+    case NodeKind::TupleType: return "TupleType";
+    case NodeKind::Tuple: return "Tuple";
+    case NodeKind::UnpackStmt: return "UnpackStmt";
     case NodeKind::IntLiteral: return "IntLiteral";
     case NodeKind::FloatLiteral: return "FloatLiteral";
     case NodeKind::StringLiteral: return "StringLiteral";
@@ -120,6 +123,9 @@ const char* binaryOpDunder(BinaryOp op) {
 
 void forEachChild(Expr* expr, const std::function<void(Expr*)>& visit) {
     switch (expr->kind()) {
+    case NodeKind::Tuple:
+        for (Expr* e : static_cast<TupleExpr*>(expr)->elements) visit(e);
+        return;
     case NodeKind::ListLiteral:
         for (Expr* e : static_cast<ListLiteralExpr*>(expr)->elements) visit(e);
         return;

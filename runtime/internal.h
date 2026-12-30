@@ -41,6 +41,18 @@ static inline int rt_holds_modifiable(const AlderTypeInfo* elem) { return elem &
 
 static inline int rt_is_object(const AlderObject* obj) { return obj->type->kind == ALDER_KIND_CLASS; }
 
+/// How many references a value of element type `elem` holds (a list element or map value).
+static inline int64_t rt_ref_count(const AlderTypeInfo* elem) {
+    if (!elem) return 0;
+    return elem->kind == ALDER_KIND_STRUCT ? ((const AlderClassInfo*)elem)->ref_count : 1;
+}
+
+/// Where its `k`th reference is, in the value at `value`.
+static inline AlderObject** rt_ref_at(const AlderTypeInfo* elem, const void* value, int64_t k) {
+    int64_t offset = elem->kind == ALDER_KIND_STRUCT ? ((const AlderClassInfo*)elem)->ref_offsets[k] : 0;
+    return (AlderObject**)((char*)value + offset);
+}
+
 // ---- deep copy, uniqueness and freezing, for every kind of object ----
 
 typedef struct CopyMemo CopyMemo;

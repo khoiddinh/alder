@@ -1,0 +1,31 @@
+# A raising function returns {value, error} (just the error for `void`), null for success.
+# After each call, one branch, marked unlikely, checks the error; a raised error is returned
+# with its value left undefined.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
+
+fn check(n: int) -> int raises ValueError:
+    if n < 0:
+        raise ValueError("negative")
+    return n
+
+fn touch(n: int) -> void raises ValueError:
+    print(try check(n))
+
+fn main() -> void:
+    print(try? check(1))
+
+# CHECK:      define internal { i64, ptr } @alder.check(i64 %n) {
+# CHECK:        call ptr @alder.ValueError.new(
+# CHECK:        ret { i64, ptr }
+# CHECK:      define internal ptr @alder.touch(i64 %n) {
+# CHECK:        call { i64, ptr } @alder.check(
+# CHECK:        %err = extractvalue { i64, ptr } %{{[0-9]+}}, 1
+# CHECK:        icmp ne ptr %err, null
+# CHECK-NEXT:   br i1 %{{[0-9]+}}, label %raised, label %ok, !prof ![[UNLIKELY:[0-9]+]]
+# CHECK:      raised:
+# CHECK-NEXT:   ret ptr %err
+# CHECK:        ret ptr null
+# CHECK:      ![[UNLIKELY]] = !{!"branch_weights", i32 1, i32 {{[0-9]+}}}

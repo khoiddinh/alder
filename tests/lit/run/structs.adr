@@ -1,0 +1,154 @@
+# Structs: the spec's Vec3 (copy on assignment, `ref self`, a list of structs changed in place,
+# `for ref`, `__str__`, as an interface value); memberwise construction with field defaults;
+# heap fields shared on copy; structs in lists, maps and optionals; dataclass-style printing;
+# `ref` to a struct's field, or to a field of a list element; a large struct passed by hidden
+# reference (and copied when the callee reassigns it); `copy` deep-copies; operator dunders,
+# with `__setitem__` (`ref self`) changing the struct in place.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+interface Printable:
+    fn __str__(self) -> string
+
+struct Vec3{Printable}:
+    x: float
+    y: float
+    z: float
+
+    fn length(self) -> float:
+        return sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
+
+    fn scale(ref self, k: float) -> void:
+        self.x = self.x * k
+        self.y = self.y * k
+        self.z = self.z * k
+
+    fn __str__(self) -> string:
+        return "(" + str(self.x) + ", " + str(self.y) + ", " + str(self.z) + ")"
+
+struct Named:
+    name: string
+    tags: list[string]
+    score: int = 7
+
+struct Big:
+    a: int
+    b: int
+    c: int
+    d: int
+    e: int
+    label: string
+
+fn total(b: Big) -> int:
+    return b.a + b.b + b.c + b.d + b.e
+
+fn bump(ref n: int) -> void:
+    n = n + 1
+
+fn show(p: Printable) -> void:
+    print("shown", p)
+
+fn make(name: string) -> Named:
+    return Named(name + "!", ["t"])
+
+fn basics() -> void:
+    a = Vec3(1.0, 2.0, 3.0)
+    b = a
+    b.scale(2.0)
+    print(a, b)
+    pts: list[Vec3] = [a, b]
+    pts[0].x = 9.0
+    for p in pts:
+        print(p.length())
+    for ref p in pts:
+        p.scale(0.5)
+    print(pts)
+    print(a == b, a == Vec3(1.0, 2.0, 3.0))
+    n = Named("ann", ["x", "y"])
+    print(n)
+    m = n
+    m.name = "bo"
+    m.tags.append("z")
+    print(n, m)
+    ns = [n, m, make("cy")]
+    ns[1].tags.append("w")
+    print(ns, len(ns))
+    big = Big(1, 2, 3, 4, 5, "big")
+    print(total(big))
+    bump(ref big.a)
+    bump(ref ns[0].score)
+    print(big.a, ns[0].score)
+    show(a)
+    q: Printable = b
+    print(q)
+    c = copy(n)
+    c.tags.append("only c")
+    print(c.tags, n.tags)
+    d: map[string, Named] = {}
+    d["k"] = n
+    d["j"] = make("zed")
+    print(d)
+    o: Named? = none
+    print(o)
+    o = n
+    print(o)
+
+struct Grid:
+    cells: list[int]
+    width: int
+
+    fn __getitem__(self, i: int) -> int:
+        return self.cells[i]
+
+    fn __setitem__(ref self, i: int, v: int) -> void:
+        self.cells[i] = v
+        self.width = self.width + 0
+
+    fn __len__(self) -> int:
+        return len(self.cells)
+
+    fn __neg__(self) -> Grid:
+        out = Grid([], self.width)
+        for c in self.cells:
+            out.cells.append(-c)
+        return out
+
+struct Counter:
+    n: int
+    fn __setitem__(ref self, i: int, v: int) -> void:
+        self.n = self.n + v
+
+fn dunders() -> void:
+    g = Grid([1, 2, 3], 3)
+    g[1] = 20
+    g[2] += 5
+    print(g[1], g[2], len(g), -g)
+    c = Counter(0)
+    c[0] = 5
+    c[1] = 6
+    print(c)
+
+fn main() -> int:
+    basics()
+    dunders()
+    return 0
+
+# CHECK:      (1.0, 2.0, 3.0) (2.0, 4.0, 6.0)
+# CHECK-NEXT: 9.695359714832659
+# CHECK-NEXT: 7.483314773547883
+# CHECK-NEXT: [(4.5, 1.0, 1.5), (1.0, 2.0, 3.0)]
+# CHECK-NEXT: false true
+# CHECK-NEXT: Named(name='ann', tags=['x', 'y'], score=7)
+# CHECK-NEXT: Named(name='ann', tags=['x', 'y', 'z'], score=7) Named(name='bo', tags=['x', 'y', 'z'], score=7)
+# CHECK-NEXT: [Named(name='ann', tags=['x', 'y', 'z', 'w'], score=7), Named(name='bo', tags=['x', 'y', 'z', 'w'], score=7), Named(name='cy!', tags=['t'], score=7)] 3
+# CHECK-NEXT: 15
+# CHECK-NEXT: 2 8
+# CHECK-NEXT: shown (1.0, 2.0, 3.0)
+# CHECK-NEXT: (2.0, 4.0, 6.0)
+# CHECK-NEXT: ['x', 'y', 'z', 'w', 'only c'] ['x', 'y', 'z', 'w']
+# CHECK-NEXT: {'k': Named(name='ann', tags=['x', 'y', 'z', 'w'], score=7), 'j': Named(name='zed!', tags=['t'], score=7)}
+# CHECK-NEXT: none
+# CHECK-NEXT: Named(name='ann', tags=['x', 'y', 'z', 'w'], score=7)
+# CHECK-NEXT: 20 8 3 Grid(cells=[-1, -20, -8], width=3)
+# CHECK-NEXT: Counter(n=11)

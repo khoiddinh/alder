@@ -1,0 +1,85 @@
+# Struct rules: `self` is read-only unless `ref self` (but `__init__` sets it up), a `ref self`
+# method needs a place, a struct can't contain itself or inherit, a raising `__init__` makes
+# construction raise, and only `==` comes for free.
+#
+# RUN: split-file %s %t
+# RUN: %alderc --dump-types %t/ok.adr 2>&1 | %FileCheck %s --check-prefix=OK
+# RUN: not %alderc --dump-types %t/errors.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=ERR
+# RUN: not %alderc --dump-types %t/inherit.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=INH
+
+#--- ok.adr
+struct P:
+    x: int
+
+    fn __init__(self, x: int) -> void:
+        self.x = x
+
+    fn grow(ref self) -> void:
+        self.x += 1
+
+struct Strict:
+    n: int
+
+    fn __init__(self, n: int) -> void raises ValueError:
+        if n < 0:
+            raise ValueError("negative")
+        self.n = n
+
+fn main() -> void raises ValueError:
+    q = P(1)
+    q.grow()
+    ps = [q, P(2)]
+    ps[0].grow()
+    s = try Strict(3)
+    print(q == ps[1], s.n)
+# OK: struct P
+# OK:   fn __init__(self, x: int) -> void
+# OK:   fn grow(ref self) -> void
+# OK-NOT: error
+
+#--- errors.adr
+struct P:
+    x: int
+
+    fn bad(self) -> void:
+        self.x = 1
+# ERR: errors.adr:{{[0-9]+}}:9: error: `self` is read-only in struct methods, so it can't be modified
+# ERR: help: write `ref self` to let this struct method modify `self`
+
+    fn grow(ref self) -> void:
+        self.x += 1
+
+struct Loop:
+    inner: Loop
+# ERR: errors.adr:{{[0-9]+}}:12: error: a struct can't contain itself
+
+struct Strict:
+    n: int
+
+    fn __init__(self, n: int) -> void raises ValueError:
+        if n < 0:
+            raise ValueError("negative")
+        self.n = n
+
+fn make() -> P:
+    return P(1)
+
+fn main() -> void:
+    make().grow()
+# ERR: errors.adr:{{[0-9]+}}:5: error: `grow` takes `ref self`, so it needs a variable, field or element to modify, not a temporary value
+    final p = P(2)
+    p.grow()
+# ERR: errors.adr:{{[0-9]+}}:5: error: `p` is final, so it can't call `grow`, which may modify it
+    s = Strict(3)
+# ERR: errors.adr:{{[0-9]+}}:9: error: `Strict(...)` can raise `ValueError`, which isn't handled here
+    print(p < p, s.n)
+# ERR: errors.adr:{{[0-9]+}}:11: error: `P` values can't be compared with `<`
+# ERR: help: define `__lt__` in `P` to support `<`
+
+#--- inherit.adr
+class Base:
+    n: int = 0
+
+struct Child(Base):
+    y: int
+# INH: inherit.adr:4:13: error: structs can't inherit from a base class; they can implement interfaces with `{...}`

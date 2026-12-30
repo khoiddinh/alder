@@ -1,0 +1,69 @@
+# Structs are plain LLVM structs: stored in an alloca (no heap allocation, no counting),
+# copied by value, and inline in a list (24-byte elements, no element type info since a
+# Vec3 holds no references). Methods take `self` by address; a large struct parameter is
+# passed by hidden reference to the caller's copy. Field accesses carry struct-path alias
+# tags, and a list's length and data pointer a tag of their own, so storing to `pts[i].y`
+# doesn't make the optimiser reload them.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
+
+struct Vec3:
+    x: float
+    y: float
+    z: float
+
+    fn length2(self) -> float:
+        return self.x * self.x + self.y * self.y + self.z * self.z
+
+struct Wide:
+    a: int
+    b: int
+    c: int
+    d: int
+    e: int
+
+fn sum(w: Wide) -> int:
+    return w.a + w.e
+
+fn main() -> int:
+    a = Vec3(1.0, 2.0, 3.0)
+    b = a
+    b.x = 5.0
+    pts = [a, b]
+    pts[1].y = 7.0
+    print(a.length2(), sum(Wide(1, 2, 3, 4, 5)), pts)
+    return 0
+
+# CHECK-DAG: %alder.struct.Vec3 = type { double, double, double }
+# CHECK-DAG: %alder.struct.Wide = type { i64, i64, i64, i64, i64 }
+# CHECK-DAG: @"alder.type.list[Vec3]" = private constant %alder.typeinfo { ptr @{{.*}}, i32 2, i32 0, i64 24, ptr null, i32 0, i32 0 }
+
+# CHECK-LABEL: define internal i64 @alder.sum(ptr %w)
+# CHECK:         %a = load i64, ptr %a.addr, align 8, !tbaa [[WIDE_A:![0-9]+]]
+
+# CHECK-LABEL: define internal i64 @alder.main()
+# CHECK:         %a = alloca %alder.struct.Vec3
+# CHECK:         %b = alloca %alder.struct.Vec3
+# CHECK:         %arg = alloca %alder.struct.Wide
+# CHECK-NOT:     alder_object_new
+# CHECK:         store %alder.struct.Vec3 { double 1.000000e+00, double 2.000000e+00, double 3.000000e+00 }, ptr %a
+# CHECK:         %a1 = load %alder.struct.Vec3, ptr %a
+# CHECK-NEXT:    store %alder.struct.Vec3 %a1, ptr %b
+# CHECK:         %len = load i64, ptr %{{[0-9]+}}, align 8, !tbaa [[HEADER:![0-9]+]]
+# CHECK:         %data = load ptr, ptr %{{[0-9]+}}, align 8, !tbaa [[HEADER]]
+# CHECK:         %element = getelementptr inbounds %alder.struct.Vec3, ptr %data
+# CHECK-NEXT:    %y.addr = getelementptr inbounds nuw %alder.struct.Vec3, ptr %element, i32 0, i32 1
+# CHECK-NEXT:    store double 7.000000e+00, ptr %y.addr, align 8, !tbaa [[VEC3_Y:![0-9]+]]
+# CHECK:         call double @alder.Vec3.length2(ptr %a)
+# CHECK:         store %alder.struct.Wide { i64 1, i64 2, i64 3, i64 4, i64 5 }, ptr %arg
+# CHECK-NEXT:    call i64 @alder.sum(ptr %arg)
+
+# CHECK-DAG: [[WIDE_A]] = !{[[WIDE:![0-9]+]], [[I64:![0-9]+]], i64 0}
+# CHECK-DAG: [[WIDE]] = !{!"alder.struct.Wide", [[I64]], i64 0, [[I64]], i64 8, [[I64]], i64 16, [[I64]], i64 24, [[I64]], i64 32}
+# CHECK-DAG: [[HEADER]] = !{[[HEADER_TYPE:![0-9]+]], [[HEADER_TYPE]], i64 0}
+# CHECK-DAG: [[HEADER_TYPE]] = !{!"list header", [[ROOT:![0-9]+]], i64 0}
+# CHECK-DAG: [[VEC3_Y]] = !{[[VEC3:![0-9]+]], [[DOUBLE:![0-9]+]], i64 8}
+# CHECK-DAG: [[VEC3]] = !{!"alder.struct.Vec3", [[DOUBLE]], i64 0, [[DOUBLE]], i64 8, [[DOUBLE]], i64 16}
+# CHECK-DAG: [[ROOT]] = !{!"alder"}

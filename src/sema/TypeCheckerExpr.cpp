@@ -148,10 +148,17 @@ Symbol* TypeChecker::rootSymbol(Expr* expr) const {
 std::optional<std::string> TypeChecker::readOnlyReason(Expr* expr) const {
     // Fields, elements and views of something read-only are read-only too (deep `final`).
     Expr* e = expr;
+    // Whether the place is stored inline in `e` (a struct, or a field of one): changing it then
+    // changes `e` itself.
+    bool inline_ = expr->type && expr->type->isStruct();
     while (true) {
         if (auto* m = dyn_cast<MemberExpr>(e); m && !m->staticMember) {
+            inline_ = inline_ && m->base->type && m->base->type->isStruct();
             e = m->base;
         } else if (auto* i = dyn_cast<IndexExpr>(e)) {
+            if (inline_ && i->base->type && i->base->type->is(TypeKind::Tuple))
+                return quoted(std::string(sources_.text(expr->span))) + " is part of a tuple, whose elements are fixed";
+            inline_ = false; // a list element lives in the list
             e = i->base;
         } else if (auto* s = dyn_cast<SliceExpr>(e); s && s->isView) {
             e = s->base;
@@ -501,6 +508,12 @@ const Type* TypeChecker::synth(Expr* expr) {
 
 const Type* TypeChecker::checkExpr(Expr* expr, const Type* expected, const std::string& context) {
     if (!expr) return types_.errorType();
+    if (presynthesized_.erase(expr)) { // a generic call's argument, synthesized to infer its type arguments
+        const Type* t = expr->type;
+        if (assignable(t, expected)) return t;
+        reportMismatch(expr, t, expected, context);
+        return types_.errorType();
+    }
     if (expected->isError()) {
         // An empty literal has nothing more to say once its declared type is wrong.
         auto* map = dyn_cast<MapLiteralExpr>(expr);
@@ -532,6 +545,12 @@ const Type* TypeChecker::checkExpr(Expr* expr, const Type* expected, const std::
             reportMismatch(expr, types_.list(types_.intType()), expected, context);
             return expr->type;
         }
+    }
+    if (auto* tuple = dyn_cast<TupleExpr>(expr); tuple && target->is(TypeKind::Tuple)) {
+        const Type* t = synthTuple(tuple, target);
+        expr->type = t;
+        if (!t->isError() && t != target) reportMismatch(expr, t, expected, context);
+        return t->isError() ? t : (expr->type = target, expected);
     }
     if (auto* map = dyn_cast<MapLiteralExpr>(expr); map && target->is(TypeKind::Map))
         return expr->type = synthMapLiteral(map, target);
@@ -588,6 +607,7 @@ const Type* TypeChecker::synthInner(Expr* expr) {
         }
         return synthList(list, nullptr);
     }
+    case NodeKind::Tuple: return synthTuple(cast<TupleExpr>(expr), nullptr);
     case NodeKind::Name: return synthName(cast<NameExpr>(expr));
     case NodeKind::Unary: return synthUnary(cast<UnaryExpr>(expr));
     case NodeKind::Binary: return synthBinary(cast<BinaryExpr>(expr));
@@ -634,6 +654,50 @@ const Type* TypeChecker::synthInner(Expr* expr) {
     case NodeKind::ErrorExpr: return types_.errorType();
     default: return types_.errorType();
     }
+}
+
+const Type* TypeChecker::synthTuple(TupleExpr* tuple, const Type* expected) {
+    // With an expected tuple type of the same length, each element is checked against its
+    // element type (so `(1, none)` can be `(int{8}, string?)`); the result is then that type.
+    if (expected && expected->elems.size() != tuple->elements.size()) {
+        for (Expr* e : tuple->elements) synth(e);
+        diags_.error(tuple->span, "this tuple has " + std::to_string(tuple->elements.size()) + " values, but " +
+                                      quoted(expected) + " has " + std::to_string(expected->elems.size()));
+        return types_.errorType();
+    }
+    std::vector<const Type*> elems;
+    bool failed = false;
+    for (size_t i = 0; i < tuple->elements.size(); ++i) {
+        Expr* e = tuple->elements[i];
+        if (expected) {
+            const Type* t = checkExpr(e, expected->elems[i], "tuple element " + std::to_string(i + 1));
+            failed = failed || t->isError();
+            elems.push_back(expected->elems[i]);
+            continue;
+        }
+        const Type* t = synth(e);
+        if (t->is(TypeKind::Void)) {
+            diags_.error(e->span, "this produces no value (`void`), so it can't be a tuple element");
+            failed = true;
+        } else if (t->is(TypeKind::None)) {
+            diags_.error(e->span, "can't tell what type this tuple element should have from `none`")
+                .help("give the variable a type, like `p: (int, string?) = (1, none)`");
+            failed = true;
+        } else if (t->is(TypeKind::Range)) {
+            failed = true; // reported by synth
+        }
+        failed = failed || t->isError();
+        elems.push_back(t);
+    }
+    if (failed) return types_.errorType();
+    return types_.tuple(elems);
+}
+
+bool TypeChecker::orderable(const Type* type) const {
+    if (type->isNumeric() || type->is(TypeKind::String) || type->isError()) return true;
+    if (type->is(TypeKind::Tuple))
+        return std::all_of(type->elems.begin(), type->elems.end(), [&](const Type* e) { return orderable(e); });
+    return false;
 }
 
 const Type* TypeChecker::synthList(ListLiteralExpr* list, const Type* expectedElem) {
@@ -774,7 +838,12 @@ const Type* TypeChecker::synthMember(MemberExpr* member) {
                                                  m->owner->name + "." + member->member + "`");
             return fieldType(m);
         }
-        return fieldType(m);
+        return memberFieldType(base, m);
+    }
+    if (base->is(TypeKind::TypeParam)) {
+        diags_.error(member->memberSpan, quoted(base) + " is a type parameter, so it has no fields")
+            .note("generic code can only use what " + quoted(base) + "'s constraints provide");
+        return types_.errorType();
     }
     auto d = diags_.error(member->memberSpan, quoted(base) + " has no member " + quoted(member->member));
     if (member->member == "len" && (base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::String)))
@@ -812,6 +881,30 @@ const Type* TypeChecker::synthIndex(IndexExpr* index) {
     if (base->is(TypeKind::Map)) {
         checkExpr(i, base->key, "the key");
         return base->elem;
+    }
+    if (base->is(TypeKind::Tuple)) { // only a constant index: each element has its own type
+        synth(i);
+        std::optional<__int128> k;
+        if (auto* lit = dyn_cast<IntLiteralExpr>(i)) {
+            k = intLiteralValue(lit);
+        } else if (auto* un = dyn_cast<UnaryExpr>(i); un && un->op == UnaryOp::Neg) {
+            if (auto* lit = dyn_cast<IntLiteralExpr>(un->operand))
+                if (auto v = intLiteralValue(lit)) k = -*v;
+        }
+        auto n = static_cast<__int128>(base->elems.size());
+        if (!k) {
+            diags_.error(i->span, "a tuple can only be indexed with a constant, like `p[0]`")
+                .note("each element can have a different type, so the index must be known when compiling")
+                .help("unpack it instead: `a, b = p`");
+            return types_.errorType();
+        }
+        if (*k >= n || *k < -n) {
+            diags_.error(i->span, "index " + std::to_string(static_cast<int64_t>(*k)) + " is out of range for " +
+                                      quoted(base) + ", which has " + std::to_string(base->elems.size()) + " elements");
+            return types_.errorType();
+        }
+        index->tupleIndex = static_cast<int>(*k < 0 ? *k + n : *k);
+        return base->elems[static_cast<size_t>(index->tupleIndex)];
     }
     if (base->is(TypeKind::Set)) {
         synth(i);
@@ -882,7 +975,7 @@ const Type* TypeChecker::synthUnary(UnaryExpr* un) {
         diags_.error(un->span, "can't negate an unsigned number (" + quoted(t) + ")");
         return t;
     }
-    if (t->is(TypeKind::Class))
+    if (t->is(TypeKind::Class) || t->is(TypeKind::TypeParam))
         if (const Signature* neg = dunder(t, "__neg__")) return neg->ret;
     auto d = diags_.error(un->span, "unary `-` needs a number, but this is " + quoted(t));
     if (t->is(TypeKind::Optional)) d.help("this might be `none`; use `match` to get the value out first");
@@ -890,11 +983,12 @@ const Type* TypeChecker::synthUnary(UnaryExpr* un) {
 }
 
 const Signature* TypeChecker::dunder(const Type* type, const std::string& name) {
+    if (type->is(TypeKind::TypeParam)) return constraintMethod(type, name);
     if (!type->is(TypeKind::Class) && !type->is(TypeKind::Interface)) return nullptr;
     Symbol* m = type->decl->findMember(name);
     auto* fn = m ? dyn_cast_or_null<FuncDecl>(m->decl) : nullptr;
     if (!fn) return nullptr;
-    return &signature(fn);
+    return &memberSignature(type, fn);
 }
 
 std::pair<const Type*, const Type*> TypeChecker::synthOperands(Expr* lhs, Expr* rhs) {
@@ -951,6 +1045,16 @@ const Type* TypeChecker::comparisonResult(Expr* lhs, const Type* lt, BinaryOp op
             .help("use `match` with `case none:` to check for `none`");
         return boolT;
     }
+    if (lt->is(TypeKind::TypeParam)) {
+        if (const Signature* d = dunder(lt, dunderName(op))) {
+            if (d->params.size() == 1 && !assignable(rt, d->params[0]))
+                reportMismatch(rhs, rt, d->params[0], "the right side of `" + sym + "`");
+            return boolT;
+        }
+        diags_.error(span, quoted(lt) + " values can't be compared with `" + sym + "`")
+            .help("add a constraint: `" + lt->str() + ": " + (equality ? "Equatable" : "Comparable") + "`");
+        return boolT;
+    }
     if (lt->is(TypeKind::Class) && !lt->isStruct()) {
         if (const Signature* d = dunder(lt, dunderName(op))) {
             if (d->params.size() == 1) checkExpr(rhs, d->params[0], "the right side of `" + sym + "`");
@@ -959,6 +1063,12 @@ const Type* TypeChecker::comparisonResult(Expr* lhs, const Type* lt, BinaryOp op
         if (equality && (assignable(rt, lt) || assignable(lt, rt))) return boolT; // identity
     }
     if (equality && lt->is(TypeKind::Interface) && lt == rt) return boolT; // identity of the objects
+    if (lt == rt && lt->is(TypeKind::Tuple)) {                             // element by element, as in Python
+        if (equality || orderable(lt)) return boolT;
+        diags_.error(span, quoted(lt) + " values can't be compared with `" + sym + "`")
+            .help("tuples are ordered element by element, so every element must be a number, a string or a tuple");
+        return boolT;
+    }
     if (lt == rt) {
         if (lt->isNumeric() || lt->is(TypeKind::String)) return boolT;
         if (equality && (lt->is(TypeKind::Bool) || lt->isStruct() || lt->is(TypeKind::List) || lt->is(TypeKind::View) ||
@@ -1010,12 +1120,21 @@ const Type* TypeChecker::synthBinary(BinaryExpr* bin) {
                      "`" + sym + "` needs integers, but this is " + quoted(lt) + " " + sym + " " + quoted(rt));
         return types_.errorType();
     }
-    if (lt->is(TypeKind::Class)) {
+    if (lt->is(TypeKind::Class) || lt->is(TypeKind::TypeParam)) {
         if (const Signature* d = dunder(lt, dunderName(bin->op))) {
             if (d->params.size() == 1 && !assignable(rt, d->params[0]))
                 reportMismatch(bin->rhs, rt, d->params[0], "the right side of `" + sym + "`");
             return d->ret;
         }
+    }
+    if (lt->is(TypeKind::TypeParam) || rt->is(TypeKind::TypeParam)) {
+        const Type* tp = lt->is(TypeKind::TypeParam) ? lt : rt;
+        auto d = diags_.error(bin->span, quoted(tp) + " doesn't support `" + sym + "` here");
+        if (bin->op == BinaryOp::Add || bin->op == BinaryOp::Sub || bin->op == BinaryOp::Mul ||
+            bin->op == BinaryOp::Div)
+            d.help(lt == rt ? "add a constraint: `" + tp->str() + ": Number`"
+                            : "both sides must be " + quoted(tp) + "; a literal like `1` can't become one");
+        return types_.errorType();
     }
     if (lt == rt) {
         if (lt->isNumeric()) return lt;
@@ -1103,7 +1222,7 @@ const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const s
     for (size_t k = 0; k < n; ++k) {
         CallArg& arg = call->args[k];
         if (k >= sig.params.size()) {
-            synth(arg.value);
+            synthOnce(arg.value);
             continue;
         }
         const Type* pt = sig.params[k];
@@ -1111,13 +1230,13 @@ const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const s
         std::string what = "argument " + std::to_string(k + 1) + " (`" + sig.names[k] + "`)";
         if (mode == ParamMode::Ref) {
             if (!arg.isRef) {
-                synth(arg.value);
+                synthOnce(arg.value);
                 diags_.error(arg.value->span, what + " is a `ref` parameter, so the call must say `ref` too")
                     .help("write `ref " + std::string(sources_.text(arg.value->span)) +
                           "` to show that the function may change it");
                 continue;
             }
-            const Type* at = synth(arg.value);
+            const Type* at = synthOnce(arg.value);
             if (!at->isError() && !pt->isError() && at != pt)
                 diags_.error(arg.value->span, what + " is `ref " + pt->str() + "`, so it must be exactly " +
                                                   quoted(pt) + ", but this is " + quoted(at));
@@ -1127,7 +1246,7 @@ const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const s
             continue;
         }
         if (arg.isRef) {
-            synth(arg.value);
+            synthOnce(arg.value);
             diags_.error(arg.value->span, what + " isn't a `ref` parameter, so `ref` isn't allowed here")
                 .help("remove `ref`");
             continue;
@@ -1179,10 +1298,10 @@ const Type* TypeChecker::synthCall(CallExpr* call) {
         case SymbolKind::Function: {
             auto* fn = cast<FuncDecl>(sym->decl);
             const Signature& sig = signature(fn);
-            if (sig.generic) {
-                for (CallArg& a : call->args) synth(a.value);
-                diags_.error(call->span, "calling generic functions is planned (§14)");
-                return types_.errorType();
+            if (!fn->typeParams.empty()) {
+                Bindings b;
+                if (!inferTypeArgs(call, sig, fn->typeParams, b, quoted(fn->name))) return types_.errorType();
+                return callGeneric(call, fn, fn->typeParams, b, nullptr, name, quoted(fn->name));
             }
             return checkArgs(call, sig, quoted(fn->name));
         }
@@ -1304,11 +1423,8 @@ const Type* TypeChecker::synthConstruct(CallExpr* call, Symbol* type) {
             .help("create an object of a class that implements it");
         return types_.errorType();
     }
-    if (auto* cls = dyn_cast_or_null<ClassDecl>(type->decl); cls && !cls->typeParams.empty()) {
-        for (CallArg& a : call->args) synth(a.value);
-        diags_.error(call->span, "creating generic types is planned (§14)");
-        return types_.errorType();
-    }
+    if (auto* cls = dyn_cast_or_null<ClassDecl>(type->decl); cls && !cls->typeParams.empty())
+        return constructGeneric(call, type, {});
     const Type* result = typeOfSymbol(type);
     std::string what = quoted(type->name);
 
@@ -1319,10 +1435,6 @@ const Type* TypeChecker::synthConstruct(CallExpr* call, Symbol* type) {
                 diags_.error(fn->returnType->span, "`__init__` must return `void`");
             checkArgs(call, sig, what);
         }
-        return result;
-    }
-    if (isErrorClass(result)) {
-        checkArgs(call, errorConstructor_, what);
         return result;
     }
     // No __init__: a struct takes its fields in order; a class takes nothing (fields use defaults).
@@ -1403,16 +1515,53 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
             return types_.voidType();
         }
     }
+    if (base->is(TypeKind::TypeParam)) {
+        // What the constraints provide. (Std constraints describe operators and builtins, which
+        // built-in types don't have as methods, so those are used through the operators.)
+        for (Symbol* iface : constraintsOf(base->decl)) {
+            Symbol* m = iface->findMember(callee->member);
+            auto* fn = m && m->kind == SymbolKind::Method ? dyn_cast_or_null<FuncDecl>(m->decl) : nullptr;
+            if (!fn) continue;
+            if (auto* idecl = dyn_cast_or_null<InterfaceDecl>(iface->decl); idecl && idecl->builtin) {
+                for (CallArg& a : call->args) synth(a.value);
+                diags_
+                    .error(callee->span, quoted(callee->member) + " comes from " + quoted(iface->name) +
+                                             ", whose methods are used through operators and builtins")
+                    .help("write the operator, or `str(x)`, instead");
+                return types_.errorType();
+            }
+            Bindings self;
+            if (iface->selfType) self[iface->selfType] = base;
+            return checkArgs(call, substitute(signature(fn), self), quoted(callee->member));
+        }
+        for (CallArg& a : call->args) synth(a.value);
+        diags_.error(callee->memberSpan, quoted(base) + " has no method " + quoted(callee->member))
+            .help("generic code can only call what " + quoted(base) +
+                  "'s constraints provide; add an interface with this method, like `" + base->str() + ": HasIt`");
+        return types_.errorType();
+    }
     if (base->is(TypeKind::Class) || base->is(TypeKind::Interface)) {
         Symbol* m = base->decl->findMember(callee->member);
         if (m && m->kind == SymbolKind::Method) {
             auto* fn = cast<FuncDecl>(m->decl);
+            if (!fn->typeParams.empty() && !m->isStatic) { // a generic method: its own type arguments
+                std::string what = quoted(callee->member);
+                if (base->is(TypeKind::Interface)) {
+                    for (CallArg& a : call->args) synth(a.value);
+                    diags_.error(callee->span, "generic methods can't be called through an interface")
+                        .help("call it on the class itself");
+                    return types_.errorType();
+                }
+                Bindings b = bindingsOf(base);
+                if (!inferTypeArgs(call, memberSignature(base, fn), fn->typeParams, b, what)) return types_.errorType();
+                return callGeneric(call, fn, fn->typeParams, b, base->decl, nullptr, what);
+            }
             if (m->isStatic) {
                 diags_.error(callee->memberSpan, quoted(callee->member) +
                                                      " is a static method; call it through the type: `" +
                                                      m->owner->name + "." + callee->member + "(...)`");
             } else {
-                const Signature& sig = signature(fn);
+                const Signature& sig = memberSignature(base, fn);
                 // The receiver's mode: plain `self` in a class (and `ref self` in a struct) can modify it.
                 bool modifies = base->isStruct() ? sig.selfMode == ParamMode::Ref
                                                  : sig.selfMode != ParamMode::Final && !base->is(TypeKind::Interface);
@@ -1434,7 +1583,7 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
                     }
                 }
             }
-            return checkArgs(call, signature(fn), quoted(callee->member));
+            return checkArgs(call, memberSignature(base, fn), quoted(callee->member));
         }
     }
     const Type* t = synthMember(callee); // reports the missing member or the non-method
@@ -1532,12 +1681,37 @@ const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* cal
         if (args.size() != 1 || args[0]->isError()) return types_.errorType();
         return types_.ptr(args[0]);
     }
-    for (CallArg& a : call->args) synth(a.value);
-    if (sym &&
-        (sym->kind == SymbolKind::Function || sym->kind == SymbolKind::Class || sym->kind == SymbolKind::Struct)) {
-        diags_.error(call->span, "explicit type arguments are planned (§14)");
+    if (sym && (sym->kind == SymbolKind::Class || sym->kind == SymbolKind::Struct)) {
+        const std::vector<TypeParam>* params = typeParamsOf(sym);
+        if (params && !params->empty()) return constructGeneric(call, sym, argsAsTypes());
+        for (CallArg& a : call->args) synth(a.value);
+        diags_.error(callee->span, quoted(sym->name) + " doesn't take type arguments");
         return types_.errorType();
     }
+    if (sym && sym->kind == SymbolKind::Function) {
+        auto* fn = cast<FuncDecl>(sym->decl);
+        std::vector<const Type*> args = argsAsTypes();
+        if (args.size() != fn->typeParams.size()) {
+            for (CallArg& a : call->args) synth(a.value);
+            if (fn->typeParams.empty())
+                diags_.error(callee->span, quoted(fn->name) + " isn't generic, so it takes no type arguments");
+            else
+                diags_.error(callee->span, quoted(fn->name) + " takes " + std::to_string(fn->typeParams.size()) +
+                                               " type argument" + (fn->typeParams.size() == 1 ? "" : "s") + ", but " +
+                                               std::to_string(args.size()) + " were given");
+            return types_.errorType();
+        }
+        for (const Type* a : args)
+            if (a->isError()) {
+                for (CallArg& arg : call->args) synth(arg.value);
+                return a;
+            }
+        Bindings b;
+        for (size_t i = 0; i < args.size(); ++i) b[fn->typeParams[i].symbol] = args[i];
+        call->callee = name; // the type arguments are recorded in the copy it calls
+        return callGeneric(call, fn, fn->typeParams, b, nullptr, name, quoted(fn->name));
+    }
+    for (CallArg& a : call->args) synth(a.value);
     const Type* t = synth(callee);
     if (!t->isError()) diags_.error(callee->span, "this is " + quoted(t) + ", not a function");
     return types_.errorType();

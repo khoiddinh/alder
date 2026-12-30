@@ -1,0 +1,127 @@
+# Error paths release what they leave: temporaries of the expression that raised, variables of
+# the scopes passed, half-made objects whose `__init__` raised, and caught errors. Also:
+# propagation through three functions, rethrowing from `except` (after its `finally`), `finally`
+# with `break`/`continue`/`return`, errors from constructors and from methods called through an
+# interface, and number parsing.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+class AppError(Error):
+    code: int
+    fn __init__(self, message: string, code: int) -> void:
+        super().__init__(message)
+        self.code = code
+
+class Resource:
+    name: string
+    data: list[string] = []
+    fn __init__(self, name: string, fail: bool) -> void raises AppError:
+        self.name = name
+        self.data.append(name)
+        if fail:
+            raise AppError("can't open " + name, 7)
+
+interface Source:
+    fn read(self, n: int) -> string raises Error
+
+class Good{Source}:
+    fn read(self, n: int) -> string raises Error:
+        return "data" + str(n)
+
+class Bad(Good):
+    fn read(self, n: int) -> string raises AppError:
+        raise AppError("bad read " + str(n), n)
+
+fn level3(n: int) -> int raises AppError:
+    if n > 2:
+        raise AppError("too big: " + str(n), n)
+    return n * 10
+
+fn level2(n: int) -> int raises AppError:
+    words = ["a", "b"]
+    return try level3(n) + len(words)
+
+fn level1(n: int) -> string raises AppError:
+    s = "result " + str(try level2(n))
+    return s
+
+fn loop_finally() -> int:
+    count = 0
+    for i in range(5):
+        try:
+            if i == 1:
+                continue
+            if i == 3:
+                break
+            count += 10
+        finally:
+            count += 1
+    return count
+
+fn return_in_finally() -> int:
+    try:
+        return 1
+    finally:
+        print("finally runs before the return")
+
+fn rethrow(n: int) -> int raises AppError:
+    try:
+        return try level3(n)
+    except AppError as e:
+        print("logging", e.message)
+        raise AppError("wrapped: " + e.message, e.code + 100)
+    finally:
+        print("rethrow finally")
+
+fn nothing(fail: bool) -> void raises AppError:
+    if fail:
+        raise AppError("nothing failed", 1)
+
+fn main() -> void:
+    print(try? level1(1), try? level1(5))
+    try:
+        print(level1(2))
+        print(level1(3))
+    except AppError as e:
+        print("caught", e.message, e.code)
+    print(loop_finally(), return_in_finally())
+    try:
+        print(rethrow(9))
+    except AppError as e:
+        print("outer", e.message, e.code)
+    print(try? nothing(false), try? nothing(true))
+    r = try? Resource("ok", false)
+    match r:
+        case none:
+            print("no resource")
+        case res:
+            print("opened", res.name, res.data)
+    print(try? Resource("broken", true))
+    sources: list[Source] = [Good(), Bad()]
+    for src in sources:
+        try:
+            print(src.read(4))
+        except AppError as e:
+            print("app error", e.code)
+        except Error as e:
+            print("other", e)
+    print(try? int("12_000"), try? int("1__0"), try? uint("-1"), try? int("-9223372036854775808"), try? int("9223372036854775808"))
+    print(try? float("1e3"), try? float("inf"), try? float("0x10"), try? float(""), try? float(" -0.5 "))
+
+# CHECK:      result 12 none
+# CHECK-NEXT: result 22
+# CHECK-NEXT: caught too big: 3 3
+# CHECK-NEXT: finally runs before the return
+# CHECK-NEXT: 24 1
+# CHECK-NEXT: logging too big: 9
+# CHECK-NEXT: rethrow finally
+# CHECK-NEXT: outer wrapped: too big: 9 109
+# CHECK-NEXT: true false
+# CHECK-NEXT: opened ok ['ok']
+# CHECK-NEXT: none
+# CHECK-NEXT: data4
+# CHECK-NEXT: app error 4
+# CHECK-NEXT: 12000 none none -9223372036854775808 none
+# CHECK-NEXT: 1000.0 inf none none -0.5
+# CHECK-NEXT: rc-stats: 44 allocated, 44 freed, 0 live

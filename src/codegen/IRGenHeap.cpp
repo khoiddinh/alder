@@ -67,6 +67,7 @@ llvm::Constant* IRGen::elementTypeInfo(const Type* elem) {
     if (elem->is(TypeKind::Class) && !elem->isStruct()) return layoutOf(elem->decl).info;
     if (elem->is(TypeKind::Interface)) return interfaceTypeInfo(elem);
     if (elem->is(TypeKind::Optional) && isNullable(elem)) return elementTypeInfo(elem->elem); // null is `none`
+    if (isCounted(elem)) return structElementInfo(elem); // a struct, or an optional one, holding references
     return llvm::ConstantPointerNull::get(builder_.getPtrTy());
 }
 
@@ -189,14 +190,16 @@ llvm::Value* IRGen::elementAddress(llvm::Value* seqValue, const Type* seqType, l
                                      "i");
     };
     if (seqType->is(TypeKind::List)) {
+        // Both loaded before the check, so in a loop the optimiser can keep them in registers
+        // (a load after the check only runs when it passes, so it can't be moved out).
         llvm::Value* len = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, seqValue, kListLen), "len");
+        llvm::Value* data =
+            builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, seqValue, kListData), "data");
         llvm::Value* n = normalize(len);
         checkOrPanic(
             builder_.CreateICmpUGE(n, len),
             [&] { builder_.CreateCall(runtime(Runtime::PanicIndex), {i, len, cString("list"), loc}); },
             "index.out_of_range");
-        llvm::Value* data =
-            builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, seqValue, kListData));
         return builder_.CreateInBoundsGEP(elemTy, data, n, "element");
     }
     // A view: the index must be inside the view, and the view's element inside the list now.
@@ -216,6 +219,12 @@ llvm::Value* IRGen::elementAddress(llvm::Value* seqValue, const Type* seqType, l
 
 llvm::Value* IRGen::emitIndex(IndexExpr* index) {
     if (index->base->type->is(TypeKind::Map)) return emitMapIndex(index);
+    if (index->tupleIndex >= 0) { // a constant position: the element is just there
+        llvm::Value* item =
+            builder_.CreateExtractValue(emitExpr(index->base), static_cast<unsigned>(index->tupleIndex), "item");
+        if (isCounted(index->type)) emitRetain(item, index->type); // read with a count of its own
+        return item;
+    }
     Expr* base = index->base;
     Expr* i = index->indices[0];
     llvm::Value* baseValue = emitExpr(base);
@@ -368,7 +377,7 @@ llvm::Value* IRGen::emitConcat(llvm::Value* lhs, llvm::Value* rhs, const Type* t
 // ============================================================================
 
 void IRGen::emitSequenceLoop(llvm::Value* seqValue, const Type* seqType, SourceSpan at,
-                             const std::function<void(llvm::Value* index, llvm::Value* element)>& body) {
+                             const std::function<void(llvm::Value* index, llvm::Value* element)>& body, bool byRef) {
     llvm::Type* i64 = builder_.getInt64Ty();
     llvm::AllocaInst* counter = createSlot(i64, "for.index");
     builder_.CreateStore(builder_.getInt64(0), counter);
@@ -391,6 +400,8 @@ void IRGen::emitSequenceLoop(llvm::Value* seqValue, const Type* seqType, SourceS
     llvm::Value* element; // with a count of its own, for the loop variable
     if (seqType->is(TypeKind::String)) {
         element = builder_.CreateCall(runtime(Runtime::StrIndex), {seqValue, i, location(at)}, "char");
+    } else if (byRef) {
+        element = elementAddress(seqValue, seqType, i, nullptr, at);
     } else {
         element = builder_.CreateLoad(lower(seqType->elem), elementAddress(seqValue, seqType, i, nullptr, at), "item");
         if (isCounted(seqType->elem)) emitRetain(element, seqType->elem);

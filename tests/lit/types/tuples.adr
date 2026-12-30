@@ -1,0 +1,90 @@
+# Tuple typing: element types inferred or taken from the expected type, unpacking with exact
+# arity (into new, existing, `final` and typed names), constant indexing only, immutable
+# elements (a struct inside too), Python-style comparison, and tuple-shaped loops.
+#
+# RUN: split-file %s %t
+# RUN: %alderc --dump-types %t/ok.adr 2>&1 | %FileCheck %s --check-prefix=OK
+# RUN: not %alderc --dump-types %t/errors.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=ERR
+# RUN: not %alderc --dump-types %t/names.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=NAMES
+
+#--- ok.adr
+fn divmod(a: int, b: int) -> (int, int):
+    q = a / b
+    return q, a - q * b
+
+fn main() -> void:
+    q, r = divmod(17, 5)
+    p = (3, "three")
+    final x, _ = p
+    (final key: string, count: int{8}) = ("k", 1)
+    maybe: (int, string?) = (1, none)
+    people: list[(string, int)] = [("ann", 31)]
+    for name, age in people:
+        print(name, age)
+    for pair in enumerate(people):
+        print(pair[0], pair[-1][1])
+    for kv in {"a": 1}.items():
+        print(kv)
+    q, r = r, q
+    print(q, r, x, key, count, maybe, p < (3, "four"), p == p)
+
+# OK: fn divmod(a: int, b: int) -> (int, int)
+# OK: fn main() -> void
+# OK-NEXT:   6:5 q: int
+# OK-NEXT:   6:8 r: int
+# OK-NEXT:   7:5 p: (int, string)
+# OK-NEXT:   8:11 final x: int
+# OK-NEXT:   9:12 final key: string
+# OK-NEXT:   9:25 count: int{8}
+# OK-NEXT:   10:5 maybe: (int, string?)
+# OK-NEXT:   11:5 people: list[(string, int)]
+# OK-NEXT:   12:9 for name: string
+# OK-NEXT:   12:15 for age: int
+# OK-NEXT:   14:9 for pair: (int, (string, int))
+# OK-NEXT:   16:9 for kv: (string, int)
+
+#--- errors.adr
+struct Point:
+    x: int
+
+fn main() -> void:
+    p = (1, "a")
+    a, b, c = p
+    i = 0
+    print(p[i], p[2])
+    p[0] = 5
+    print(p < (1, 2))
+    q = (none, 1)
+    l = [(1, [1])]
+    print(l[0] < l[0])
+    n, m = [1, 2]
+    for u, v, w in l:
+        pass
+    s = (Point(1), 2)
+    s[0].x = 5
+    t: (int, string) = (1, 2, 3)
+
+# ERR: errors.adr:6:15: error: this unpacks 3 values, but `(int, string)` has 2
+# ERR: help: the number of names must match the tuple; use `_` for values you don't need
+# ERR: errors.adr:8:13: error: a tuple can only be indexed with a constant, like `p[0]`
+# ERR: help: unpack it instead: `a, b = p`
+# ERR: errors.adr:8:19: error: index 2 is out of range for `(int, string)`, which has 2 elements
+# ERR: errors.adr:9:5: error: tuple elements can't be changed
+# ERR: errors.adr:10:11: error: can't compare `(int, string)` with `(int, int)`
+# ERR: errors.adr:11:10: error: can't tell what type this tuple element should have from `none`
+# ERR: errors.adr:13:11: error: `(int, list[int])` values can't be compared with `<`
+# ERR: errors.adr:14:12: error: only tuples can be unpacked, but this is `list[int]`
+# ERR: errors.adr:15:9: error: each element is `(int, list[int])`, with 2 values, but there are 3 loop variables
+# ERR: errors.adr:18:5: error: `s[0]` is part of a tuple, whose elements are fixed, so it can't be modified
+# ERR: errors.adr:19:24: error: this tuple has 3 values, but `(int, string)` has 2
+
+#--- names.adr
+fn main() -> void:
+    x = 1
+    final x, y = (2, 3)
+    a, a = (1, 2)
+    print(x, y, a)
+
+# NAMES: names.adr:3:11: error: `x` already exists, so it can't be declared `final` here
+# NAMES: help: use a new name, or leave out `final` to assign the existing variable
+# NAMES: names.adr:4:8: error: `a` appears twice in this unpacking

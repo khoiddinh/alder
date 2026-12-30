@@ -1,0 +1,107 @@
+# Checked errors: an unmarked call whose errors nothing catches, a `try` or `raise` the
+# function's `raises` doesn't cover, a partly caught call, an `except` that can never run
+# (shadowed, or for an error the block can't raise), `try` with nothing to handle, an unhandled
+# call inside `except` and in a global's value, an override raising more than its base method,
+# and an operator method that raises.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+class PortError(ValueError):
+    pass
+
+fn parse(s: string) -> int raises ValueError:
+    return try int(s)
+
+fn unhandled(s: string) -> int:
+    return parse(s)
+
+fn not_listed(s: string) -> int:
+    return try parse(s)
+
+fn wrong_raise() -> void raises IOError:
+    raise PortError("x")
+
+fn covered(s: string) -> int:
+    try:
+        return parse(s)
+    except ValueError:
+        return 0
+
+fn partial(s: string) -> int raises ValueError:
+    try:
+        return parse(s)
+    except PortError:
+        return 0
+
+fn shadowed(s: string) -> int:
+    try:
+        return parse(s)
+    except ValueError:
+        return 0
+    except PortError:
+        return 1
+
+fn useless() -> int:
+    x = try? 1 + 2
+    return try 3
+
+fn in_except(s: string) -> int:
+    try:
+        return parse(s)
+    except ValueError as e:
+        return parse(e.message)
+
+n = parse("1")
+m = try? parse("1")
+
+class Animal:
+    fn speak(self) -> string raises ValueError:
+        return "..."
+
+class Dog(Animal):
+    fn speak(self) -> string raises ValueError, IOError:
+        return "woof"
+
+class V:
+    fn __add__(final self, o: V) -> V raises ValueError:
+        return o
+
+fn main() -> void:
+    pass
+
+fn impossible(s: string) -> int:
+    try:
+        return parse(s)
+    except ValueError:
+        return 0
+    except IOError:
+        return 1
+
+# CHECK:      raises.adr:16:12: error: `parse(...)` can raise `ValueError`, which isn't handled here
+# CHECK:        help: add `ValueError` to `unhandled`'s `raises` list and write `try parse(s)`, catch it with `try:` … `except ValueError:`, or use `try?` to get `none` instead
+# CHECK:      raises.adr:19:16: error: `parse(...)` can raise `ValueError`, which isn't handled
+# CHECK:        help: add `ValueError` to `not_listed`'s `raises` list, catch it with `try:` … `except ValueError:`, or use `try?` to get `none` instead
+# CHECK:      raises.adr:22:5: error: this raises `PortError`, which isn't handled
+# CHECK:        help: add `PortError` to `wrong_raise`'s `raises` list, catch it with `try:` … `except PortError:`, or use `try?` to get `none` instead
+# CHECK:      raises.adr:32:16: error: `parse(...)` can raise `ValueError`, which isn't handled here
+# CHECK:        help: write `try parse(s)` to pass it on to the caller
+# CHECK:      raises.adr:41:12: error: this `except` can never run: `ValueError` is caught above
+# CHECK:      raises.adr:39:12: note: caught here
+# CHECK:      raises.adr:45:9: warning: nothing in this `try?` can raise
+# CHECK:        help: remove it
+# CHECK:      raises.adr:46:12: warning: nothing in this `try` can raise
+# CHECK:        help: remove it
+# CHECK:      raises.adr:52:16: error: `parse(...)` can raise `ValueError`, which isn't handled here
+# CHECK:        help: add `ValueError` to `in_except`'s `raises` list and write `try parse(e.message)`, catch it with `try:` … `except ValueError:`, or use `try?` to get `none` instead
+# CHECK:      raises.adr:54:5: error: `parse(...)` can raise `ValueError`, which isn't handled here
+# CHECK:        note: errors can't be passed on from here
+# CHECK:        help: use `try?` to get `none` instead
+# CHECK:      raises.adr:62:49: error: `speak` can't raise `IOError`: the method it overrides in `Animal` doesn't list it in `raises`
+# CHECK:      raises.adr:58:8: note: declared here
+# CHECK:        help: an override may raise the same errors as the method it replaces, or fewer
+# CHECK:      raises.adr:66:46: error: `__add__` can't raise errors
+# CHECK:        note: it's called by an operator or a builtin, where no `try` can mark it
+# CHECK:        help: raise from a named method instead, and call that with `try`
+# CHECK:      raises.adr:77:12: error: nothing in the `try` block can raise `IOError`
+# CHECK:        note: it can raise `ValueError`
+# CHECK:        10 errors and 3 warnings generated.

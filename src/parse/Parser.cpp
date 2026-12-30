@@ -224,6 +224,11 @@ Node* Parser::parseTopLevelItem() {
     Stmt* stmt = parseStatement();
     if (!stmt) return nullptr;
     if (llvm::isa<VarDeclStmt>(stmt) || llvm::isa<AssignStmt>(stmt)) return stmt;
+    if (llvm::isa<UnpackStmt>(stmt)) {
+        diags_.error(stmt->span, "unpacking can't declare globals")
+            .help("declare each global on its own line, like `a = 1`");
+        return nullptr;
+    }
     diags_.error(stmt->span, "only declarations can appear at the top level of a file")
         .help("put statements inside a function, such as `fn main() -> int:`");
     return nullptr;
@@ -543,7 +548,8 @@ Stmt* Parser::parseSimpleStatement() {
     case TokenKind::KwReturn: {
         advance();
         Expr* value = nullptr;
-        if (!check(TokenKind::Newline) && !check(TokenKind::Dedent) && !check(TokenKind::Eof)) value = parseExpr();
+        if (!check(TokenKind::Newline) && !check(TokenKind::Dedent) && !check(TokenKind::Eof))
+            value = parseExprOrTuple();
         return ctx_.make<ReturnStmt>(spanFrom(start), value);
     }
     case TokenKind::KwBreak: advance(); return ctx_.make<BreakStmt>(spanFrom(start));
@@ -570,12 +576,28 @@ Stmt* Parser::parseSimpleStatement() {
     case TokenKind::Identifier:
         if (peekAhead(1).is(TokenKind::Colon)) return parseVarDecl(Storage::Var);
         break;
+    case TokenKind::LParen: // `(final a: int, b) = e`
+        if (peekAhead(1).is(TokenKind::KwFinal) ||
+            (peekAhead(1).is(TokenKind::Identifier) && peekAhead(2).is(TokenKind::Colon)))
+            return parseParenUnpack();
+        break;
     default: break;
     }
 
     Expr* expr = parseExpr();
+    if (check(TokenKind::Comma)) // `a, b = e`
+        return parseUnpack(start, {unpackTarget(expr)});
+    if (auto* tuple = llvm::dyn_cast<TupleExpr>(expr); tuple && check(TokenKind::Assign)) { // `(a, b) = e`
+        std::vector<UnpackTarget> targets;
+        for (Expr* e : tuple->elements) targets.push_back(unpackTarget(e));
+        expect(TokenKind::Assign, "'='");
+        auto* unpack = ctx_.make<UnpackStmt>(start, parseExprOrTuple());
+        unpack->targets = std::move(targets);
+        unpack->span = spanFrom(start);
+        return unpack;
+    }
     if (accept(TokenKind::Assign)) {
-        Expr* value = parseExpr();
+        Expr* value = parseExprOrTuple();
         return ctx_.make<AssignStmt>(spanFrom(start), expr, value);
     }
     if (std::optional<BinaryOp> op = compoundAssignOp(cur().kind)) {
@@ -588,8 +610,68 @@ Stmt* Parser::parseSimpleStatement() {
     return ctx_.make<ExprStmt>(spanFrom(start), expr);
 }
 
+UnpackTarget Parser::unpackTarget(Expr* expr) {
+    auto* name = llvm::dyn_cast<NameExpr>(expr);
+    if (!name) {
+        diags_.error(expr->span, "only names can be unpacked into")
+            .help("unpack into new names, then assign them: `a, b = pair`, then `p.x = a`");
+        throw ParseAbort{};
+    }
+    UnpackTarget t;
+    t.name = name->name;
+    t.nameSpan = name->span;
+    return t;
+}
+
+Stmt* Parser::parseUnpack(SourceSpan start, std::vector<UnpackTarget> targets) {
+    bool isFinal = !targets.empty() && targets[0].isFinal;
+    while (accept(TokenKind::Comma)) {
+        const Token& name = expect(TokenKind::Identifier, "a name to unpack into");
+        UnpackTarget t;
+        t.name = std::string(name.text);
+        t.nameSpan = name.span;
+        t.isFinal = isFinal;
+        targets.push_back(std::move(t));
+    }
+    if (!check(TokenKind::Assign)) fail("expected '=' and the tuple to unpack, found " + describeCurrent());
+    advance();
+    auto* unpack = ctx_.make<UnpackStmt>(start, parseExprOrTuple());
+    unpack->targets = std::move(targets);
+    unpack->span = spanFrom(start);
+    return unpack;
+}
+
+Stmt* Parser::parseParenUnpack() {
+    SourceSpan start = advance().span; // (
+    std::vector<UnpackTarget> targets;
+    do {
+        UnpackTarget t;
+        t.isFinal = accept(TokenKind::KwFinal);
+        const Token& name = expect(TokenKind::Identifier, "a name to unpack into");
+        t.name = std::string(name.text);
+        t.nameSpan = name.span;
+        if (accept(TokenKind::Colon)) t.type = parseType();
+        targets.push_back(std::move(t));
+    } while (accept(TokenKind::Comma));
+    expect(TokenKind::RParen, "')' after the names");
+    if (!check(TokenKind::Assign)) fail("expected '=' and the tuple to unpack, found " + describeCurrent());
+    advance();
+    auto* unpack = ctx_.make<UnpackStmt>(start, parseExprOrTuple());
+    unpack->targets = std::move(targets);
+    unpack->span = spanFrom(start);
+    return unpack;
+}
+
 Stmt* Parser::parseVarDecl(Storage storage) {
     SourceSpan start = cur().span;
+    if (storage == Storage::Final && peekAhead(1).is(TokenKind::Comma)) { // `final a, _ = e`
+        const Token& first = advance();
+        UnpackTarget t;
+        t.name = std::string(first.text);
+        t.nameSpan = first.span;
+        t.isFinal = true;
+        return parseUnpack(start, {std::move(t)});
+    }
     const Token& nameTok = expect(TokenKind::Identifier, "a name");
     auto* decl = ctx_.make<VarDeclStmt>(start, storage, std::string(nameTok.text), nameTok.span);
     if (accept(TokenKind::Colon)) decl->type = parseType();
@@ -598,7 +680,7 @@ Stmt* Parser::parseVarDecl(Storage storage) {
         fail(std::string("expected '=' and a value: ") + kind + " must be given a value when it's declared");
     }
     advance();
-    decl->init = parseExpr();
+    decl->init = parseExprOrTuple();
     decl->span = spanFrom(start);
     return decl;
 }
@@ -765,6 +847,17 @@ Stmt* Parser::parseWith() {
 
 TypeExpr* Parser::parseType() {
     SourceSpan start = cur().span;
+    if (accept(TokenKind::LParen)) { // `(A, B)`; `(A)` is just A
+        auto* tuple = ctx_.make<TupleTypeExpr>(start);
+        do tuple->elements.push_back(parseType());
+        while (accept(TokenKind::Comma));
+        expect(TokenKind::RParen, "')' to close the tuple type");
+        TypeExpr* type = tuple;
+        if (tuple->elements.size() == 1) type = tuple->elements[0];
+        tuple->span = spanFrom(start);
+        while (accept(TokenKind::Question)) type = ctx_.make<OptionalTypeExpr>(spanFrom(start), type);
+        return type;
+    }
     const Token& nameTok = expect(TokenKind::Identifier, "a type");
     auto* named = ctx_.make<NamedTypeExpr>(start, std::string(nameTok.text));
     if (check(TokenKind::LBrace) && isModifierWord(peekAhead(1)) && peekAhead(2).is(TokenKind::RBrace)) {
@@ -801,6 +894,17 @@ std::vector<TypeExpr*> Parser::parseTypeList() {
 // ============================================================================
 // Expressions
 // ============================================================================
+
+Expr* Parser::parseExprOrTuple() {
+    SourceSpan start = cur().span;
+    Expr* first = parseExpr();
+    if (!check(TokenKind::Comma)) return first;
+    auto* tuple = ctx_.make<TupleExpr>(start);
+    tuple->elements.push_back(first);
+    while (accept(TokenKind::Comma)) tuple->elements.push_back(parseExpr());
+    tuple->span = spanFrom(start);
+    return tuple;
+}
 
 Expr* Parser::parseExpr(int minPrecedence) {
     // `in` and `not in` (two tokens) are comparisons; other operators are one token.
@@ -895,6 +999,18 @@ Expr* Parser::parsePrimary() {
     case TokenKind::LParen: {
         advance();
         Expr* inner = parseExpr();
+        if (check(TokenKind::Comma)) { // `(a, b)`
+            auto* tuple = ctx_.make<TupleExpr>(start);
+            tuple->elements.push_back(inner);
+            while (accept(TokenKind::Comma)) {
+                if (check(TokenKind::RParen))
+                    fail("a tuple needs two or more elements, and there's no `(x,)`; use the value itself");
+                tuple->elements.push_back(parseExpr());
+            }
+            expect(TokenKind::RParen, "')' to close the tuple");
+            tuple->span = spanFrom(start);
+            return tuple;
+        }
         expect(TokenKind::RParen, "')' to close '('");
         return inner;
     }
