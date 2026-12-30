@@ -26,6 +26,8 @@ separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 
 # ---- Compiler core library ----
 add_library(alder_core STATIC
+  src/basic/Diagnostic.cpp
+  src/basic/SourceManager.cpp
   src/basic/Version.cpp
 )
 target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})
@@ -55,6 +57,8 @@ FetchContent_MakeAvailable(googletest)
 
 enable_testing()
 add_executable(alder_unit_tests
+  tests/unit/DiagnosticTest.cpp
+  tests/unit/SourceManagerTest.cpp
   tests/unit/VersionTest.cpp
 )
 target_link_libraries(alder_unit_tests PRIVATE alder_core GTest::gtest_main)

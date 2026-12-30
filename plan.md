@@ -1,0 +1,250 @@
+# Alder → LLVM rewrite: progress
+
+The language spec and design rationale live in [`Alder.md`](Alder.md). This file tracks the build: each section is implemented, tested, then reviewed before the next one starts. A box is checked in the same commit that lands its step; deviations from the plan get a one-line *Note:*.
+
+**Definition of done for a section:** its tests pass, all earlier tests still pass, its boxes are checked, the matching *(planned, §N)* markers are removed from `Alder.md`, and the section has been reviewed.
+
+**Test tooling:** GoogleTest unit tests (`tests/unit`, run by `ctest`) and lit + FileCheck golden tests (`tests/lit`: dump tests, error tests, run tests). Run everything with `make test`.
+
+---
+
+## §0. Docs + scaffold
+- [x] Rewrite `Alder.md` as the full language reference + design doc
+- [x] Create `plan.md` (this file)
+- [x] Move the old transpiler to `legacy/src`
+- [x] New source tree (`src/{basic,lex,parse,sema,codegen,driver}`, `runtime/`, `std/`, `tests/{unit,lit}`)
+  - *Note:* only `src/basic`, `src/driver` and `tests/{unit,lit}` exist so far; the other directories are created by the sections that fill them (git doesn't track empty directories).
+- [x] CMake: `find_package(LLVM 23)`, `alder_core` lib, `alderc` executable
+- [x] Replace Catch2 with GoogleTest (`FetchContent`, `gtest_discover_tests`)
+- [x] lit config (`tests/lit/lit.cfg.py`) wired to `FileCheck` and `alderc`
+  - *Note:* lit 23 deprecates `execute_external`, so the config uses lit's internal shell; `find_package(LLVM)` checks the major version by hand because LLVM's package config only accepts exact versions.
+- [x] `make test` runs unit tests + lit
+- [x] Tests: trivial GoogleTest; lit test for `alderc --version`
+
+## §1. Source & diagnostics
+- [x] `SourceManager` (buffers, line table, offset → line/col)
+- [x] `SourceSpan{file, begin, end}`
+- [x] `DiagnosticEngine`: collects errors/warnings/notes; caret and underline rendering
+- [x] Tests: rendering (single-line, multi-char span, tabs, notes), error count
+  - *Note:* also added `help:` lines (used by `final`/`ref`/error messages in `Alder.md`), optional ANSI colour, and a clang-style `N errors and M warnings generated.` summary. Columns count bytes; UTF-8-aware columns can come later if needed.
+
+## §2. Lexer
+- [ ] Tokens with spans; identifiers, keywords, int/float/string literals with escapes
+- [ ] Operators (greedy, incl. `>>>`), punctuation incl. `{ } @ . ?`
+- [ ] INDENT/DEDENT from an indent stack; error on mixed tabs and spaces or inconsistent dedent; newlines ignored inside brackets
+- [ ] Comments, blank and comment-only lines
+- [ ] Keywords: `fn return if elif else while for in final const and or not true false none class interface static match case region unsafe extern defer with spawn daemon break continue pass copy ref raise raises try except finally as assert struct`
+- [ ] `--dump-tokens`
+- [ ] Tests: golden dumps of `adr-test/*.adr`; indentation edge cases; lexer error tests
+
+## §3. Parser + AST
+- [ ] AST with spans and a type slot; S-expression `ASTPrinter` + `--dump-ast`
+- [ ] Pratt expressions (precedence table) + member access + method calls + index/slice + view slices `x{a:b}` (`{` after a built-in number type name is a size modifier instead)
+- [ ] Type syntax: `int{32}`, `list[T]`, `ptr[T]`, `T?`, named types
+- [ ] Statements: decl/assign, `final`, if/elif/else, while, for (typed/untyped/multi binding, `for ref p in …`), return, break/continue, `pass`, expr stmt
+- [ ] `match`/`case` (patterns: `none`, binding, literal, `_`)
+- [ ] Errors: `raises A, B` in signatures, `raise expr`, `try expr`, `try? expr`, `try:`/`except A, B as e:`/`finally:`, `assert cond, msg`
+- [ ] `region:`, `unsafe:`, `defer`, `with …:` (incl. `with threads:`, `with buf = …:`, `with a, b:`), `spawn [daemon]`
+- [ ] Top level: `fn`, attributes (`@nogc @pure @perftime @inline @noinline @unchecked @fastmath @cold`), `extern fn`, `const` declarations, globals
+- [ ] Generic parameters `[T, U: A + B]` on `fn`, `class`, `struct`, `interface`; type arguments `Stack[int]` (parsed as indexing, resolved in sema)
+- [ ] Parameter modifiers: `final` (`xs: final list[int]`, `final self`), `copy` (`xs: copy list[int]`), `ref` (`n: ref int`); `copy(expr)` expression; call-site `ref expr` arguments
+- [ ] `class Name[T](Base){I1, I2}:` (every part optional, in that order) with fields, defaults, `static` fields, methods, `static fn`; `struct Name[T]{I}:`; `interface Name[T]:`
+- [ ] Error recovery (sync to NEWLINE/DEDENT)
+- [ ] Tests: golden AST dumps per construct; precedence/associativity; class/struct header forms; `x{a:b}` vs `int{32}`; recovery (3 errors → 3 diagnostics)
+
+## §4. Name resolution
+- [ ] Scope tree; hoisting of functions, classes and interfaces
+- [ ] `x = 10` declare-vs-assign rule; block scoping
+- [ ] `final`/`const` reassignment errors
+- [ ] Class scopes: fields, methods, `self`, `super`, `Class.static_member`
+- [ ] Errors: undefined name (+ "did you mean"), unknown base/interface, inheritance cycle, `self` outside a method
+- [ ] Warning: assigned but never read
+- [ ] Temporary hard-coded prelude table *(removed in §19)*
+- [ ] Tests: error tests; golden dumps showing decl vs assign
+
+## §5. Type system + inference
+- [ ] Interned types: `Int{bits,signed}`, `Float{bits}`, `Bool`, `String`, `Void`, `List`, `Ptr`, `Optional`, `Class`, `Interface`, `Fn`, `None`
+- [ ] Bidirectional `synth`/`check`; literal adaptation; `[]`/`none` need context
+- [ ] No implicit numeric conversions; `bool` conditions; int `/` truncates; string `+`
+- [ ] Return checking + missing-return CFG analysis
+- [ ] Index/slice typing; builtin intrinsics (`print`, `len`, `append`, `pop`, `str`, …)
+- [ ] Scalar `match`: literal patterns, `_`, exhaustiveness
+- [ ] `final` as a deep read-only qualifier: errors for `append`/`pop`/`x[i] = …`/field writes through it; passing to a non-`final` param; calling a method without `final self`; help notes suggesting the annotation
+- [ ] `copy` params and `copy(x)`: accept `final` arguments; warning on plain-value `copy` params
+- [ ] `ref` params: call-site `ref` required; argument must be an assignable place (var, field, element) and not `final`/`const`; no passing the same variable twice in one call (as `ref`+`ref` or `ref`+plain); a `ref` param can't be stored, returned or spawned; no `ref final` / `ref copy`
+- [ ] `const` declarations: simple constant expressions (literals, operators, other consts) folded here; function calls in consts come in §16
+- [ ] `--dump-types`
+- [ ] Tests: inference golden dumps; error tests (mismatch, `[]` without context, missing return, bad condition, non-exhaustive match, every `final` violation, every `ref` rule)
+
+## §6. Codegen I: scalars & control flow
+- [ ] IRGen skeleton: module, functions, locals via `alloca` (mem2reg cleans up)
+- [ ] int/float arithmetic, comparisons, unary ops, short-circuit `and`/`or`, shifts (`ashr`/`lshr`)
+- [ ] if/elif/else, while, `break`/`continue`, scalar `match`
+- [ ] Calls, returns; `main` returns `i32`
+- [ ] `ref` params to variables: pass the variable's stack-slot address
+- [ ] `TargetMachine` object emission; link via `clang` with `runtime/core.c`; `--emit-llvm`, `-S`, `-c`, `-o`
+- [ ] `verifyModule` in debug builds
+- [ ] Panics: `panic(msg)`, `assert`, division by zero → message + `file:line`, exit code 101 (full stack traces with `-g` in §24)
+- [ ] Temporary C print helpers for scalars *(removed in §19)*
+- [ ] Tests: `--emit-llvm` FileCheck; run tests (factorial, fib, shifts, short-circuit side effects, match, `swap(ref x, ref y)`)
+
+## §7. Codegen II: heap objects (no freeing yet)
+- [ ] Object header `{rc, gc_prev, gc_next, typeinfo*, flags}`; `typeinfo` (size, ref-field offsets, vtable); flags `ARENA`, `SHARED`, `FROZEN`, `IMMORTAL` reserved
+- [ ] `thread_local` allocator/GC/arena state in `runtime/core.c`
+- [ ] Strings: literals, `+`, `==`/`<`, `len`, `str()` conversions, `print`
+- [ ] Lists with **type-specialised codegen**: layout `{hdr, len, cap, T* data}`; index/store compiled inline per element type (bounds check + one load/store), with no generic `elem_size`/`memcpy` paths; `typeinfo` records whether elements are references
+- [ ] List ops: literals, index (bounds-checked, negative), `a[i] = v`, slices (copy), `len`/`append`/`pop`, `print`
+- [ ] Views: `view[T]` = `{list*, start, len}`; `x{a:b}`; indexing checked against the view and the list's current length; `view[T]` params accept lists; `copy(view)`; for-in over views
+- [ ] for-in over lists; `range` lowered to a counting loop
+- [ ] `ref` to fields and list elements: write-back (load into a temporary slot, pass its address, store back after the call)
+- [ ] `input`, `int()`/`float()` conversions
+- [ ] `emitRetain`/`emitRelease` hooks (no-ops for now)
+- [ ] Milestone: `adr-test/test.adr` and `adr-test/sort.adr` run correctly
+- [ ] Tests: run tests for strings, lists, slices, views (write-through, view of view, list shrinks under a view → panic), out-of-bounds panic, `pop` on empty panic, both adr-test programs
+
+## §8. Reference counting
+- [ ] `rt_retain`/`rt_release` with inlinable non-atomic fast path + `SHARED` atomic branch
+- [ ] Cleanup stack: scope exit, `return`, `break`/`continue`, overwrite
+- [ ] Ownership conventions: +1 new/returned values, borrowed params, retain on store (var/list/field/global)
+- [ ] Recursive release via `typeinfo`
+- [ ] Views hold a counted reference to their list
+- [ ] Assignment through a `ref` to a heap-typed slot: retain the new value, release the old one
+- [ ] `--rc-stats`
+- [ ] Deep copy in the runtime (`rt_deep_copy` via `typeinfo`, with a memo table that preserves sharing and cycles); `copy` params and `copy(x)` hand the object over instead of copying when the argument is unique (temporary or last use)
+- [ ] `final` initialisation: freeze in place when the object is uniquely referenced (rc == 1, or last use), otherwise deep-copy then freeze; sets `FROZEN` recursively
+- [ ] Tests: `allocs == frees` across loops, early returns, nested lists, reassignment; `final x = y` copies only when `y` is still used; `copy` params copy only when the argument is still used; deep copy preserves sharing (two slots → one copied object) and nested lists; full suite under `--sanitize=address`
+
+## §9. Benchmarks & `@perftime`
+- [ ] `@perftime` on functions and `with perftime("label"):` blocks: high-resolution clock at entry/exit (also on early return and error paths, through the cleanup stack); per-thread accumulators merged at exit; table printed to stderr
+- [ ] `--no-perftime` compiles them out
+- [ ] `bench/`: Alder + C++ + Python versions of n-body, binary trees, spectral norm, merge sort, string building (threaded counter added in §22); `make bench` builds C++ with `-O2`, Alder with `-O2`, and prints a ratio table
+- [ ] Record a baseline table in `bench/RESULTS.md`; re-run at the end of each later section and note regressions in this file
+- [ ] Tests: `@perftime` run test (table rows and call counts via FileCheck, timings matched loosely); `--no-perftime` emits no clock calls (`--emit-llvm`)
+
+## §10. Classes & interfaces
+- [ ] Sema: hierarchy, inherited members, override signature checks, interface conformance checks
+- [ ] Definite assignment of fields in `__init__`; defaults; `super()` calls
+- [ ] `static` fields (globals) and `static fn`
+- [ ] Implicit upcasts to base class and interfaces
+- [ ] Layout `{hdr, base fields…, own fields…}`; vtables; devirtualization when possible
+- [ ] Interface values as fat pointers `{obj*, itable*}`; per-(class, interface) itables
+- [ ] Dunders: `__init__`, `__copy__`, `__str__`, `__eq__` (default identity), comparisons, arithmetic, `__getitem__`/`__setitem__`, `__len__`
+- [ ] Tests: errors (missing interface method, bad override, unassigned field, unknown member, `super` without base); run tests (virtual + interface dispatch, `__str__` in print, operator dunders, `__eq__`, static counters, `list[Shape]`); `--rc-stats` balanced
+
+## §11. Optionals & `match` on optionals
+- [ ] `T?` types: nullable pointer for heap `T`, `{i1, T}` for scalars; `none`
+- [ ] Direct use of `T?` is an error pointing to `match`
+- [ ] `match` with `case none` / `case name`; exhaustiveness
+- [ ] Tests: errors (using `T?` as `T`, non-exhaustive); run tests (linked list, recursive length, `int?`); `--rc-stats` balanced
+
+## §12. Errors
+- [ ] Std-side `Error` base class (`message`, `__str__`) defined in the temporary prelude, plus `ValueError`, `IOError` (moves to std in §19)
+- [ ] Sema: `raises` lists (base class covers subclasses); every `raise` / `try` covered by `raises` or an enclosing `except`; unhandled-call error naming the error type; one `try` covers its whole expression; calls inside a covering `try:` block need no prefix
+- [ ] `except` checks: in-order matching, unreachable `except` is an error; multi-type clauses get the nearest common base type
+- [ ] `try?` → `T?` (or `bool` for `void`)
+- [ ] Overrides and interface implementations may raise only a subset of the base's errors
+- [ ] `main` may raise: uncaught error printed, exit code 1
+- [ ] Lowering: raising functions return `{value, Error*}`; a branch after each call; `finally` and object cleanup on the error path through the cleanup stack (§8)
+- [ ] `int(string)` / `float(string)` raise `ValueError`
+- [ ] Tests: errors (unhandled call, raise not in `raises`, unreachable except, override raising more, `try` in non-raising function); run tests (propagation through 3 frames, except subclass matching, `finally` on return/break/error, `try?` both ways, `main` raising → exit 1); `--rc-stats` balanced on error paths
+
+## §13. Structs
+- [ ] Sema: `struct` declarations; fields, methods (`self` read-only), `ref self` methods, interfaces in `{}`; no inheritance; self-containing struct is an error; memberwise constructor when no `__init__`; default `==` field by field
+- [ ] Layout: LLVM struct type stored inline in locals, fields, lists and optionals; copy on assignment (retaining heap fields)
+- [ ] Large structs passed by hidden pointer when the callee doesn't modify them
+- [ ] `pts[i].x = …` in place; `for ref p in pts`
+- [ ] Struct → interface value: box into a heap object (documented cost)
+- [ ] Spawn arguments: struct values copied
+- [ ] Tests: errors (modifying `self` without `ref self`, recursive struct, inheritance attempt); run tests (copy semantics, list of structs in place, `for ref`, interfaces, `==`); `--emit-llvm` shows `list[Vec3]` as one contiguous array and no heap allocation for local structs
+
+## §14. Generics
+- [ ] Sema: type parameters with interface constraints (`T: A + B`); `Self` in interfaces; generic bodies type-checked once against their constraints
+- [ ] Inference of type arguments at calls and constructions; explicit `f[int](…)` / `Stack[int]()`
+- [ ] Built-in types implement std constraint interfaces (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Number`); temporary prelude definitions until §19
+- [ ] Monomorphisation: one instantiation per distinct type-argument list, cached; name mangling; recursion guard
+- [ ] Generic classes, structs, methods and interfaces
+- [ ] Tests: errors (using an operation not in the constraints, constraint not satisfied, can't infer `T`); run tests (`max` on int/float/string, `Stack[T]`, `Pair[A, B]`, generic method, nested generics); `--emit-llvm` shows separate specialised functions with no dynamic calls
+
+## §15. Cycle collector
+- [ ] Acyclic-type inference: a class whose reference fields' types can't reach the class again is never tracked
+- [ ] Track the remaining container objects in a per-thread GC list
+- [ ] Trial deletion via `typeinfo` traversal; free unreachable cycles
+- [ ] Automatic trigger (every N container allocations) + `gc_collect()`
+- [ ] Tests: GoogleTest graph tests on `runtime/core.c`; run tests (2-node, N-node, self-loop, cycles through lists) balanced under `--rc-stats`; ASan stress test
+
+## §16. Constants & compile-time evaluation
+- [ ] Compile-time interpreter over the typed AST: ints, floats, bools, strings, lists, classes, optionals, `match`, loops, calls, builtin intrinsics; step limit (default 10M) with a clear error
+- [ ] Purity analysis (bottom-up over the call graph): I/O, threads, `unsafe`/`extern`, non-`const` global reads; error with a "calls X (line N)" note chain
+- [ ] `@pure`: checked at the definition
+- [ ] Materialise `const` heap values as LLVM read-only globals with `IMMORTAL` headers (RC operations skip them)
+- [ ] `const` in type positions (`int{BITS}`) and `match` patterns
+- [ ] `if` on a `const` condition: unused branch still type-checked, then dropped
+- [ ] `-D NAME=value`: parse the value by the const's type; error on unknown name or type mismatch
+- [ ] Tests: `const` lookup tables built by functions (`--emit-llvm` shows a constant global, no calls); error tests (impure call with note chain, `@pure` violation, step limit, bad `-D`); run tests for `-D` overrides and folded `if DEBUG`
+
+## §17. Sized numeric types
+- [ ] `int{N}`, `uint{N}`, `float{N}` in sema + codegen
+- [ ] Explicit conversions (sext/zext/trunc, fpext/fptrunc, int↔float)
+- [ ] Unsigned div/compare/shift
+- [ ] Overflow: trap at `-O0`, wrap at `-O1+`
+- [ ] Works in fields, lists, optionals
+- [ ] Tests: mixed-size errors; wraparound; unsigned compare; float32 precision; overflow trap
+
+## §18. `extern fn`, `unsafe`, `ptr[T]`, `defer`
+- [ ] `extern fn` → C-ABI declarations
+- [ ] `ptr[T]`: deref/index, arithmetic, null; gated to std + `unsafe`
+- [ ] `with buf = alloc[T](n):` scoped allocation
+- [ ] Linear ownership check (Live/Freed/Moved on every CFG path): leak, double free, use after free, use after move
+- [ ] `defer`
+- [ ] Non-escape analysis for borrowed pointers (reused by §20)
+- [ ] Debug-build generation checks on deref
+- [ ] Tests: one error test per ownership violation; run tests calling `strlen`, `memcpy`
+
+## §19. Std in Alder
+- [ ] `std/prelude.adr`, `list.adr`, `string.adr`, `math.adr` implementing all builtins; `list[T]`, `view[T]` as generic std types (§14); `Equatable`/`Comparable`/`Hashable`/`Printable`/`Number` interfaces implemented by built-in types; `Error` hierarchy; `StringBuilder`, `join`
+- [ ] Build `std.bc` with `alderc --emit-bc`; embed into the compiler
+- [ ] Link with `llvm::Linker`; internalize + inline
+- [ ] Lower intrinsics to std functions / dunders
+- [ ] Delete the temporary prelude table (§4) and C print helpers (§6); slim `runtime/core.c`
+- [ ] Tests: full suite unchanged; `-O2` IR shows std inlined
+
+## §20. `region:` arena blocks
+- [ ] Runtime arena stack; `ARENA` flag; RC skipped for arena objects; bulk free at exit
+- [ ] Escape check: return, outer var/container/field, static field
+- [ ] Per-function escape summaries (bottom-up; conservative for recursion and virtual calls)
+- [ ] `copy(x)` and `copy` params as the way out of a region (copy made in normal memory)
+- [ ] Tests: one error test per escape route; hot-loop run test with ~0 RC frees and no leaks
+
+## §21. `@nogc` functions
+- [ ] Check: no managed allocation outside `region:`; only `@nogc` callees; no `spawn`
+- [ ] Codegen emits no RC operations
+- [ ] Tests: error tests; `--emit-llvm` shows no RC calls
+
+## §22. Threads
+- [ ] Sema: `with threads:`, `spawn` / `spawn daemon` (functions and methods), `thread[T]` with `.join()` / `.done`, `with x:` / `with a, b:`
+- [ ] Errors: region value passed to a non-`copy` `spawn` param; `spawn` in `@nogc`
+- [ ] `copy` params on spawned functions: the thread gets a private copy, which is not marked `SHARED` (no locks)
+- [ ] Thread groups in the cleanup stack (joined on every exit path); program group joined after `main`; daemons stopped at exit
+- [ ] `spawn` lowering: closure record + `rt_mark_shared` deep walk + `rt_spawn`
+- [ ] Per-statement lock sets (calls evaluated first; address-ordered; reentrant); `with x:` block locks
+- [ ] Runtime: pthreads, lazy per-object locks, atomic RC on `SHARED`, per-thread GC
+- [ ] `FROZEN`/`IMMORTAL` objects: no locks, and the deep-mark walk stops at them (frozen objects get atomic RC only)
+- [ ] Raising spawned functions: `join()` has the function's `raises`; error if a raising thread's handle is never joined; error on `spawn daemon` of a raising function; a panic in any thread stops the program
+- [ ] `std/thread.adr`: `channel[T]` (send/recv/close, iterable)
+- [ ] Tests: exact N×M counters (list, field, static); `with x:` check-then-act; early return still joins; background vs daemon exit behaviour; error re-raise; `spawn obj.method()`; no lock calls in non-spawning code or on `final`/`const` reads; `join()` semantics; error tests; full thread suite under `--sanitize=thread`
+
+## §23. Performance passes & attributes
+- [ ] Escape analysis → stack allocation of non-escaping class instances and lists (reuses the §18/§20 escape analysis)
+- [ ] RC optimiser: hand over (no count) on last use; remove matching retain/release pairs; borrowed loop variables
+- [ ] Whole-program devirtualisation: methods without overrides are called directly; class-hierarchy analysis for interface calls with one implementer
+- [ ] Bounds-check elimination for provably in-range indexes (`for i in range(len(xs))`)
+- [ ] Fast per-thread size-class allocator in `runtime/core.c`
+- [ ] Attributes: `@inline`, `@noinline`, `@cold` (LLVM function attributes), `@unchecked` (no bounds/overflow checks), `@fastmath` (fast-math flags)
+- [ ] Tests: `--emit-llvm` checks for each optimisation and attribute; `--rc-stats` shows fewer allocations for non-escaping objects; `bench/` compared with the §9 baseline (target ≤ ~1.5× C++)
+
+## §24. Optimization, debug info, cleanup
+- [ ] `-O0..3` via `PassBuilder`
+- [ ] `-g` with `DIBuilder` (lines, locals, class types)
+- [ ] Port remaining legacy behaviours; delete `legacy/`
+- [ ] Update `README.md`, `Alder.md`, VS Code grammar (`alder-vscode/syntaxes/alder.tmLanguage.json`)
+- [ ] Tests: full suite identical at `-O0` and `-O2`
