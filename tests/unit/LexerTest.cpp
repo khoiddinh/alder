@@ -43,25 +43,24 @@ TEST(Lexer, EmptyFileIsJustEof) {
 TEST(Lexer, IdentifiersAndKeywords) {
     SourceManager sm;
     auto r = lex(sm, "fn main _x x1 final const struct finally raises none");
-    EXPECT_EQ(r.kinds(), (std::vector<K>{K::KwFn, K::Identifier, K::Identifier, K::Identifier, K::KwFinal,
-                                         K::KwConst, K::KwStruct, K::KwFinally, K::KwRaises, K::KwNone,
-                                         K::Newline, K::Eof}));
+    EXPECT_EQ(r.kinds(), (std::vector<K>{K::KwFn, K::Identifier, K::Identifier, K::Identifier, K::KwFinal, K::KwConst,
+                                         K::KwStruct, K::KwFinally, K::KwRaises, K::KwNone, K::Newline, K::Eof}));
     EXPECT_EQ(r.tokens[1].text, "main");
     EXPECT_FALSE(r.hasErrors());
 }
 
 TEST(Lexer, EveryKeywordRoundTrips) {
-    for (const char* kw : {"and", "as", "assert", "break", "case", "class", "const", "continue", "copy",
-                           "daemon", "defer", "elif", "else", "except", "extern", "false", "final",
-                           "finally", "fn", "for", "if", "in", "interface", "match", "none", "not", "or",
-                           "pass", "raise", "raises", "ref", "region", "return", "spawn", "static", "struct",
-                           "true", "try", "unsafe", "while", "with"}) {
+    for (const char* kw : {"and",    "as",    "assert", "break", "case",      "class",  "const", "continue", "copy",
+                           "daemon", "defer", "elif",   "else",  "except",    "extern", "false", "final",    "finally",
+                           "fn",     "for",   "if",     "in",    "interface", "match",  "none",  "not",      "or",
+                           "pass",   "raise", "raises", "ref",   "region",    "return", "spawn", "static",   "struct",
+                           "true",   "try",   "unsafe", "while", "with"}) {
         auto kind = keywordKind(kw);
         ASSERT_TRUE(kind.has_value()) << kw;
         EXPECT_TRUE(isKeyword(*kind));
         EXPECT_EQ(tokenKindName(*kind), std::string("kw_") + kw);
     }
-    EXPECT_FALSE(keywordKind("def").has_value()); // macros were removed
+    EXPECT_FALSE(keywordKind("def").has_value());  // macros were removed
     EXPECT_FALSE(keywordKind("self").has_value()); // self/super are ordinary identifiers
     EXPECT_FALSE(keywordKind("int").has_value());  // type names are identifiers
 }
@@ -72,18 +71,16 @@ TEST(Lexer, OperatorsAreGreedy) {
     std::vector<K> ops;
     for (const Token& t : r.tokens)
         if (t.kind != K::Identifier && t.kind != K::Newline && t.kind != K::Eof) ops.push_back(t.kind);
-    EXPECT_EQ(ops, (std::vector<K>{K::LogicalShiftRight, K::ShiftRight, K::Greater, K::GreaterEqual,
-                                   K::ShiftLeft, K::LessEqual, K::Less, K::EqualEqual, K::NotEqual, K::Assign,
-                                   K::Arrow}));
+    EXPECT_EQ(ops, (std::vector<K>{K::LogicalShiftRight, K::ShiftRight, K::Greater, K::GreaterEqual, K::ShiftLeft,
+                                   K::LessEqual, K::Less, K::EqualEqual, K::NotEqual, K::Assign, K::Arrow}));
 }
 
 TEST(Lexer, Punctuation) {
     SourceManager sm;
     auto r = lex(sm, "( ) [ ] { } , : . ? @ + - * /");
     EXPECT_EQ(r.kinds(),
-              (std::vector<K>{K::LParen, K::RParen, K::LBracket, K::RBracket, K::LBrace, K::RBrace, K::Comma,
-                              K::Colon, K::Dot, K::Question, K::At, K::Plus, K::Minus, K::Star, K::Slash,
-                              K::Newline, K::Eof}));
+              (std::vector<K>{K::LParen, K::RParen, K::LBracket, K::RBracket, K::LBrace, K::RBrace, K::Comma, K::Colon,
+                              K::Dot, K::Question, K::At, K::Plus, K::Minus, K::Star, K::Slash, K::Newline, K::Eof}));
 }
 
 TEST(Lexer, SpansAndText) {
@@ -122,8 +119,7 @@ TEST(Lexer, NumberLiterals) {
 
 TEST(Lexer, DotAfterIntegerIsMemberAccessNotAFloat) {
     SourceManager sm;
-    EXPECT_EQ(lex(sm, "1.bits").kinds(),
-              (std::vector<K>{K::IntLiteral, K::Dot, K::Identifier, K::Newline, K::Eof}));
+    EXPECT_EQ(lex(sm, "1.bits").kinds(), (std::vector<K>{K::IntLiteral, K::Dot, K::Identifier, K::Newline, K::Eof}));
     // Slices and views keep working: nums[1:3], nums{1:}
     EXPECT_EQ(lex(sm, "n{1:}").kinds(),
               (std::vector<K>{K::Identifier, K::LBrace, K::IntLiteral, K::Colon, K::RBrace, K::Newline, K::Eof}));
@@ -155,8 +151,8 @@ TEST(Lexer, StringErrors) {
         ASSERT_EQ(r.diagnostics.size(), 1u);
         EXPECT_EQ(r.diagnostics[0].message, "unterminated string literal");
         // Lexing continues on the next line.
-        EXPECT_EQ(r.kinds(), (std::vector<K>{K::Identifier, K::Assign, K::Error, K::Newline, K::Identifier,
-                                             K::Assign, K::IntLiteral, K::Newline, K::Eof}));
+        EXPECT_EQ(r.kinds(), (std::vector<K>{K::Identifier, K::Assign, K::Error, K::Newline, K::Identifier, K::Assign,
+                                             K::IntLiteral, K::Newline, K::Eof}));
     }
     {
         SourceManager sm;
@@ -207,10 +203,10 @@ TEST(Lexer, WindowsLineEndings) {
 TEST(Lexer, NewlinesInsideBracketsAreIgnored) {
     SourceManager sm;
     auto r = lex(sm, "x = add(1,\n        2)\nnums = [\n  1,\n  2,\n]\n");
-    EXPECT_EQ(r.kinds(), (std::vector<K>{K::Identifier, K::Assign, K::Identifier, K::LParen, K::IntLiteral,
-                                         K::Comma, K::IntLiteral, K::RParen, K::Newline, K::Identifier,
-                                         K::Assign, K::LBracket, K::IntLiteral, K::Comma, K::IntLiteral,
-                                         K::Comma, K::RBracket, K::Newline, K::Eof}));
+    EXPECT_EQ(r.kinds(),
+              (std::vector<K>{K::Identifier, K::Assign, K::Identifier, K::LParen, K::IntLiteral, K::Comma,
+                              K::IntLiteral, K::RParen, K::Newline, K::Identifier, K::Assign, K::LBracket,
+                              K::IntLiteral, K::Comma, K::IntLiteral, K::Comma, K::RBracket, K::Newline, K::Eof}));
     EXPECT_FALSE(r.hasErrors());
 }
 
@@ -220,10 +216,10 @@ TEST(Lexer, IndentAndDedent) {
     SourceManager sm;
     auto r = lex(sm, "fn f() -> int:\n    if x:\n        return 1\n    return 0\n");
     EXPECT_EQ(r.kinds(),
-              (std::vector<K>{K::KwFn, K::Identifier, K::LParen, K::RParen, K::Arrow, K::Identifier, K::Colon,
-                              K::Newline, K::Indent, K::KwIf, K::Identifier, K::Colon, K::Newline, K::Indent,
-                              K::KwReturn, K::IntLiteral, K::Newline, K::Dedent, K::KwReturn, K::IntLiteral,
-                              K::Newline, K::Dedent, K::Eof}));
+              (std::vector<K>{K::KwFn,     K::Identifier, K::LParen,   K::RParen,     K::Arrow,      K::Identifier,
+                              K::Colon,    K::Newline,    K::Indent,   K::KwIf,       K::Identifier, K::Colon,
+                              K::Newline,  K::Indent,     K::KwReturn, K::IntLiteral, K::Newline,    K::Dedent,
+                              K::KwReturn, K::IntLiteral, K::Newline,  K::Dedent,     K::Eof}));
     EXPECT_FALSE(r.hasErrors());
 }
 
@@ -231,19 +227,19 @@ TEST(Lexer, SeveralDedentsAtOnceAndAtEof) {
     SourceManager sm;
     auto r = lex(sm, "a:\n  b:\n    c:\n      d\ne\n  f:\n    g");
     EXPECT_EQ(r.kinds(),
-              (std::vector<K>{K::Identifier, K::Colon, K::Newline, K::Indent, K::Identifier, K::Colon,
-                              K::Newline, K::Indent, K::Identifier, K::Colon, K::Newline, K::Indent,
-                              K::Identifier, K::Newline, K::Dedent, K::Dedent, K::Dedent, K::Identifier,
-                              K::Newline, K::Indent, K::Identifier, K::Colon, K::Newline, K::Indent,
-                              K::Identifier, K::Newline, K::Dedent, K::Dedent, K::Eof}));
+              (std::vector<K>{K::Identifier, K::Colon,   K::Newline,    K::Indent, K::Identifier, K::Colon,
+                              K::Newline,    K::Indent,  K::Identifier, K::Colon,  K::Newline,    K::Indent,
+                              K::Identifier, K::Newline, K::Dedent,     K::Dedent, K::Dedent,     K::Identifier,
+                              K::Newline,    K::Indent,  K::Identifier, K::Colon,  K::Newline,    K::Indent,
+                              K::Identifier, K::Newline, K::Dedent,     K::Dedent, K::Eof}));
 }
 
 TEST(Lexer, BlankAndCommentLinesDontAffectIndentation) {
     SourceManager sm;
     auto r = lex(sm, "if a:\n    b\n\n  # odd comment indent\n\t\n    c\nd\n");
-    EXPECT_EQ(r.kinds(), (std::vector<K>{K::KwIf, K::Identifier, K::Colon, K::Newline, K::Indent, K::Identifier,
-                                         K::Newline, K::Identifier, K::Newline, K::Dedent, K::Identifier,
-                                         K::Newline, K::Eof}));
+    EXPECT_EQ(r.kinds(),
+              (std::vector<K>{K::KwIf, K::Identifier, K::Colon, K::Newline, K::Indent, K::Identifier, K::Newline,
+                              K::Identifier, K::Newline, K::Dedent, K::Identifier, K::Newline, K::Eof}));
     EXPECT_FALSE(r.hasErrors());
 }
 
@@ -278,15 +274,26 @@ TEST(Lexer, DedentToAnUnknownLevel) {
     EXPECT_EQ(r.diagnostics[0].message, "this line's indentation doesn't match any enclosing block");
     // Recovery: one DEDENT closes the `if` block, the misaligned lines need no extra INDENT/DEDENT.
     EXPECT_EQ(r.kinds(), (std::vector<K>{K::KwIf, K::Identifier, K::Colon, K::Newline, K::Indent, K::Identifier,
-                                         K::Newline, K::Dedent, K::Identifier, K::Newline, K::Identifier,
-                                         K::Newline, K::Identifier, K::Newline, K::Eof}));
+                                         K::Newline, K::Dedent, K::Identifier, K::Newline, K::Identifier, K::Newline,
+                                         K::Identifier, K::Newline, K::Eof}));
 }
 
 TEST(Lexer, BracketsDontLeakIntoIndentation) {
     SourceManager sm;
     auto r = lex(sm, "if a:\n    x = [1,\n2]\n    y\n");
     EXPECT_EQ(r.kinds(), (std::vector<K>{K::KwIf, K::Identifier, K::Colon, K::Newline, K::Indent, K::Identifier,
-                                         K::Assign, K::LBracket, K::IntLiteral, K::Comma, K::IntLiteral,
-                                         K::RBracket, K::Newline, K::Identifier, K::Newline, K::Dedent, K::Eof}));
+                                         K::Assign, K::LBracket, K::IntLiteral, K::Comma, K::IntLiteral, K::RBracket,
+                                         K::Newline, K::Identifier, K::Newline, K::Dedent, K::Eof}));
+    EXPECT_FALSE(r.hasErrors());
+}
+
+TEST(Lexer, CompoundAssignmentOperators) {
+    SourceManager sm;
+    auto r = lex(sm, "a += b -= c *= d /= e <<= f >>= g >>>= h -> i");
+    std::vector<K> ops;
+    for (const Token& t : r.tokens)
+        if (t.kind != K::Identifier && t.kind != K::Newline && t.kind != K::Eof) ops.push_back(t.kind);
+    EXPECT_EQ(ops, (std::vector<K>{K::PlusAssign, K::MinusAssign, K::StarAssign, K::SlashAssign, K::ShiftLeftAssign,
+                                   K::ShiftRightAssign, K::LogicalShiftRightAssign, K::Arrow}));
     EXPECT_FALSE(r.hasErrors());
 }

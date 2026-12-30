@@ -1,0 +1,27 @@
+# Recursive and iterative functions, and `main`'s return value as the exit code.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t | %FileCheck %s
+
+fn factorial(n: int) -> int:
+    if n <= 1:
+        return 1
+    return n * factorial(n - 1)
+
+fn fib(n: int) -> int:
+    a = 0
+    b = 1
+    for _ in range(n):
+        next = a + b
+        a = b
+        b = next
+    return a
+
+fn main() -> int:
+    print(factorial(20))
+    print(fib(90))
+    return 7
+
+# CHECK:      2432902008176640000
+# CHECK-NEXT: 2880067194370816120
+# CHECK-NEXT: exit code: 7

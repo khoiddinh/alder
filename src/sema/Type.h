@@ -11,19 +11,19 @@ namespace alder {
 struct Symbol;
 
 enum class TypeKind {
-    Int,       // int{bits}, uint{bits}
-    Float,     // float{32|64}
+    Int,   // int{bits}, uint{bits}
+    Float, // float{32|64}
     Bool,
     String,
     Void,
-    None,      // the type of the `none` literal before it meets an optional
-    List,      // list[T]
-    View,      // view[T]
-    Ptr,       // ptr[T]
-    Thread,    // thread[T]
-    Channel,   // channel[T]
-    Optional,  // T?
-    Class,     // a class or struct (see Symbol::kind)
+    None,     // the type of the `none` literal before it meets an optional
+    List,     // list[T]
+    View,     // view[T]
+    Ptr,      // ptr[T]
+    Thread,   // thread[T]
+    Channel,  // channel[T]
+    Optional, // T?
+    Class,    // a class or struct (see Symbol::kind)
     Interface,
     TypeParam, // T inside a generic declaration
     Range,     // what range(...) returns; only usable in `for`
@@ -35,10 +35,10 @@ enum class TypeKind {
 class Type {
 public:
     TypeKind kind;
-    unsigned bits = 0;            // Int, Float
-    bool isSigned = true;         // Int
-    const Type* elem = nullptr;   // List, View, Ptr, Thread, Channel, Optional
-    Symbol* decl = nullptr;       // Class, Interface, TypeParam
+    unsigned bits = 0;          // Int, Float
+    bool isSigned = true;       // Int
+    const Type* elem = nullptr; // List, View, Ptr, Thread, Channel, Optional
+    Symbol* decl = nullptr;     // Class, Interface, TypeParam
 
     bool is(TypeKind k) const { return kind == k; }
     bool isInteger() const { return kind == TypeKind::Int; }
@@ -54,9 +54,12 @@ public:
 
     std::string str() const;
 
-private:
-    friend class TypeContext;
-    explicit Type(TypeKind kind) : kind(kind) {}
+    /// Only TypeContext can make a Key, so only it can create types (which keeps them interned).
+    class Key {
+        friend class TypeContext;
+        Key() = default;
+    };
+    Type(Key, TypeKind kind) : kind(kind) {}
 };
 
 class TypeContext {
@@ -83,7 +86,7 @@ public:
     const Type* named(TypeKind kind, Symbol* decl); // Class, Interface, TypeParam
 
 private:
-    const Type* make(TypeKind kind);
+    Type* create(TypeKind kind); // a new, not yet interned type
     const Type* wrap(TypeKind kind, const Type* elem);
 
     std::vector<std::unique_ptr<Type>> owned_;

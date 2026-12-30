@@ -16,12 +16,18 @@ namespace alder {
 
 namespace {
 
+/// An integer literal, possibly negated: `5`, `-0xFF`.
+bool isIntegerLiteral(const Expr* e) {
+    if (auto* un = dyn_cast<UnaryExpr>(e)) return un->op == UnaryOp::Neg && isa<IntLiteralExpr>(un->operand);
+    return isa<IntLiteralExpr>(e);
+}
+
 std::string quoted(const std::string& s) { return "`" + s + "`"; }
 std::string quoted(const Type* t) { return "`" + t->str() + "`"; }
 
 bool isComparison(BinaryOp op) {
-    return op == BinaryOp::Eq || op == BinaryOp::Ne || op == BinaryOp::Lt || op == BinaryOp::Le ||
-           op == BinaryOp::Gt || op == BinaryOp::Ge;
+    return op == BinaryOp::Eq || op == BinaryOp::Ne || op == BinaryOp::Lt || op == BinaryOp::Le || op == BinaryOp::Gt ||
+           op == BinaryOp::Ge;
 }
 
 const char* opSpelling(BinaryOp op) {
@@ -165,18 +171,24 @@ std::optional<std::string> TypeChecker::readOnlyReason(Expr* expr) const {
         }
     }
     Symbol* sym = nullptr;
-    if (auto* name = dyn_cast<NameExpr>(e)) sym = name->symbol;
-    else if (auto* m = dyn_cast<MemberExpr>(e)) sym = m->staticMember;
+    if (auto* name = dyn_cast<NameExpr>(e))
+        sym = name->symbol;
+    else if (auto* m = dyn_cast<MemberExpr>(e))
+        sym = m->staticMember;
     if (!sym || !sym->readOnly) return std::nullopt;
 
     std::string desc;
     if (sym->kind == SymbolKind::Param && sym->name == "self")
         desc = sym->paramMode == ParamMode::Final ? "is read-only in this method (it takes `final self`)"
                                                   : "is read-only in struct methods";
-    else if (sym->storage == Storage::Const) desc = "is a constant";
-    else if (sym->storage == Storage::Final) desc = "is final";
-    else if (sym->kind == SymbolKind::Param && sym->paramMode == ParamMode::Final) desc = "is a `final` parameter";
-    else desc = "refers to a final value";
+    else if (sym->storage == Storage::Const)
+        desc = "is a constant";
+    else if (sym->storage == Storage::Final)
+        desc = "is final";
+    else if (sym->kind == SymbolKind::Param && sym->paramMode == ParamMode::Final)
+        desc = "is a `final` parameter";
+    else
+        desc = "refers to a final value";
     std::string n = quoted(sym->name);
     if (e == expr) return n + " " + desc;
     return quoted(std::string(sources_.text(expr->span))) + " is part of " + n + ", which " + desc;
@@ -189,8 +201,8 @@ std::optional<std::string> TypeChecker::readOnlyHelp(Expr* expr) const {
         return sym->paramMode == ParamMode::Final ? "change `final self` to `self` if this method needs to modify it"
                                                   : "write `ref self` to let this struct method modify `self`";
     if (sym->kind == SymbolKind::Param && sym->paramMode == ParamMode::Final)
-        return "remove `final` from the parameter if the function needs to modify it, or work on `copy(" +
-               sym->name + ")`";
+        return "remove `final` from the parameter if the function needs to modify it, or work on `copy(" + sym->name +
+               ")`";
     if (sym->storage == Storage::Var) return "work on `copy(...)` of it instead";
     return std::nullopt;
 }
@@ -201,8 +213,7 @@ void TypeChecker::requireModifiable(Expr* expr, const std::string& action, Sourc
     auto d = diags_.error(at, *reason + ", so it can't be " + action);
     if (auto help = readOnlyHelp(expr)) d.help(*help);
     Symbol* sym = rootSymbol(expr);
-    if (sym && sym->storage == Storage::Var && !(sym->kind == SymbolKind::Param))
-        noteDeclaredHere(d, sym);
+    if (sym && sym->storage == Storage::Var && !(sym->kind == SymbolKind::Param)) noteDeclaredHere(d, sym);
 }
 
 /// A read-only heap value flowing somewhere it could be modified from.
@@ -220,9 +231,12 @@ std::optional<__int128> TypeChecker::intLiteralValue(const IntLiteralExpr* lit) 
     size_t start = 0;
     if (digits.size() > 2 && digits[0] == '0') {
         char p = static_cast<char>(digits[1] | 0x20);
-        if (p == 'x') radix = 16;
-        else if (p == 'b') radix = 2;
-        else if (p == 'o') radix = 8;
+        if (p == 'x')
+            radix = 16;
+        else if (p == 'b')
+            radix = 2;
+        else if (p == 'o')
+            radix = 8;
         if (radix != 10) start = 2;
     }
     unsigned __int128 v = 0;
@@ -338,12 +352,14 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
         if (!a) return std::nullopt;
         std::optional<ConstValue> b = evalConst(bin->rhs, report);
         if (!b) return std::nullopt;
-        auto toFloat = [](ConstValue& v) {
-            v.f = static_cast<double>(v.i);
-            v.kind = K::Float;
+        auto asFloat = [](const ConstValue& v) {
+            ConstValue out = v;
+            out.f = static_cast<double>(v.i);
+            out.kind = K::Float;
+            return out;
         };
-        if (a->kind == K::Int && b->kind == K::Float) toFloat(*a);
-        if (a->kind == K::Float && b->kind == K::Int) toFloat(*b);
+        if (a->kind == K::Int && b->kind == K::Float) a = asFloat(*a);
+        if (a->kind == K::Float && b->kind == K::Int) b = asFloat(*b);
         if (a->kind != b->kind) return std::nullopt;
         if (isComparison(bin->op)) {
             int c;
@@ -351,7 +367,10 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
             case K::Int: c = a->i < b->i ? -1 : a->i > b->i; break;
             case K::Float: c = a->f < b->f ? -1 : a->f > b->f; break;
             case K::Bool: c = static_cast<int>(a->b) - static_cast<int>(b->b); break;
-            case K::String: c = a->s.compare(b->s); c = c < 0 ? -1 : c > 0; break;
+            case K::String:
+                c = a->s.compare(b->s);
+                c = c < 0 ? -1 : c > 0;
+                break;
             default: return std::nullopt;
             }
             bool r = false;
@@ -478,8 +497,9 @@ const Type* TypeChecker::checkExpr(Expr* expr, const Type* expected, const std::
     if (isa<NoneLiteralExpr>(expr)) {
         if (expected->is(TypeKind::Optional)) return expr->type = expected;
         synth(expr);
-        diags_.error(expr->span, (context.empty() ? std::string("this") : context) + " should be " +
-                                     quoted(expected) + ", which can't be `none`")
+        diags_
+            .error(expr->span, (context.empty() ? std::string("this") : context) + " should be " + quoted(expected) +
+                                   ", which can't be `none`")
             .help("only optional types like `" + expected->str() + "?` can hold `none`");
         return expr->type = types_.errorType();
     }
@@ -685,7 +705,9 @@ const Type* TypeChecker::synthMember(MemberExpr* member) {
     if (base->isError()) return base;
 
     if (base->is(TypeKind::Optional)) {
-        diags_.error(member->base->span, "this might be `none`, so `." + member->member + "` can't be used on it directly")
+        diags_
+            .error(member->base->span,
+                   "this might be `none`, so `." + member->member + "` can't be used on it directly")
             .help("use `match` to get the value: `case none:` … `case x: x." + member->member + "`");
         return types_.errorType();
     }
@@ -756,19 +778,25 @@ const Type* TypeChecker::synthIndex(IndexExpr* index) {
     }
     if (base->is(TypeKind::Class)) {
         if (const Signature* get = dunder(base, "__getitem__")) {
-            if (get->params.size() == 1) checkExpr(i, get->params[0], "the index");
-            else synth(i);
+            if (get->params.size() == 1)
+                checkExpr(i, get->params[0], "the index");
+            else
+                synth(i);
             return get->ret;
         }
     }
     const Type* elem = nullptr;
-    if (base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::Ptr)) elem = base->elem;
-    else if (base->is(TypeKind::String)) elem = types_.stringType();
+    if (base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::Ptr))
+        elem = base->elem;
+    else if (base->is(TypeKind::String))
+        elem = types_.stringType();
     if (!elem) {
         synth(i);
         auto d = diags_.error(index->base->span, "can't index into " + quoted(base));
-        if (base->is(TypeKind::Optional)) d.help("this might be `none`; use `match` to get the value out first");
-        else if (base->is(TypeKind::Class)) d.help("define `__getitem__` in " + quoted(base) + " to support `x[i]`");
+        if (base->is(TypeKind::Optional))
+            d.help("this might be `none`; use `match` to get the value out first");
+        else if (base->is(TypeKind::Class))
+            d.help("define `__getitem__` in " + quoted(base) + " to support `x[i]`");
         return types_.errorType();
     }
     const Type* it = isAdaptableLiteral(i) ? checkExpr(i, types_.intType()) : synth(i);
@@ -923,7 +951,8 @@ const Type* TypeChecker::synthBinary(BinaryExpr* bin) {
 
     if (bin->op == BinaryOp::Shl || bin->op == BinaryOp::Shr || bin->op == BinaryOp::LShr) {
         if (lt->isInteger() && rt->isInteger()) return lt;
-        diags_.error(bin->span, "`" + sym + "` needs integers, but this is " + quoted(lt) + " " + sym + " " + quoted(rt));
+        diags_.error(bin->span,
+                     "`" + sym + "` needs integers, but this is " + quoted(lt) + " " + sym + " " + quoted(rt));
         return types_.errorType();
     }
     if (lt->is(TypeKind::Class)) {
@@ -1048,8 +1077,9 @@ const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const s
         for (size_t b = 0; b < n; ++b) {
             if (a == b || (b < a && call->args[b].isRef)) continue;
             if (rootSymbol(call->args[b].value) == root) {
-                diags_.error(call->args[b].value->span,
-                             quoted(root->name) + " is already passed as `ref` in this call, so it can't be passed again")
+                diags_
+                    .error(call->args[b].value->span,
+                           quoted(root->name) + " is already passed as `ref` in this call, so it can't be passed again")
                     .note(call->args[a].value->span, "passed as `ref` here")
                     .help("the function could change it through the `ref` while reading it through the other "
                           "argument; pass a copy instead");
@@ -1109,11 +1139,13 @@ const Type* TypeChecker::synthCall(CallExpr* call) {
             (base->name == "int" || base->name == "uint" || base->name == "float")) {
             if (std::optional<ConstValue> v = evalConst(sized->size, true)) {
                 bool isFloat = base->name == "float";
-                bool ok = v->kind == ConstValue::Kind::Int &&
-                          (isFloat ? (v->i == 32 || v->i == 64) : (v->i == 8 || v->i == 16 || v->i == 32 || v->i == 64));
+                bool ok =
+                    v->kind == ConstValue::Kind::Int &&
+                    (isFloat ? (v->i == 32 || v->i == 64) : (v->i == 8 || v->i == 16 || v->i == 32 || v->i == 64));
                 if (!ok)
                     diags_.error(sized->size->span, quoted(base->name) + " sizes can be " +
-                                                        (isFloat ? "32 or 64" : "8, 16, 32 or 64") + ", not " + v->str());
+                                                        (isFloat ? "32 or 64" : "8, 16, 32 or 64") + ", not " +
+                                                        v->str());
                 else
                     target = isFloat ? types_.floatN(static_cast<unsigned>(v->i))
                                      : types_.intN(static_cast<unsigned>(v->i), base->name == "int");
@@ -1133,7 +1165,7 @@ const Type* TypeChecker::synthCall(CallExpr* call) {
             return target;
         }
         Expr* v = call->args[0].value;
-        const Type* vt = isAdaptableLiteral(v) && !isa<ListLiteralExpr>(v) ? checkExpr(v, target) : synth(v);
+        const Type* vt = isIntegerLiteral(v) && target->isInteger() ? checkExpr(v, target) : synth(v);
         if (!vt->isError() && !vt->isNumeric() && !vt->is(TypeKind::Bool))
             diags_.error(v->span, "can't convert " + quoted(vt) + " to " + quoted(target));
         return target;
@@ -1148,10 +1180,14 @@ const Type* TypeChecker::synthConversion(CallExpr* call, const Type*) {
     auto* name = cast<NameExpr>(call->callee);
     const std::string& n = name->name;
     const Type* target = nullptr;
-    if (n == "int") target = types_.intType();
-    else if (n == "uint") target = types_.intN(64, false);
-    else if (n == "float") target = types_.floatType();
-    else if (n == "bool") target = types_.boolType();
+    if (n == "int")
+        target = types_.intType();
+    else if (n == "uint")
+        target = types_.intN(64, false);
+    else if (n == "float")
+        target = types_.floatType();
+    else if (n == "bool")
+        target = types_.boolType();
     if (n == "list" || n == "view" || n == "ptr" || n == "thread" || n == "channel") {
         for (CallArg& a : call->args) synth(a.value);
         diags_.error(call->span, quoted(n) + " needs a type argument here, like `" + n + "[int](...)`");
@@ -1169,9 +1205,9 @@ const Type* TypeChecker::synthConversion(CallExpr* call, const Type*) {
         return target;
     }
     Expr* v = call->args[0].value;
-    const Type* vt = isAdaptableLiteral(v) && !isa<ListLiteralExpr>(v) && !target->is(TypeKind::Bool)
-                         ? checkExpr(v, target)
-                         : synth(v);
+    // An integer literal takes the target's integer type, so `uint(18446744073709551615)` is in
+    // range; anything else (`int(3.9)`, `float(2)`) is converted from its own type.
+    const Type* vt = isIntegerLiteral(v) && target->isInteger() ? checkExpr(v, target) : synth(v);
     if (vt->isError()) return target;
     if (target->is(TypeKind::Bool)) {
         if (!vt->is(TypeKind::Bool))
@@ -1225,8 +1261,10 @@ const Type* TypeChecker::synthConstruct(CallExpr* call, Symbol* type) {
                 sig.params.push_back(fieldType(m));
                 sig.modes.push_back(ParamMode::Default);
                 sig.names.push_back(m->name);
-                if (fd && fd->init) defaulted = true;
-                else if (!defaulted) sig.minArgs = sig.params.size();
+                if (fd && fd->init)
+                    defaulted = true;
+                else if (!defaulted)
+                    sig.minArgs = sig.params.size();
             }
         }
         it = constructors_.emplace(type, std::move(sig)).first;
@@ -1289,7 +1327,8 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
         if (m && m->kind == SymbolKind::Method) {
             auto* fn = cast<FuncDecl>(m->decl);
             if (m->isStatic) {
-                diags_.error(callee->memberSpan, quoted(callee->member) + " is a static method; call it through the type: `" +
+                diags_.error(callee->memberSpan, quoted(callee->member) +
+                                                     " is a static method; call it through the type: `" +
                                                      m->owner->name + "." + callee->member + "(...)`");
             } else {
                 const Signature& sig = signature(fn);
@@ -1303,12 +1342,14 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
                         if (base->isStruct())
                             d.note(fn->nameSpan, quoted(callee->member) + " takes `ref self`");
                         else
-                            d.help("if " + quoted(callee->member) + " doesn't modify the object, declare it with "
+                            d.help("if " + quoted(callee->member) +
+                                   " doesn't modify the object, declare it with "
                                    "`final self`")
                                 .note(fn->nameSpan, quoted(callee->member) + " is declared here");
                     } else if (base->isStruct() && !isPlace(callee->base)) {
-                        diags_.error(callee->span, quoted(callee->member) + " takes `ref self`, so it needs a variable, "
-                                                   "field or element to modify, not a temporary value");
+                        diags_.error(callee->span, quoted(callee->member) +
+                                                       " takes `ref self`, so it needs a variable, "
+                                                       "field or element to modify, not a temporary value");
                     }
                 }
             }
@@ -1332,12 +1373,18 @@ const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* cal
             if (auto* n = dyn_cast<NameExpr>(e); n && n->symbol && n->symbol->isType()) {
                 if (n->symbol->kind == SymbolKind::BuiltinType) {
                     const std::string& s = n->symbol->name;
-                    if (s == "int") t = types_.intType();
-                    else if (s == "uint") t = types_.intN(64, false);
-                    else if (s == "float") t = types_.floatType();
-                    else if (s == "bool") t = types_.boolType();
-                    else if (s == "string") t = types_.stringType();
-                    else diags_.error(e->span, quoted(s) + " needs a type argument here");
+                    if (s == "int")
+                        t = types_.intType();
+                    else if (s == "uint")
+                        t = types_.intN(64, false);
+                    else if (s == "float")
+                        t = types_.floatType();
+                    else if (s == "bool")
+                        t = types_.boolType();
+                    else if (s == "string")
+                        t = types_.stringType();
+                    else
+                        diags_.error(e->span, quoted(s) + " needs a type argument here");
                 } else {
                     t = typeOfSymbol(n->symbol);
                 }
@@ -1348,17 +1395,23 @@ const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* cal
                     const Type* elem = nullptr;
                     if (auto* en = dyn_cast<NameExpr>(inner->indices[0]); en && en->symbol) {
                         const std::string& s = en->symbol->name;
-                        if (s == "int") elem = types_.intType();
-                        else if (s == "float") elem = types_.floatType();
-                        else if (s == "bool") elem = types_.boolType();
-                        else if (s == "string") elem = types_.stringType();
+                        if (s == "int")
+                            elem = types_.intType();
+                        else if (s == "float")
+                            elem = types_.floatType();
+                        else if (s == "bool")
+                            elem = types_.boolType();
+                        else if (s == "string")
+                            elem = types_.stringType();
                         else if (en->symbol->isType() && en->symbol->kind != SymbolKind::BuiltinType)
                             elem = typeOfSymbol(en->symbol);
                     }
                     if (elem) {
                         const std::string& s = n2->symbol->name;
-                        if (s == "list") t = types_.list(elem);
-                        else if (s == "view") t = types_.view(elem);
+                        if (s == "list")
+                            t = types_.list(elem);
+                        else if (s == "view")
+                            t = types_.view(elem);
                     }
                 }
                 if (t->isError()) diags_.error(e->span, "write this type as a variable annotation instead");
@@ -1367,7 +1420,8 @@ const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* cal
                 std::optional<ConstValue> v = evalConst(sized->size, true);
                 if (n && v && v->kind == ConstValue::Kind::Int) {
                     unsigned bits = static_cast<unsigned>(v->i);
-                    if (n->name == "float" && (bits == 32 || bits == 64)) t = types_.floatN(bits);
+                    if (n->name == "float" && (bits == 32 || bits == 64))
+                        t = types_.floatN(bits);
                     else if ((n->name == "int" || n->name == "uint") &&
                              (bits == 8 || bits == 16 || bits == 32 || bits == 64))
                         t = types_.intN(bits, n->name == "int");
@@ -1390,7 +1444,8 @@ const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* cal
         }
         for (CallArg& a : call->args) synth(a.value);
         if (!call->args.empty()) {
-            auto d = diags_.error(call->span, "`" + std::string(sources_.text(callee->span)) + "()` takes no arguments");
+            auto d =
+                diags_.error(call->span, "`" + std::string(sources_.text(callee->span)) + "()` takes no arguments");
             if (sym->name == "list") d.help("write the elements as a list literal: `[a, b, c]`");
         }
         if (args[0]->isError()) return args[0];
@@ -1408,8 +1463,8 @@ const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* cal
         return types_.ptr(args[0]);
     }
     for (CallArg& a : call->args) synth(a.value);
-    if (sym && (sym->kind == SymbolKind::Function || sym->kind == SymbolKind::Class ||
-                sym->kind == SymbolKind::Struct)) {
+    if (sym &&
+        (sym->kind == SymbolKind::Function || sym->kind == SymbolKind::Class || sym->kind == SymbolKind::Struct)) {
         diags_.error(call->span, "explicit type arguments are planned (§14)");
         return types_.errorType();
     }
@@ -1441,7 +1496,9 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     // A numeric argument; literals become `fallback`.
     auto numeric = [&](size_t i, const Type* fallback) {
         Expr* e = value(i);
-        const Type* t = isAdaptableLiteral(e) && !isa<ListLiteralExpr>(e) ? checkExpr(e, fallback) : synth(e);
+        // An integer literal takes the fallback's type (`abs(-5)` is an `int`); a float literal
+        // is a float whatever the fallback.
+        const Type* t = isIntegerLiteral(e) ? checkExpr(e, fallback) : synth(e);
         if (!t->isError() && !t->isNumeric()) {
             diags_.error(e->span, fname + " needs a number, but this is " + quoted(t));
             return types_.errorType();
@@ -1452,7 +1509,8 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     if (n == "print") {
         for (CallArg& a : args) {
             const Type* t = synth(a.value);
-            if (t->is(TypeKind::Void)) diags_.error(a.value->span, "this produces no value (`void`), so there's nothing to print");
+            if (t->is(TypeKind::Void))
+                diags_.error(a.value->span, "this produces no value (`void`), so there's nothing to print");
             else if (t->is(TypeKind::Range)) {} // reported
         }
         return types_.voidType();
@@ -1516,7 +1574,7 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     if (n == "range") {
         if (arity(1, 3))
             for (size_t i = 0; i < args.size(); ++i) checkExpr(value(i), types_.intType(), "a `range` bound");
-        if (!inForIterable_) {
+        if (call != forIterable_) {
             diags_.error(call->span, "`range(...)` can only be used directly in a `for` loop")
                 .help("`for i in range(n):` counts without making a list");
             return types_.errorType();
@@ -1526,7 +1584,7 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     if (n == "enumerate") {
         if (!arity(1, 1)) return types_.errorType();
         const Type* t = synth(value(0));
-        if (!inForIterable_) {
+        if (call != forIterable_) {
             diags_.error(call->span, "`enumerate(...)` can only be used directly in a `for` loop")
                 .help("write `for i, x in enumerate(xs):`");
             return types_.errorType();
@@ -1540,7 +1598,8 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     if (n == "str") {
         if (!arity(1, 1)) return types_.stringType();
         const Type* t = synth(value(0));
-        if (t->is(TypeKind::Void)) diags_.error(value(0)->span, "this produces no value (`void`), so it can't be converted");
+        if (t->is(TypeKind::Void))
+            diags_.error(value(0)->span, "this produces no value (`void`), so it can't be converted");
         return types_.stringType();
     }
     if (n == "abs") {
@@ -1573,10 +1632,11 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
         if (!isPow && args.size() == 1) {
             const Type* t = synth(value(0));
             if (t->isError()) return t;
-            if ((t->is(TypeKind::List) || t->is(TypeKind::View)) && (t->elem->isNumeric() || t->elem->is(TypeKind::String)))
+            if ((t->is(TypeKind::List) || t->is(TypeKind::View)) &&
+                (t->elem->isNumeric() || t->elem->is(TypeKind::String)))
                 return t->elem;
-            diags_.error(value(0)->span, fname + " of one value needs a list of numbers or strings, but this is " +
-                                             quoted(t));
+            diags_.error(value(0)->span,
+                         fname + " of one value needs a list of numbers or strings, but this is " + quoted(t));
             return types_.errorType();
         }
         if (!arity(2, isPow ? 2 : SIZE_MAX)) return types_.errorType();
@@ -1637,7 +1697,7 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     }
     if (n == "perftime") {
         if (arity(1, 1)) checkExpr(value(0), types_.stringType(), "the label");
-        if (!inWithItem_)
+        if (call != withItem_)
             diags_.error(call->span, "`perftime(...)` is used as `with perftime(\"label\"):`")
                 .help("or put `@perftime` on a function to time every call");
         return types_.voidType();

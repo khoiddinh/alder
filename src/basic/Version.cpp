@@ -8,8 +8,6 @@ std::string compilerVersion() { return ALDER_VERSION; }
 
 std::string llvmVersion() { return LLVM_VERSION_STRING; }
 
-std::string versionBanner() {
-    return "alderc " + compilerVersion() + " (LLVM " + llvmVersion() + ")";
-}
+std::string versionBanner() { return "alderc " + compilerVersion() + " (LLVM " + llvmVersion() + ")"; }
 
 } // namespace alder

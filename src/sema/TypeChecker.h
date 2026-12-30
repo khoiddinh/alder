@@ -53,6 +53,12 @@ public:
     /// The compile-time value of a `const` symbol, if it has one.
     const ConstValue* constValue(Symbol* sym);
 
+    /// A function's parameter and return types (computed during checking; cached).
+    const Signature& signature(FuncDecl* fn);
+
+    /// The value of an integer literal as written (`1_000`, `0xFF`); nullopt if it's absurdly large.
+    static std::optional<__int128> intLiteralValue(const IntLiteralExpr* lit);
+
 private:
     struct FunctionState {
         FuncDecl* fn = nullptr;
@@ -64,7 +70,6 @@ private:
     const Type* typeFrom(TypeExpr* type);
     const Type* typeOfSymbol(Symbol* sym); // the type named by a type symbol
     const Type* fieldType(Symbol* field);
-    const Signature& signature(FuncDecl* fn);
     void checkGlobal(Stmt* stmt);
     void checkClass(ClassDecl* cls);
     void checkFunction(FuncDecl* fn, Symbol* ownerType);
@@ -74,6 +79,7 @@ private:
     void checkBlock(BlockStmt* block);
     void checkStmt(Stmt* stmt);
     void checkAssign(AssignStmt* assign);
+    void checkCompoundAssign(AssignStmt* assign);
     void checkVarDecl(VarDeclStmt* decl, bool topLevel);
     void checkFor(ForStmt* loop);
     void checkMatch(MatchStmt* match);
@@ -112,7 +118,6 @@ private:
     bool isAdaptableLiteral(const Expr* expr) const;
     bool literalFits(Expr* literal, const Type* target);
     std::optional<ConstValue> evalConst(Expr* expr, bool report);
-    std::optional<__int128> intLiteralValue(const IntLiteralExpr* lit);
 
     // ---- rules ----
     bool assignable(const Type* from, const Type* to) const;
@@ -141,8 +146,8 @@ private:
     std::unordered_set<const MatchStmt*> exhaustiveMatches_;
     std::unordered_map<Symbol*, Signature> constructors_; // synthesized constructors
     Signature errorConstructor_;
-    bool inForIterable_ = false; // `range(...)`/`enumerate(...)` are only valid there
-    bool inWithItem_ = false;    // `threads`, `perftime(...)` are only valid there
+    const Expr* forIterable_ = nullptr; // the `for` iterable being checked: only it may be `range(...)`
+    const Expr* withItem_ = nullptr;    // the `with` item being checked: only it may be `perftime(...)`
 };
 
 } // namespace alder

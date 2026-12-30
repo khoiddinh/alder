@@ -57,7 +57,7 @@ private:
 
     // ---- statements ----
     BlockStmt* parseBlock();
-    void parseStatementsUntilDedent(std::vector<Stmt*>& out);
+    std::vector<Stmt*> parseStatementsUntilDedent();
     Stmt* parseStatement();
     Stmt* parseSimpleStatement();
     void expectEndOfStatement();

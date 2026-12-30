@@ -1,0 +1,17 @@
+# -O2 runs LLVM's optimiser: here the whole program folds to its answer.
+#
+# RUN: %alderc %s -O2 --emit-llvm -o - | %FileCheck %s
+
+fn square(n: int) -> int:
+    return n * n
+
+fn main() -> int:
+    total = 0
+    for i in range(4):
+        total += square(i)
+    return total
+
+# CHECK-NOT:   alder.square
+# CHECK:       define noundef i32 @main()
+# CHECK-NEXT:  entry:
+# CHECK-NEXT:    ret i32 14

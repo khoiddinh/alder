@@ -40,42 +40,42 @@ std::string Type::str() const {
 TypeContext::TypeContext() {
     int64_ = intN(64, true);
     float64_ = floatN(64);
-    bool_ = make(TypeKind::Bool);
-    string_ = make(TypeKind::String);
-    void_ = make(TypeKind::Void);
-    none_ = make(TypeKind::None);
-    range_ = make(TypeKind::Range);
-    error_ = make(TypeKind::Error);
+    bool_ = create(TypeKind::Bool);
+    string_ = create(TypeKind::String);
+    void_ = create(TypeKind::Void);
+    none_ = create(TypeKind::None);
+    range_ = create(TypeKind::Range);
+    error_ = create(TypeKind::Error);
 }
 
-const Type* TypeContext::make(TypeKind kind) {
-    owned_.push_back(std::unique_ptr<Type>(new Type(kind)));
+Type* TypeContext::create(TypeKind kind) {
+    owned_.push_back(std::make_unique<Type>(Type::Key{}, kind));
     return owned_.back().get();
 }
 
 const Type* TypeContext::intN(unsigned bits, bool isSigned) {
     auto key = std::make_tuple(static_cast<int>(TypeKind::Int), bits, isSigned);
     if (auto it = scalars_.find(key); it != scalars_.end()) return it->second;
-    owned_.push_back(std::unique_ptr<Type>(new Type(TypeKind::Int)));
-    owned_.back()->bits = bits;
-    owned_.back()->isSigned = isSigned;
-    return scalars_[key] = owned_.back().get();
+    Type* t = create(TypeKind::Int);
+    t->bits = bits;
+    t->isSigned = isSigned;
+    return scalars_[key] = t;
 }
 
 const Type* TypeContext::floatN(unsigned bits) {
     auto key = std::make_tuple(static_cast<int>(TypeKind::Float), bits, true);
     if (auto it = scalars_.find(key); it != scalars_.end()) return it->second;
-    owned_.push_back(std::unique_ptr<Type>(new Type(TypeKind::Float)));
-    owned_.back()->bits = bits;
-    return scalars_[key] = owned_.back().get();
+    Type* t = create(TypeKind::Float);
+    t->bits = bits;
+    return scalars_[key] = t;
 }
 
 const Type* TypeContext::wrap(TypeKind kind, const Type* elem) {
     auto key = std::make_pair(static_cast<int>(kind), elem);
     if (auto it = wrapped_.find(key); it != wrapped_.end()) return it->second;
-    owned_.push_back(std::unique_ptr<Type>(new Type(kind)));
-    owned_.back()->elem = elem;
-    return wrapped_[key] = owned_.back().get();
+    Type* t = create(kind);
+    t->elem = elem;
+    return wrapped_[key] = t;
 }
 
 const Type* TypeContext::optional(const Type* elem) {
@@ -86,9 +86,9 @@ const Type* TypeContext::optional(const Type* elem) {
 const Type* TypeContext::named(TypeKind kind, Symbol* decl) {
     auto key = std::make_pair(static_cast<int>(kind), decl);
     if (auto it = named_.find(key); it != named_.end()) return it->second;
-    owned_.push_back(std::unique_ptr<Type>(new Type(kind)));
-    owned_.back()->decl = decl;
-    return named_[key] = owned_.back().get();
+    Type* t = create(kind);
+    t->decl = decl;
+    return named_[key] = t;
 }
 
 } // namespace alder

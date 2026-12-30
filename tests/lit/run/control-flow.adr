@@ -1,0 +1,79 @@
+# if/elif/else, while, for over range, break/continue, and match on scalars.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+const LIMIT = 3
+
+fn classify(n: int) -> int:
+    if n < 0:
+        return -1
+    elif n == 0:
+        return 0
+    else:
+        return 1
+
+fn name(n: int) -> void:
+    match n:
+        case 0:
+            print("zero")
+        case LIMIT:
+            print("limit")
+        case 1:
+            print("one")
+        case other:
+            print("big", other)
+
+fn main() -> void:
+    print(classify(-5), classify(0), classify(9))
+    # CHECK: -1 0 1
+    for i in range(5):
+        name(i)
+    # CHECK-NEXT: zero
+    # CHECK-NEXT: one
+    # CHECK-NEXT: big 2
+    # CHECK-NEXT: limit
+    # CHECK-NEXT: big 4
+
+    for i in range(10, 0, -4):
+        print("down", i)
+    # CHECK-NEXT: down 10
+    # CHECK-NEXT: down 6
+    # CHECK-NEXT: down 2
+    step = -1
+    for i in range(2, -1, step):
+        print("var", i)
+    # CHECK-NEXT: var 2
+    # CHECK-NEXT: var 1
+    # CHECK-NEXT: var 0
+
+    # Assigning to the loop variable doesn't change the iteration, as in Python.
+    for i in range(3):
+        print("i", i)
+        i = 100
+    # CHECK-NEXT: i 0
+    # CHECK-NEXT: i 1
+    # CHECK-NEXT: i 2
+
+    for a in range(4):
+        if a == 1:
+            continue
+        b = 0
+        while true:
+            b += 1
+            if b == a:
+                break
+            if b > 5:
+                break
+        print(a, b)
+    # CHECK-NEXT: 0 6
+    # CHECK-NEXT: 2 2
+    # CHECK-NEXT: 3 3
+
+    flag = true
+    match flag:
+        case true:
+            print("yes")
+        case false:
+            print("no")
+    # CHECK-NEXT: yes

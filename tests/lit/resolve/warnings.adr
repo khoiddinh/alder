@@ -1,6 +1,6 @@
 # "Assigned but never read" catches typos that would silently declare a new variable.
-#
-# RUN: not %alderc %s 2>&1 | %FileCheck %s
+# Warnings don't stop compilation.
+# RUN: %alderc %s -o %t 2>&1 | %FileCheck %s
 
 fn main() -> int:
     total = 0
@@ -23,4 +23,3 @@ fn main() -> int:
 # CHECK-NEXT:   help: name it `_` if you don't need the loop variable
 # CHECK:      warnings.adr:12:5: warning: this variable hides the builtin function `max`
 # CHECK:      3 warnings generated.
-# CHECK-NEXT: alderc: compilation past type checking is not implemented yet

@@ -1,9 +1,10 @@
+#include "sema/Resolver.h"
+
 #include "basic/Diagnostic.h"
 #include "basic/SourceManager.h"
 #include "lex/Lexer.h"
 #include "parse/ASTPrinter.h"
 #include "parse/Parser.h"
-#include "sema/Resolver.h"
 
 #include <gtest/gtest.h>
 #include <llvm/Support/Casting.h>
@@ -262,8 +263,8 @@ TEST(ResolverTest, BreakOutsideLoop) {
 
 TEST(ResolverTest, UndefinedNamesGetSuggestions) {
     auto r = resolveBody("    total = 1\n    print(totl)\n    print(lenn([1]))\n    print(q)\n");
-    EXPECT_EQ(r->errors(), (std::vector<std::string>{"`totl` is not defined", "`lenn` is not defined",
-                                                     "`q` is not defined"}));
+    EXPECT_EQ(r->errors(),
+              (std::vector<std::string>{"`totl` is not defined", "`lenn` is not defined", "`q` is not defined"}));
     EXPECT_EQ(r->helps(), (std::vector<std::string>{"did you mean `total`?", "did you mean `len`?"}));
 }
 
@@ -276,13 +277,14 @@ TEST(ResolverTest, UnknownTypesGetTypeSuggestions) {
     auto r = resolve("class Animal: pass\nfn f(a: Animl, s: strng) -> Strin:\n    pass\nfn g(x: f) -> void: pass\n");
     EXPECT_EQ(r->errors(), (std::vector<std::string>{"unknown type `Animl`", "unknown type `strng`",
                                                      "unknown type `Strin`", "`f` is a function, not a type"}));
-    EXPECT_EQ(r->helps(), (std::vector<std::string>{"did you mean `Animal`?", "did you mean `string`?",
-                                                    "did you mean `string`?"}));
+    EXPECT_EQ(r->helps(),
+              (std::vector<std::string>{"did you mean `Animal`?", "did you mean `string`?", "did you mean `string`?"}));
 }
 
 TEST(ResolverTest, BuiltinsResolve) {
-    auto r = resolveBody("    xs: list[int{32}] = []\n    append(xs, int{32}(5))\n    print(len(xs), str(1), float(2))\n"
-                         "    n = try? int(\"4\")\n    print(n)\n");
+    auto r =
+        resolveBody("    xs: list[int{32}] = []\n    append(xs, int{32}(5))\n    print(len(xs), str(1), float(2))\n"
+                    "    n = try? int(\"4\")\n    print(n)\n");
     EXPECT_TRUE(r->errors().empty()) << (r->errors().empty() ? "" : r->errors()[0]);
 }
 
@@ -290,8 +292,8 @@ TEST(ResolverTest, BuiltinsResolve) {
 
 TEST(ResolverTest, AssignedButNeverRead) {
     auto r = resolveBody("    total = 0\n    totl = total + 1\n    unused = 5\n");
-    EXPECT_EQ(r->warnings(), (std::vector<std::string>{"`totl` is assigned but never read",
-                                                       "`unused` is assigned but never read"}));
+    EXPECT_EQ(r->warnings(),
+              (std::vector<std::string>{"`totl` is assigned but never read", "`unused` is assigned but never read"}));
     EXPECT_EQ(r->helps(), (std::vector<std::string>{"did you mean to assign `total`?"}));
 }
 
@@ -309,10 +311,11 @@ TEST(ResolverTest, ParametersAndGlobalsAreNotWarnedAbout) {
 // ---- classes ----
 
 TEST(ResolverTest, ClassMembersAndStatics) {
-    auto r = resolve("class Animal:\n    name: string\n    static count: int = 0\n"
-                     "    fn speak(self) -> string:\n        Animal.count = Animal.count + 1\n        return self.name\n"
-                     "    static fn make() -> Animal:\n        return Animal(\"x\")\n"
-                     "fn main() -> void:\n    a = Animal.make()\n    print(a, Animal.count)\n");
+    auto r =
+        resolve("class Animal:\n    name: string\n    static count: int = 0\n"
+                "    fn speak(self) -> string:\n        Animal.count = Animal.count + 1\n        return self.name\n"
+                "    static fn make() -> Animal:\n        return Animal(\"x\")\n"
+                "fn main() -> void:\n    a = Animal.make()\n    print(a, Animal.count)\n");
     EXPECT_TRUE(r->errors().empty()) << (r->errors().empty() ? "" : r->errors()[0]);
     auto* cls = cast<ClassDecl>(r->module->items[0]);
     EXPECT_EQ(cls->symbol->members.size(), 4u);
@@ -337,19 +340,18 @@ TEST(ResolverTest, InheritedStaticMembers) {
 
 TEST(ResolverTest, DuplicateMembers) {
     auto r = resolve("class A:\n    x: int\n    x: float\n    fn x(self) -> void: pass\n");
-    EXPECT_EQ(r->errors(), (std::vector<std::string>{"`A` already has a field named `x`",
-                                                     "`A` already has a field named `x`"}));
+    EXPECT_EQ(r->errors(),
+              (std::vector<std::string>{"`A` already has a field named `x`", "`A` already has a field named `x`"}));
 }
 
 TEST(ResolverTest, SelfRules) {
     auto r = resolve("class A:\n    fn m() -> void: pass\n    static fn s(self) -> void: pass\n"
                      "    static fn t() -> void:\n        print(self)\n"
                      "fn free(self) -> void: pass\nfn g() -> void:\n    print(self)\n");
-    EXPECT_EQ(r->errors(), (std::vector<std::string>{"method `m` needs `self` as its first parameter",
-                                                     "static methods don't take `self`",
-                                                     "static methods don't have `self`",
-                                                     "`self` is only allowed in methods",
-                                                     "`self` is only available inside methods"}));
+    EXPECT_EQ(r->errors(), (std::vector<std::string>{
+                               "method `m` needs `self` as its first parameter", "static methods don't take `self`",
+                               "static methods don't have `self`", "`self` is only allowed in methods",
+                               "`self` is only available inside methods"}));
 }
 
 TEST(ResolverTest, SelfCantBeReassigned) {
@@ -368,8 +370,9 @@ TEST(ResolverTest, Super) {
 }
 
 TEST(ResolverTest, BaseAndInterfaceKinds) {
-    auto r = resolve("interface I: pass\nstruct S: pass\nclass C: pass\n"
-                     "class A(I): pass\nclass B(S): pass\nclass D{C}: pass\nclass E(Nope): pass\nclass F(C){I}: pass\n");
+    auto r =
+        resolve("interface I: pass\nstruct S: pass\nclass C: pass\n"
+                "class A(I): pass\nclass B(S): pass\nclass D{C}: pass\nclass E(Nope): pass\nclass F(C){I}: pass\n");
     EXPECT_EQ(r->errors(), (std::vector<std::string>{"`I` is an interface, not a base class",
                                                      "classes can't inherit from structs, and `S` is a struct",
                                                      "`C` is a class, not an interface", "unknown type `Nope`"}));
@@ -382,19 +385,20 @@ TEST(ResolverTest, BaseAndInterfaceKinds) {
 TEST(ResolverTest, InheritanceCycles) {
     auto r = resolve("class A(C): pass\nclass B(A): pass\nclass C(B): pass\nclass D(D): pass\n");
     // (stored in the order they were found; printAll sorts them by position)
-    EXPECT_EQ(r->errors(), (std::vector<std::string>{"class `D` can't inherit from itself",
-                                                     "inheritance cycle: A → C → B → A"}));
+    EXPECT_EQ(r->errors(),
+              (std::vector<std::string>{"class `D` can't inherit from itself", "inheritance cycle: A → C → B → A"}));
 }
 
 TEST(ResolverTest, GenericsAndSelfType) {
-    auto r = resolve("interface Cmp:\n    fn less(final self, other: Self) -> bool\n"
-                     "class Box[T]{Cmp}:\n    item: T\n    fn less(final self, other: Self) -> bool:\n        return true\n"
-                     "    fn get[U: Cmp + Printable](self, u: U) -> T:\n        return self.item\n"
-                     "fn max2[T: Comparable](a: T, b: T) -> T:\n    return a\n"
-                     "fn bad(x: Self, y: T) -> void: pass\nfn bad2[T: Box](x: T) -> void: pass\n");
-    EXPECT_EQ(r->errors(), (std::vector<std::string>{"`Self` can only be used inside a class or interface",
-                                                     "unknown type `T`",
-                                                     "a constraint must be an interface, but `Box` is a class"}));
+    auto r =
+        resolve("interface Cmp:\n    fn less(final self, other: Self) -> bool\n"
+                "class Box[T]{Cmp}:\n    item: T\n    fn less(final self, other: Self) -> bool:\n        return true\n"
+                "    fn get[U: Cmp + Printable](self, u: U) -> T:\n        return self.item\n"
+                "fn max2[T: Comparable](a: T, b: T) -> T:\n    return a\n"
+                "fn bad(x: Self, y: T) -> void: pass\nfn bad2[T: Box](x: T) -> void: pass\n");
+    EXPECT_EQ(r->errors(),
+              (std::vector<std::string>{"`Self` can only be used inside a class or interface", "unknown type `T`",
+                                        "a constraint must be an interface, but `Box` is a class"}));
 }
 
 TEST(ResolverTest, PreludeErrorClasses) {
@@ -413,4 +417,12 @@ TEST(ResolverTest, DumpShowsDeclarations) {
     auto r = resolveBody("    x = 1\n    x = x + 1\n    print(x)\n");
     EXPECT_EQ(ASTPrinter().print(r->module),
               "fn main() -> void\n  declare x = 1\n  assign x = (+ x 1)\n  expr (call print x)\n");
+}
+
+TEST(ResolverTest, CompoundAssignmentNeverDeclares) {
+    auto r = resolveBody("    total += 1\n");
+    EXPECT_TRUE(contains(r->errors(), "`total` is not defined"));
+    EXPECT_TRUE(contains(r->helps(), "declare it first, like `total = 0`"));
+    auto g = resolve("count = 0\ncount += 1\n");
+    EXPECT_TRUE(contains(g->errors(), "only declarations can appear at the top level"));
 }

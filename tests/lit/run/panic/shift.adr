@@ -1,0 +1,12 @@
+# Shifting by the width or more, or by a negative amount, is a bug, not undefined behaviour.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    n = 64
+    print(1 << n)
+
+# CHECK:      panic: shift amount out of range (must be 0 to 63)
+# CHECK-NEXT:   at main ({{.*}}shift.adr:8)
+# CHECK-NEXT: exit code: 101

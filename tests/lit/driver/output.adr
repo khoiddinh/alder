@@ -1,0 +1,25 @@
+# The output kinds and their default names (the source's name, without `.adr`), written to
+# the current directory.
+#
+# RUN: rm -rf %t && mkdir %t && cp %s %t/prog.adr && cd %t
+# RUN: %alderc prog.adr && ./prog | %FileCheck %s --check-prefix=OUT
+# RUN: %alderc prog.adr -c && test -s prog.o
+# RUN: %alderc prog.adr -S && %FileCheck %s --check-prefix=ASM < prog.s
+# RUN: %alderc prog.adr --emit-llvm && %FileCheck %s --check-prefix=IR < prog.ll
+# RUN: %alderc prog.adr -O3 -o fast && ./fast | %FileCheck %s --check-prefix=OUT
+# RUN: %alderc prog.adr -S -o - | %FileCheck %s --check-prefix=ASM
+#
+# Without an extension the default output would replace the source.
+# RUN: cp prog.adr prog2 && not %alderc prog2 2>&1 | %FileCheck %s --check-prefix=OVERWRITE
+# RUN: not %alderc prog.adr -O4 2>&1 | %FileCheck %s --check-prefix=BADOPT
+# RUN: not %alderc prog.adr -o missing-dir/prog 2>&1 | %FileCheck %s --check-prefix=LINK
+
+fn main() -> void:
+    print("hello", 42)
+
+# OUT:       hello 42
+# ASM:       {{_?}}main:
+# IR:        define i32 @main()
+# OVERWRITE: alderc: error: the output would overwrite the source file 'prog2' (choose another name with -o)
+# BADOPT:    alderc: error: unknown option '-O4'
+# LINK:      alderc: error: linking failed

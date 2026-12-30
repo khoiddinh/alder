@@ -7,12 +7,9 @@
 
 namespace alder {
 
-std::optional<FileID> SourceManager::addFile(const std::string& path, std::string* error) {
+std::expected<FileID, std::string> SourceManager::addFile(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        if (error) *error = "cannot open '" + path + "'";
-        return std::nullopt;
-    }
+    if (!in) return std::unexpected("cannot open '" + path + "'");
     std::ostringstream contents;
     contents << in.rdbuf();
     return addBuffer(path, contents.str());
@@ -56,8 +53,6 @@ std::string_view SourceManager::lineText(FileID file, uint32_t line) const {
     return view;
 }
 
-uint32_t SourceManager::lineCount(FileID file) const {
-    return static_cast<uint32_t>(buffer(file).lineStarts.size());
-}
+uint32_t SourceManager::lineCount(FileID file) const { return static_cast<uint32_t>(buffer(file).lineStarts.size()); }
 
 } // namespace alder

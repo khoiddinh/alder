@@ -1,0 +1,11 @@
+# panic(msg) stops the program with the message.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    panic("unrecoverable state")
+
+# CHECK:      panic: unrecoverable state
+# CHECK-NEXT:   at main ({{.*}}explicit.adr:7)
+# CHECK-NEXT: exit code: 101

@@ -79,8 +79,8 @@ private:
     friend class DiagnosticBuilder;
 
     DiagnosticBuilder add(Severity severity, std::optional<SourceSpan> span, std::string message);
-    void renderOne(std::string& out, const Diagnostic& diagnostic, bool isChild) const;
-    void renderSnippet(std::string& out, SourceSpan span) const;
+    std::string renderOne(const Diagnostic& diagnostic, bool isChild) const;
+    std::string renderSnippet(SourceSpan span) const;
 
     const SourceManager& sources_;
     std::vector<Diagnostic> diagnostics_;

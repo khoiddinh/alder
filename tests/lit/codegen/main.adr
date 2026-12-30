@@ -1,0 +1,21 @@
+# A program needs a `main` that takes nothing and returns `int` or `void`.
+#
+# RUN: rm -rf %t && split-file %s %t
+# RUN: not %alderc %t/none.adr -o %t/none 2>&1 | %FileCheck %s --check-prefix=NONE
+# RUN: not %alderc %t/params.adr -o %t/params 2>&1 | %FileCheck %s --check-prefix=PARAMS
+# RUN: not %alderc %t/returns.adr -o %t/returns 2>&1 | %FileCheck %s --check-prefix=RETURNS
+
+# NONE: error: the program has no `main` function
+# NONE: help: add one: `fn main() -> int:`
+# PARAMS: params.adr:1:4: error: `main` can't take parameters
+# RETURNS: returns.adr:1:14: error: `main` must return `int` (the exit code) or `void`
+
+#--- none.adr
+fn helper() -> void:
+    pass
+#--- params.adr
+fn main(n: int) -> void:
+    pass
+#--- returns.adr
+fn main() -> bool:
+    return true

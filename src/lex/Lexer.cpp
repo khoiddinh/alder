@@ -24,9 +24,7 @@ bool isDigitInBase(char c, int base) {
 Lexer::Lexer(const SourceManager& sources, FileID file, DiagnosticEngine& diags)
     : file_(file), diags_(diags), text_(sources.text(file)) {}
 
-char Lexer::peek(size_t ahead) const {
-    return pos_ + ahead < text_.size() ? text_[pos_ + ahead] : '\0';
-}
+char Lexer::peek(size_t ahead) const { return pos_ + ahead < text_.size() ? text_[pos_ + ahead] : '\0'; }
 
 bool Lexer::match(char expected) {
     if (atEnd() || text_[pos_] != expected) return false;
@@ -151,18 +149,16 @@ void Lexer::handleLineStart() {
         bool styleError = false; // a tabs/spaces error makes a width mismatch meaningless
         if (sawSpace && sawTab) {
             styleError = true;
-            diags_.error(indentSpan, "indentation mixes tabs and spaces")
-                .help("indent with only tabs or only spaces");
+            diags_.error(indentSpan, "indentation mixes tabs and spaces").help("indent with only tabs or only spaces");
         } else if (sawSpace || sawTab) {
             char used = sawTab ? '\t' : ' ';
             if (!indentChar_) {
                 indentChar_ = used;
             } else if (*indentChar_ != used) {
                 styleError = true;
-                diags_.error(indentSpan, std::string("this line indents with ") +
-                                             (sawTab ? "tabs" : "spaces") +
-                                             ", but earlier lines in this file use " +
-                                             (sawTab ? "spaces" : "tabs"))
+                diags_
+                    .error(indentSpan, std::string("this line indents with ") + (sawTab ? "tabs" : "spaces") +
+                                           ", but earlier lines in this file use " + (sawTab ? "spaces" : "tabs"))
                     .help("indent with only tabs or only spaces");
             }
         }
@@ -276,29 +272,41 @@ Token Lexer::scanToken() {
     case '(': brackets_.push_back({'(', begin}); return make(TokenKind::LParen, begin);
     case '[': brackets_.push_back({'[', begin}); return make(TokenKind::LBracket, begin);
     case '{': brackets_.push_back({'{', begin}); return make(TokenKind::LBrace, begin);
-    case ')': if (!brackets_.empty()) brackets_.pop_back(); return make(TokenKind::RParen, begin);
-    case ']': if (!brackets_.empty()) brackets_.pop_back(); return make(TokenKind::RBracket, begin);
-    case '}': if (!brackets_.empty()) brackets_.pop_back(); return make(TokenKind::RBrace, begin);
+    case ')':
+        if (!brackets_.empty()) brackets_.pop_back();
+        return make(TokenKind::RParen, begin);
+    case ']':
+        if (!brackets_.empty()) brackets_.pop_back();
+        return make(TokenKind::RBracket, begin);
+    case '}':
+        if (!brackets_.empty()) brackets_.pop_back();
+        return make(TokenKind::RBrace, begin);
     case ',': return make(TokenKind::Comma, begin);
     case ':': return make(TokenKind::Colon, begin);
     case '.': return make(TokenKind::Dot, begin);
     case '?': return make(TokenKind::Question, begin);
     case '@': return make(TokenKind::At, begin);
-    case '+': return make(TokenKind::Plus, begin);
-    case '*': return make(TokenKind::Star, begin);
-    case '/': return make(TokenKind::Slash, begin);
-    case '-': return make(match('>') ? TokenKind::Arrow : TokenKind::Minus, begin);
+    case '+': return make(match('=') ? TokenKind::PlusAssign : TokenKind::Plus, begin);
+    case '*': return make(match('=') ? TokenKind::StarAssign : TokenKind::Star, begin);
+    case '/': return make(match('=') ? TokenKind::SlashAssign : TokenKind::Slash, begin);
+    case '-':
+        if (match('>')) return make(TokenKind::Arrow, begin);
+        return make(match('=') ? TokenKind::MinusAssign : TokenKind::Minus, begin);
     case '=': return make(match('=') ? TokenKind::EqualEqual : TokenKind::Assign, begin);
     case '!':
         if (match('=')) return make(TokenKind::NotEqual, begin);
         diags_.error(spanFrom(begin), "unexpected '!'").help("use `not` for logical negation");
         return make(TokenKind::Error, begin);
     case '<':
-        if (match('<')) return make(TokenKind::ShiftLeft, begin);
+        if (match('<')) return make(match('=') ? TokenKind::ShiftLeftAssign : TokenKind::ShiftLeft, begin);
         if (match('=')) return make(TokenKind::LessEqual, begin);
         return make(TokenKind::Less, begin);
     case '>':
-        if (match('>')) return make(match('>') ? TokenKind::LogicalShiftRight : TokenKind::ShiftRight, begin);
+        if (match('>')) {
+            if (match('>'))
+                return make(match('=') ? TokenKind::LogicalShiftRightAssign : TokenKind::LogicalShiftRight, begin);
+            return make(match('=') ? TokenKind::ShiftRightAssign : TokenKind::ShiftRight, begin);
+        }
         if (match('=')) return make(TokenKind::GreaterEqual, begin);
         return make(TokenKind::Greater, begin);
     case '\'': {
@@ -337,8 +345,8 @@ Token Lexer::scanIdentifierOrKeyword(uint32_t begin) {
 Token Lexer::scanNumber(uint32_t begin) {
     TokenKind kind = TokenKind::IntLiteral;
     int base = 10;
-    if (text_[begin] == '0' && (peek() == 'x' || peek() == 'X' || peek() == 'b' || peek() == 'B' ||
-                                peek() == 'o' || peek() == 'O')) {
+    if (text_[begin] == '0' &&
+        (peek() == 'x' || peek() == 'X' || peek() == 'b' || peek() == 'B' || peek() == 'o' || peek() == 'O')) {
         char prefix = advance();
         base = (prefix == 'x' || prefix == 'X') ? 16 : (prefix == 'b' || prefix == 'B') ? 2 : 8;
         size_t digitsBegin = pos_;
@@ -366,7 +374,8 @@ Token Lexer::scanNumber(uint32_t begin) {
     // Something like `12abc` or `0b102`: report the whole run as one bad literal.
     if (isIdentChar(peek())) {
         while (isIdentChar(peek())) ++pos_;
-        diags_.error(spanFrom(begin), "invalid number literal '" + std::string(text_.substr(begin, pos_ - begin)) + "'");
+        diags_.error(spanFrom(begin),
+                     "invalid number literal '" + std::string(text_.substr(begin, pos_ - begin)) + "'");
         return make(TokenKind::Error, begin);
     }
 

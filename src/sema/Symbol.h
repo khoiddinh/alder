@@ -11,10 +11,10 @@
 namespace alder {
 
 enum class SymbolKind {
-    Local,           // a variable inside a function (incl. loop/except/with/case bindings)
-    Param,           // a function parameter, including `self`
-    Global,          // a top-level variable, `final` or `const`
-    Function,        // a top-level `fn` or `extern fn`
+    Local,    // a variable inside a function (incl. loop/except/with/case bindings)
+    Param,    // a function parameter, including `self`
+    Global,   // a top-level variable, `final` or `const`
+    Function, // a top-level `fn` or `extern fn`
     Class,
     Struct,
     Interface,
@@ -35,7 +35,7 @@ struct Symbol {
     SourceSpan span; // where it's declared; empty for builtins
     Node* decl = nullptr;
 
-    Storage storage = Storage::Var;      // Final / Const for unmodifiable values
+    Storage storage = Storage::Var; // Final / Const for unmodifiable values
     ParamMode paramMode = ParamMode::Default;
     bool isStatic = false;
     bool isBuiltin = false;

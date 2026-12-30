@@ -1,0 +1,23 @@
+# What code generation can't handle yet is reported once per feature, with the plan section
+# that adds it, and nothing is written.
+#
+# RUN: not %alderc %s -o %t 2>&1 | %FileCheck %s
+
+class Point:
+    x: int
+# CHECK: unsupported.adr:[[@LINE-2]]:7: error: classes can't be compiled yet
+# CHECK: note: code generation for this is planned in §10 of plan.md
+
+fn greet(name: string) -> void:
+    print(name)
+# CHECK: unsupported.adr:[[@LINE-2]]:10: error: strings can't be compiled yet
+# CHECK: note: code generation for this is planned in §7 of plan.md
+
+fn main() -> void:
+    xs = [1, 2, 3]
+    ys = [4]
+    print(len(xs))
+# CHECK: unsupported.adr:[[@LINE-3]]:5: error: lists can't be compiled yet
+# CHECK-NOT: lists can't
+# CHECK: unsupported.adr:[[@LINE-3]]:11: error: `len(...)` can't be compiled yet
+# CHECK: 4 errors and 1 warning generated.

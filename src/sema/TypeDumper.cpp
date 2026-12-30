@@ -57,8 +57,10 @@ void TypeDumper::function(const FuncDecl* fn, const std::string& indent) {
     }
     out_ += ")";
     // The return type as written; the checker's view of it shows up in each `return`.
-    if (fn->returnType) out_ += " -> " + std::string(sources_.text(fn->returnType->span));
-    else out_ += " -> void";
+    if (fn->returnType)
+        out_ += " -> " + std::string(sources_.text(fn->returnType->span));
+    else
+        out_ += " -> void";
     out_ += "\n";
     if (fn->body) block(fn->body, indent + "  ");
 }

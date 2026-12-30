@@ -1,0 +1,12 @@
+# A negative shift amount.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    n = -1
+    print(8 >> n)
+
+# CHECK:      panic: shift amount out of range (must be 0 to 63)
+# CHECK-NEXT:   at main ({{.*}}shift-negative.adr:8)
+# CHECK-NEXT: exit code: 101

@@ -6,12 +6,12 @@ namespace alder {
 
 std::string_view tokenKindName(TokenKind kind) {
     switch (kind) {
-#define X(name, dump)                                                                              \
+#define X(name, dump) \
     case TokenKind::name: return dump;
         ALDER_SPECIAL_TOKENS(X)
         ALDER_PUNCTUATION(X)
 #undef X
-#define KEYWORD(name, spelling)                                                                    \
+#define KEYWORD(name, spelling) \
     case TokenKind::name: return "kw_" spelling;
         ALDER_KEYWORDS(KEYWORD)
 #undef KEYWORD
@@ -36,8 +36,7 @@ bool isKeyword(TokenKind kind) {
         ALDER_KEYWORDS(KEYWORD)
 #undef KEYWORD
         return true;
-    default:
-        return false;
+    default: return false;
     }
 }
 

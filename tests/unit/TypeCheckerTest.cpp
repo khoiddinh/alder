@@ -1,9 +1,10 @@
+#include "sema/TypeChecker.h"
+
 #include "basic/Diagnostic.h"
 #include "basic/SourceManager.h"
 #include "lex/Lexer.h"
 #include "parse/Parser.h"
 #include "sema/Resolver.h"
-#include "sema/TypeChecker.h"
 #include "sema/TypeDumper.h"
 
 #include <gtest/gtest.h>
@@ -74,7 +75,8 @@ bool contains(const std::vector<std::string>& list, const std::string& needle) {
 bool contains(const std::string& text, const std::string& needle) { return text.find(needle) != std::string::npos; }
 
 #define EXPECT_CLEAN(c) EXPECT_TRUE((c)->errors().empty()) << (c)->all()
-#define EXPECT_ERROR(c, text) EXPECT_TRUE(contains((c)->errors(), text)) << "missing error: " << text << "\ngot:\n" << (c)->all()
+#define EXPECT_ERROR(c, text) \
+    EXPECT_TRUE(contains((c)->errors(), text)) << "missing error: " << text << "\ngot:\n" << (c)->all()
 
 } // namespace
 
@@ -293,6 +295,26 @@ TEST(TypeCheckerTest, Conversions) {
     EXPECT_TRUE(contains(d, "d: string"));
 }
 
+TEST(TypeCheckerTest, FloatLiteralsConvertToInt) {
+    // A float literal is converted from `float`, not checked as an `int`.
+    auto c = body("    a = int(3.9)\n    b = int(-2.5)\n    c = int{8}(1.5)\n    d = uint(7)\n    print(a, b, c, d)\n");
+    EXPECT_CLEAN(c);
+    EXPECT_TRUE(contains(c->dump(), "c: int{8}"));
+}
+
+TEST(TypeCheckerTest, MathBuiltinsKeepFloatLiteralsFloat) {
+    auto c =
+        body("    a = abs(-2.5)\n    b = abs(-3)\n    c = min(1.5, 0.5)\n    d = max(2, 7)\n    e = pow(2.0, 0.5)\n"
+             "    print(a, b, c, d, e)\n");
+    EXPECT_CLEAN(c);
+    std::string d = c->dump();
+    EXPECT_TRUE(contains(d, "a: float"));
+    EXPECT_TRUE(contains(d, "b: int"));
+    EXPECT_TRUE(contains(d, "c: float"));
+    EXPECT_TRUE(contains(d, "d: int"));
+    EXPECT_TRUE(contains(d, "e: float"));
+}
+
 TEST(TypeCheckerTest, MixedSizesNeedConversion) {
     auto c = body("    small: int{32} = 7\n    big = 9\n    print(small + big)\n    print(small + 1)\n");
     EXPECT_ERROR(c, "`+` can't be used on `int{32}` and `int`");
@@ -316,8 +338,9 @@ TEST(TypeCheckerTest, MatchBoolTrueAndFalseIsExhaustive) {
 }
 
 TEST(TypeCheckerTest, MatchCaseTypeAndDuplicates) {
-    auto c = body("    s = \"a\"\n    match s:\n        case \"a\":\n            pass\n        case 1:\n            pass\n"
-                  "        case \"a\":\n            pass\n        case _:\n            pass\n");
+    auto c =
+        body("    s = \"a\"\n    match s:\n        case \"a\":\n            pass\n        case 1:\n            pass\n"
+             "        case \"a\":\n            pass\n        case _:\n            pass\n");
     EXPECT_ERROR(c, "this case should be `string`, but it's `int`");
     EXPECT_ERROR(c, "this value is already handled");
 }
@@ -489,11 +512,12 @@ TEST(TypeCheckerTest, ConstantErrors) {
 // ---- classes and structs ----
 
 TEST(TypeCheckerTest, ConstructorsAndMembers) {
-    auto c = check("class Animal:\n    name: string\n    fn __init__(self, name: string) -> void:\n"
-                   "        self.name = name\n    fn speak(self) -> string:\n        return self.name\n"
-                   "struct Vec:\n    x: float\n    y: float = 0.0\n"
-                   "fn main() -> void:\n    a = Animal(\"rex\")\n    s = a.speak()\n    v = Vec(1.0)\n    w = Vec(1.0, 2.0)\n"
-                   "    print(s, v.x + w.y)\n    Animal(3)\n    Vec()\n    print(a.nme)\n    a.speak(1)\n");
+    auto c = check(
+        "class Animal:\n    name: string\n    fn __init__(self, name: string) -> void:\n"
+        "        self.name = name\n    fn speak(self) -> string:\n        return self.name\n"
+        "struct Vec:\n    x: float\n    y: float = 0.0\n"
+        "fn main() -> void:\n    a = Animal(\"rex\")\n    s = a.speak()\n    v = Vec(1.0)\n    w = Vec(1.0, 2.0)\n"
+        "    print(s, v.x + w.y)\n    Animal(3)\n    Vec()\n    print(a.nme)\n    a.speak(1)\n");
     EXPECT_ERROR(c, "argument 1 (`name`) should be `string`, but it's `int`");
     EXPECT_ERROR(c, "`Vec` takes 1 to 2 arguments, but 0 were given");
     EXPECT_ERROR(c, "`Animal` has no member `nme`");
@@ -530,8 +554,9 @@ TEST(TypeCheckerTest, ErrorClassesAndExcept) {
 }
 
 TEST(TypeCheckerTest, StaticMembers) {
-    auto c = check("class C:\n    static count: int = 0\n    static fn make() -> C:\n        return C()\n"
-                   "fn main() -> void:\n    C.count = C.count + 1\n    x = C.make()\n    print(x)\n    C.count = \"a\"\n");
+    auto c =
+        check("class C:\n    static count: int = 0\n    static fn make() -> C:\n        return C()\n"
+              "fn main() -> void:\n    C.count = C.count + 1\n    x = C.make()\n    print(x)\n    C.count = \"a\"\n");
     EXPECT_ERROR(c, "the assigned value should be `int`, but it's `string`");
     EXPECT_EQ(c->errors().size(), 1u) << c->all();
 }
@@ -556,4 +581,29 @@ TEST(TypeCheckerTest, ThreadsAndChannels) {
     EXPECT_TRUE(contains(d, "t: thread[int]"));
     EXPECT_TRUE(contains(d, "r: int"));
     EXPECT_TRUE(contains(d, "ch: channel[int]"));
+}
+
+// ---- compound assignment ----
+
+TEST(TypeCheckerTest, CompoundAssignment) {
+    auto c = body(
+        "    x = 1\n    x += 2\n    x <<= 1\n    x >>>= 1\n    f = 1.5\n    f /= 2\n    s = \"a\"\n    s += \"b\"\n"
+        "    xs = [1]\n    xs += [2, 3]\n    print(x, f, s, xs)\n");
+    EXPECT_CLEAN(c);
+}
+
+TEST(TypeCheckerTest, CompoundAssignmentErrors) {
+    auto c = check("fn g(final ys: list[int]) -> void:\n    ys += [1]\n"
+                   "fn main() -> void:\n    final k = 1\n    k += 1\n    f = 1.5\n    n = 2\n    f += n\n"
+                   "    xs = [1]\n    xs += [\"a\"]\n    s = \"x\"\n    s[0] += \"y\"\n");
+    EXPECT_ERROR(c, "`ys` is a `final` parameter, so it can't be extended with `+=`");
+    EXPECT_ERROR(c, "`k` is final and can't be reassigned");
+    EXPECT_ERROR(c, "`+` can't be used on `float` and `int`");
+    EXPECT_ERROR(c, "list element 1 should be `int`, but it's `string`");
+    EXPECT_ERROR(c, "strings can't be modified");
+}
+
+TEST(TypeCheckerTest, RangeOnlyAsTheLoopIterableItself) {
+    auto c = body("    for x in [range(3)]:\n        print(x)\n");
+    EXPECT_ERROR(c, "`range(...)` can only be used directly in a `for` loop");
 }

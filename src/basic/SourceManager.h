@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,7 +40,8 @@ struct LineColumn {
 class SourceManager {
 public:
     /// Read a file from disk. On failure returns nullopt and, if given, fills `error`.
-    std::optional<FileID> addFile(const std::string& path, std::string* error = nullptr);
+    /// The file's ID, or an error message for the user.
+    std::expected<FileID, std::string> addFile(const std::string& path);
 
     /// Register in-memory text under a display name (used by tests and the REPL-style tools).
     FileID addBuffer(std::string name, std::string text);

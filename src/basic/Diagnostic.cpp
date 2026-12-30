@@ -57,8 +57,7 @@ DiagnosticBuilder& DiagnosticBuilder::help(std::string message) {
 
 // ---- DiagnosticEngine ----
 
-DiagnosticBuilder DiagnosticEngine::add(Severity severity, std::optional<SourceSpan> span,
-                                        std::string message) {
+DiagnosticBuilder DiagnosticEngine::add(Severity severity, std::optional<SourceSpan> span, std::string message) {
     diagnostics_.push_back({severity, std::move(message), span, {}});
     return DiagnosticBuilder(*this, diagnostics_.size() - 1);
 }
@@ -90,13 +89,13 @@ size_t DiagnosticEngine::warningCount() const {
 }
 
 std::string DiagnosticEngine::render(const Diagnostic& diagnostic) const {
-    std::string out;
-    renderOne(out, diagnostic, /*isChild=*/false);
-    for (const Diagnostic& child : diagnostic.children) renderOne(out, child, /*isChild=*/true);
+    std::string out = renderOne(diagnostic, /*isChild=*/false);
+    for (const Diagnostic& child : diagnostic.children) out += renderOne(child, /*isChild=*/true);
     return out;
 }
 
-void DiagnosticEngine::renderOne(std::string& out, const Diagnostic& d, bool isChild) const {
+std::string DiagnosticEngine::renderOne(const Diagnostic& d, bool isChild) const {
+    std::string out;
     const char* color = useColor_ ? severityColor(d.severity) : "";
     const char* bold = useColor_ ? kBold : "";
     const char* reset = useColor_ ? kReset : "";
@@ -105,8 +104,7 @@ void DiagnosticEngine::renderOne(std::string& out, const Diagnostic& d, bool isC
         // file:line:col: severity: message
         LineColumn lc = sources_.lineColumn(d.span->file, d.span->begin);
         out += bold;
-        out += sources_.name(d.span->file) + ":" + std::to_string(lc.line) + ":" +
-               std::to_string(lc.column) + ": ";
+        out += sources_.name(d.span->file) + ":" + std::to_string(lc.line) + ":" + std::to_string(lc.column) + ": ";
         out += reset;
     } else if (isChild) {
         out += "  "; // location-less notes and help lines are indented under their parent
@@ -121,10 +119,12 @@ void DiagnosticEngine::renderOne(std::string& out, const Diagnostic& d, bool isC
     out += reset;
     out += "\n";
 
-    if (d.span) renderSnippet(out, *d.span);
+    if (d.span) out += renderSnippet(*d.span);
+    return out;
 }
 
-void DiagnosticEngine::renderSnippet(std::string& out, SourceSpan span) const {
+std::string DiagnosticEngine::renderSnippet(SourceSpan span) const {
+    std::string out;
     LineColumn lc = sources_.lineColumn(span.file, span.begin);
     std::string_view line = sources_.lineText(span.file, lc.line);
 
@@ -150,6 +150,7 @@ void DiagnosticEngine::renderSnippet(std::string& out, SourceSpan span) const {
     if (width > 1) out += std::string(width - 1, '~');
     if (useColor_) out += kReset;
     out += "\n";
+    return out;
 }
 
 void DiagnosticEngine::printAll(std::ostream& os) const {

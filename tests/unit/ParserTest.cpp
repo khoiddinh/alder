@@ -1,8 +1,9 @@
+#include "parse/Parser.h"
+
 #include "basic/Diagnostic.h"
 #include "basic/SourceManager.h"
 #include "lex/Lexer.h"
 #include "parse/ASTPrinter.h"
-#include "parse/Parser.h"
 
 #include <gtest/gtest.h>
 #include <llvm/Support/Casting.h>
@@ -51,7 +52,6 @@ std::string expr(const std::string& text) {
     if (!e || p.diags.hasErrors()) return "<fail>";
     return ASTPrinter().printExpr(e);
 }
-
 
 } // namespace
 
@@ -394,4 +394,11 @@ TEST(ParserTest, ErrorLocations) {
     LineColumn lc = p->sources.lineColumn(d.span->file, d.span->begin);
     EXPECT_EQ(lc.line, 2u);
     EXPECT_EQ(lc.column, 12u);
+}
+
+TEST(ParserTest, CompoundAssignment) {
+    std::string d = dump("fn f() -> void:\n    x += 1\n    xs[i] *= 2\n    p.n >>>= k + 1\n");
+    EXPECT_NE(d.find("assign x += 1"), std::string::npos) << d;
+    EXPECT_NE(d.find("assign (index xs i) *= 2"), std::string::npos) << d;
+    EXPECT_NE(d.find("assign (. p n) >>>= (+ k 1)"), std::string::npos) << d;
 }

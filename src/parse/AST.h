@@ -3,6 +3,7 @@
 #include "basic/SourceManager.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -136,7 +137,7 @@ protected:
     using Node::Node;
 };
 
-#define ALDER_NODE_CLASSOF(K)                                                                      \
+#define ALDER_NODE_CLASSOF(K) \
     static bool classof(const Node* n) { return n->kind() == NodeKind::K; }
 
 // ============================================================================
@@ -181,7 +182,8 @@ public:
 
 class StringLiteralExpr : public Expr {
 public:
-    StringLiteralExpr(SourceSpan span, std::string value) : Expr(NodeKind::StringLiteral, span), value(std::move(value)) {}
+    StringLiteralExpr(SourceSpan span, std::string value)
+        : Expr(NodeKind::StringLiteral, span), value(std::move(value)) {}
     std::string value; // escapes already applied
     ALDER_NODE_CLASSOF(StringLiteral)
 };
@@ -382,11 +384,13 @@ public:
 /// `target = value`. When the target is a new name this declares it (decided in §4).
 class AssignStmt : public Stmt {
 public:
-    AssignStmt(SourceSpan span, Expr* target, Expr* value) : Stmt(NodeKind::AssignStmt, span), target(target), value(value) {}
+    AssignStmt(SourceSpan span, Expr* target, Expr* value)
+        : Stmt(NodeKind::AssignStmt, span), target(target), value(value) {}
     Expr* target;
     Expr* value;
     bool declares = false;      // set by name resolution
     Symbol* declared = nullptr; // the new variable when `declares`
+    std::optional<BinaryOp> op; // `x += v` etc.: the operator; never declares
     ALDER_NODE_CLASSOF(AssignStmt)
 };
 

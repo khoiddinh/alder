@@ -1,0 +1,35 @@
+# `and`, `or` and comparison chains evaluate each operand at most once, left to right, and
+# stop as soon as the result is known.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+fn noisy(label: int, result: bool) -> bool:
+    print("eval", label)
+    return result
+
+fn value(label: int, v: int) -> int:
+    print("eval", label)
+    return v
+
+fn main() -> void:
+    print(noisy(1, false) and noisy(2, true))
+    # CHECK:      eval 1
+    # CHECK-NEXT: false
+    print(noisy(3, true) or noisy(4, true))
+    # CHECK-NEXT: eval 3
+    # CHECK-NEXT: true
+    print(noisy(5, true) and noisy(6, false) or noisy(7, true))
+    # CHECK-NEXT: eval 5
+    # CHECK-NEXT: eval 6
+    # CHECK-NEXT: eval 7
+    # CHECK-NEXT: true
+    print(value(8, 1) < value(9, 5) < value(10, 3))
+    # CHECK-NEXT: eval 8
+    # CHECK-NEXT: eval 9
+    # CHECK-NEXT: eval 10
+    # CHECK-NEXT: false
+    print(value(11, 5) < value(12, 1) < value(13, 3))
+    # CHECK-NEXT: eval 11
+    # CHECK-NEXT: eval 12
+    # CHECK-NEXT: false

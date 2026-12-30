@@ -717,6 +717,10 @@
           "match": "->"
         },
         {
+          "name": "keyword.operator.assignment.augmented.alder",
+          "match": ">>>=|<<=|>>=|\\+=|-=|\\*=|/="
+        },
+        {
           "name": "keyword.operator.bitwise.shift.alder",
           "match": ">>>|<<|>>"
         },

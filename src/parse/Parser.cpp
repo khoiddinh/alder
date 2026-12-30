@@ -6,6 +6,20 @@ namespace alder {
 
 namespace {
 
+/// The operator of a compound assignment token (`+=` gives Add).
+std::optional<BinaryOp> compoundAssignOp(TokenKind kind) {
+    switch (kind) {
+    case TokenKind::PlusAssign: return BinaryOp::Add;
+    case TokenKind::MinusAssign: return BinaryOp::Sub;
+    case TokenKind::StarAssign: return BinaryOp::Mul;
+    case TokenKind::SlashAssign: return BinaryOp::Div;
+    case TokenKind::ShiftLeftAssign: return BinaryOp::Shl;
+    case TokenKind::ShiftRightAssign: return BinaryOp::Shr;
+    case TokenKind::LogicalShiftRightAssign: return BinaryOp::LShr;
+    default: return std::nullopt;
+    }
+}
+
 // Binding strength of infix operators (higher binds tighter). All six comparisons share
 // one level so they can chain: `a < b <= c` means `a < b and b <= c`.
 constexpr int kPrecOr = 1;
@@ -388,8 +402,7 @@ void Parser::parseClassMember(ClassDecl* cls) {
         const Token& nameTok = advance();
         auto* field = ctx_.make<FieldDecl>(start, std::string(nameTok.text), nameTok.span);
         field->isStatic = isStatic;
-        if (!check(TokenKind::Colon))
-            fail("field `" + field->name + "` needs a type, like `" + field->name + ": int`");
+        if (!check(TokenKind::Colon)) fail("field `" + field->name + "` needs a type, like `" + field->name + ": int`");
         advance();
         field->type = parseType();
         if (accept(TokenKind::Assign)) field->init = parseExpr();
@@ -450,7 +463,7 @@ BlockStmt* Parser::parseBlock() {
             return block;
         }
         advance();
-        parseStatementsUntilDedent(block->stmts);
+        block->stmts = parseStatementsUntilDedent();
         accept(TokenKind::Dedent);
     } else {
         // One-line block: `if done: return`
@@ -461,7 +474,8 @@ BlockStmt* Parser::parseBlock() {
     return block;
 }
 
-void Parser::parseStatementsUntilDedent(std::vector<Stmt*>& out) {
+std::vector<Stmt*> Parser::parseStatementsUntilDedent() {
+    std::vector<Stmt*> out;
     while (!check(TokenKind::Dedent) && !check(TokenKind::Eof)) {
         try {
             if (Stmt* s = parseStatement()) out.push_back(s);
@@ -469,6 +483,7 @@ void Parser::parseStatementsUntilDedent(std::vector<Stmt*>& out) {
             synchronize();
         }
     }
+    return out;
 }
 
 void Parser::expectEndOfStatement() {
@@ -560,6 +575,13 @@ Stmt* Parser::parseSimpleStatement() {
     if (accept(TokenKind::Assign)) {
         Expr* value = parseExpr();
         return ctx_.make<AssignStmt>(spanFrom(start), expr, value);
+    }
+    if (std::optional<BinaryOp> op = compoundAssignOp(cur().kind)) {
+        advance();
+        Expr* value = parseExpr();
+        auto* assign = ctx_.make<AssignStmt>(spanFrom(start), expr, value);
+        assign->op = op;
+        return assign;
     }
     return ctx_.make<ExprStmt>(spanFrom(start), expr);
 }
@@ -698,8 +720,7 @@ Stmt* Parser::parseTry() {
     while (check(TokenKind::KwExcept)) {
         ExceptClause clause;
         SourceSpan clauseStart = advance().span;
-        if (check(TokenKind::Colon))
-            fail("`except` needs an error type; write `except Error:` to catch every error");
+        if (check(TokenKind::Colon)) fail("`except` needs an error type; write `except Error:` to catch every error");
         clause.types = parseTypeList();
         if (accept(TokenKind::KwAs)) {
             const Token& name = expect(TokenKind::Identifier, "a name after `as`");
@@ -925,7 +946,8 @@ Expr* Parser::parseBracketSuffix(Expr* base, bool isBrace) {
         return slice;
     }
     if (isBrace) {
-        if (check(TokenKind::Comma)) fail("expected ':' (for a view like `xs{1:3}`) or '}' (for a size like `int{32}`)");
+        if (check(TokenKind::Comma))
+            fail("expected ':' (for a view like `xs{1:3}`) or '}' (for a size like `int{32}`)");
         expect(close, closeWhat);
         return ctx_.make<SizedExpr>(spanFrom(start), base, first);
     }

@@ -39,13 +39,15 @@ Each feature below comes with a short **Design note** explaining why it works th
 
 ## Compiling
 
-*(planned, §6 onward)*
+*(available now for programs using numbers, bools, functions, `ref` parameters, globals and control flow, §6; strings and lists §7, the rest as marked)*
 
 ```
 alderc <source.adr>                 # compile to a binary named after the source file
 alderc <source.adr> -o <binary>     # choose the binary name
 alderc <source.adr> -O2             # optimisation level -O0..-O3 (default -O0)
 ```
+
+A program starts at `fn main()`, which takes no parameters and returns `void` or an `int`. The `int` is the process exit code. Global variables are set, in file order, before `main` runs. When a program uses something that can't be compiled yet, `alderc` says so and names the `plan.md` section that adds it.
 
 Developer and debugging flags:
 
@@ -54,14 +56,14 @@ Developer and debugging flags:
 | `--dump-tokens` | print the token stream (available now) |
 | `--dump-ast` | print the syntax tree: declarations and statements as an indented outline, expressions as S-expressions like `(+ 1 (* 2 3))` (available now) |
 | `--dump-types` | print every declaration with its type: globals, fields, signatures, and each local variable and binding with its inferred type (available now) |
-| `--emit-llvm` | write LLVM IR (`.ll`) instead of a binary |
-| `-S` / `-c` | write assembly / an object file |
+| `--emit-llvm` | write LLVM IR (`.ll`) instead of a binary (available now) |
+| `-S` / `-c` | write assembly (`.s`) / an object file (`.o`) (available now); `-o -` writes IR or assembly to the terminal |
 | `-g` | include debug info |
 | `--sanitize=address\|thread` | build with AddressSanitizer / ThreadSanitizer |
 | `--rc-stats` | at exit, print how many heap objects were allocated and freed |
 | `-D NAME=value` | override a top-level `const` (see [Build configuration](#build-configuration-with--d)) |
 
-`alderc` needs no external C++ compiler. It uses LLVM to produce machine code and links with the system linker through `clang`.
+`alderc` needs no external C++ compiler. It uses LLVM to produce machine code, then links it with Alder's small runtime library using the system C compiler (`cc`) as the linker driver, since `cc` knows where the C library is. On macOS that's the Xcode command-line tools.
 
 ---
 
@@ -381,11 +383,14 @@ A `.` after an integer only starts a fraction when a digit follows, so `1.bits` 
 | String | `+` concatenates two strings |
 | Comparison | `== != < <= > >=` |
 | Logical | `and or not` (short-circuit) |
-| Shifts | `<<`, `>>` (arithmetic), `>>>` (logical) |
+| Shifts | `<<`, `>>` (arithmetic), `>>>` (logical); shifting by a negative amount or by the type's width or more panics |
 | Assignment | `=` (targets: variable, `a[i]`, `obj.field`) |
+| Compound assignment | `+= -= *= /= <<= >>= >>>=` |
 | Member | `obj.field`, `obj.method(...)`, `Class.static_member` |
 
 Classes can define these operators for their own types with [dunder methods](#dunder-methods).
+
+`x += v` means `x = x + v`, and likewise for the others, with two differences. The target is evaluated only once, so `xs[next()] += 1` calls `next` once. And a compound assignment never declares a variable: `total += 1` is an error unless `total` already exists. On a list, `xs += ys` appends the elements of `ys` to `xs` **in place**, as in Python, so other references to the same list see them (and it's an error through a `final` name). `xs = xs + ys` instead builds a new list. Compound assignments are statements, not expressions.
 
 ### Precedence (high to low)
 
@@ -551,7 +556,7 @@ for (i: int, v: int) in pairs:   # several bindings
     print(i)
 ```
 
-Conditions must be `bool`. There is no implicit truthiness, so write `len(xs) > 0`, not `xs`. `break` and `continue` work in `while` and `for` *(planned, §6)*.
+Conditions must be `bool`. There is no implicit truthiness, so write `len(xs) > 0`, not `xs`. `break` and `continue` work in `while` and `for`.
 
 `pass` is a statement that does nothing. Use it where a block is required but there's nothing to do:
 
@@ -569,7 +574,7 @@ class Empty:
 
 ## `match`
 
-*(checks implemented, §5; codegen §6; optionals §11)*
+*(numbers and bools available now, §6; strings §7; optionals §11)*
 
 `match` picks a branch by value. The compiler checks that it is **exhaustive**: every possible value must be handled.
 
@@ -942,7 +947,7 @@ An optional **must be opened with `match`** (OCaml-style). Using `n.value` direc
 
 ## Errors
 
-*(planned: panics §6–7, errors §12)*
+*(panics from `panic`, `assert`, division by zero, bad shifts and a zero `range` step available now, §6; index panics §7; integer overflow §17; stack traces §24; errors §12)*
 
 Alder separates two kinds of errors:
 
@@ -966,7 +971,7 @@ panic: index 10 out of range for list of length 3
   at main (app.adr:12)
 ```
 
-A panic means the program has a bug, so nothing can catch it, not even a thread boundary. A panic in any thread stops the whole program.
+A panic means the program has a bug, so nothing can catch it, not even a thread boundary. A panic in any thread stops the whole program. Output printed before the panic is flushed first, the message goes to stderr, and the exit code is 101. For now the trace shows only where the panic happened; full stack traces come with `-g` *(planned, §24)*.
 
 ### Raising errors
 
@@ -1082,7 +1087,7 @@ n = len(nums)           # number of elements (also works on strings, and on clas
 for i in range(5):        # 0 1 2 3 4
 for i in range(2, 5):     # 2 3 4
 ```
-`for … in range(…)` compiles to a plain counting loop and allocates nothing. `range` and `enumerate` can only be used directly in a `for` loop.
+`range(start, stop, step)` counts down with a negative step (`range(10, 0, -3)` is 10 7 4 1), and a zero step panics. Assigning to the loop variable inside the body doesn't change the iteration, as in Python. `for … in range(…)` compiles to a plain counting loop and allocates nothing. `range` and `enumerate` can only be used directly in a `for` loop.
 
 ### Conversions
 ```python

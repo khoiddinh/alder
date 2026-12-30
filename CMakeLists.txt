@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(alder VERSION 0.1.0 LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -39,6 +39,9 @@ add_library(alder_core STATIC
   src/sema/TypeChecker.cpp
   src/sema/TypeCheckerExpr.cpp
   src/sema/TypeDumper.cpp
+  src/codegen/IRGen.cpp
+  src/codegen/IRGenExpr.cpp
+  src/codegen/Backend.cpp
 )
 target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(alder_core PUBLIC ${LLVM_DEFINITIONS_LIST})
@@ -46,14 +49,22 @@ target_compile_definitions(alder_core PUBLIC ALDER_VERSION="${PROJECT_VERSION}")
 if(LLVM_LINK_LLVM_DYLIB)
   target_link_libraries(alder_core PUBLIC LLVM)
 else()
-  llvm_map_components_to_libnames(ALDER_LLVM_LIBS support core)
+  llvm_map_components_to_libnames(ALDER_LLVM_LIBS support core transformutils passes target native)
   target_link_libraries(alder_core PUBLIC ${ALDER_LLVM_LIBS})
 endif()
 target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
+# ---- Runtime library (linked into every compiled Alder program) ----
+add_library(alder_rt STATIC runtime/core.c)
+set_target_properties(alder_rt PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
+
 # ---- Compiler executable ----
 add_executable(alderc src/driver/main.cpp)
 target_link_libraries(alderc PRIVATE alder_core)
+add_dependencies(alderc alder_rt)
+# Where alderc finds the runtime when linking (overridable with ALDER_RUNTIME at run time).
+target_compile_definitions(alderc PRIVATE ALDER_RUNTIME_LIB="$<TARGET_FILE:alder_rt>")
 
 # ---- Unit tests (GoogleTest) ----
 include(FetchContent)
@@ -82,11 +93,13 @@ gtest_discover_tests(alder_unit_tests)
 # ---- Golden tests (lit + FileCheck) ----
 find_program(LIT_EXECUTABLE NAMES lit llvm-lit)
 find_program(FILECHECK_EXECUTABLE NAMES FileCheck HINTS ${LLVM_TOOLS_BINARY_DIR})
-if(LIT_EXECUTABLE AND FILECHECK_EXECUTABLE)
+find_program(SPLIT_FILE_EXECUTABLE NAMES split-file HINTS ${LLVM_TOOLS_BINARY_DIR})
+if(LIT_EXECUTABLE AND FILECHECK_EXECUTABLE AND SPLIT_FILE_EXECUTABLE)
   add_test(NAME lit
     COMMAND ${LIT_EXECUTABLE} -sv ${CMAKE_SOURCE_DIR}/tests/lit
       --param alderc=$<TARGET_FILE:alderc>
-      --param filecheck=${FILECHECK_EXECUTABLE})
+      --param filecheck=${FILECHECK_EXECUTABLE}
+      --param split-file=${SPLIT_FILE_EXECUTABLE})
 else()
-  message(WARNING "lit or FileCheck not found: golden tests disabled (pip install lit)")
+  message(WARNING "lit, FileCheck or split-file not found: golden tests disabled (pip install lit)")
 endif()

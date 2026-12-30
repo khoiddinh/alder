@@ -1,0 +1,44 @@
+# `ref` parameters write to the caller's variable; globals are set before `main` runs, in
+# file order.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+fn swap(ref x: int, ref y: int) -> void:
+    t = x
+    x = y
+    y = t
+
+fn bump(ref n: int) -> void:
+    n += 1
+
+fn twice(ref n: int) -> void:
+    bump(ref n)
+    bump(ref n)
+
+fn square(n: int) -> int:
+    return n * n
+
+BASE = square(4)
+counter = BASE + 1
+final RATE = 0.5
+
+fn tick() -> void:
+    counter += 1
+
+fn main() -> void:
+    a = 1
+    b = 2
+    swap(ref a, ref b)
+    print(a, b)
+    # CHECK: 2 1
+    twice(ref a)
+    print(a)
+    # CHECK-NEXT: 4
+    print(BASE, counter, RATE)
+    # CHECK-NEXT: 16 17 0.5
+    tick()
+    tick()
+    bump(ref counter)
+    print(counter)
+    # CHECK-NEXT: 20

@@ -27,10 +27,9 @@ TEST(Diagnostic, SingleCaretForEmptySpan) {
     DiagnosticEngine diags(sm);
     diags.error(SourceSpan::at(f, 10), "expected an expression");
 
-    EXPECT_EQ(diags.render(diags.diagnostics()[0]),
-              "app.adr:2:5: error: expected an expression\n"
-              "   2 | y = \n"
-              "     |     ^\n");
+    EXPECT_EQ(diags.render(diags.diagnostics()[0]), "app.adr:2:5: error: expected an expression\n"
+                                                    "   2 | y = \n"
+                                                    "     |     ^\n");
 }
 
 TEST(Diagnostic, UnderlinesMultiCharacterSpan) {
@@ -39,10 +38,9 @@ TEST(Diagnostic, UnderlinesMultiCharacterSpan) {
     DiagnosticEngine diags(sm);
     diags.error(spanOf(sm, f, "totl"), "undefined name `totl`");
 
-    EXPECT_EQ(diags.render(diags.diagnostics()[0]),
-              "app.adr:1:9: error: undefined name `totl`\n"
-              "   1 | total = totl + 1\n"
-              "     |         ^~~~\n");
+    EXPECT_EQ(diags.render(diags.diagnostics()[0]), "app.adr:1:9: error: undefined name `totl`\n"
+                                                    "   1 | total = totl + 1\n"
+                                                    "     |         ^~~~\n");
 }
 
 TEST(Diagnostic, TabsBeforeTheSpanKeepTheMarkerAligned) {
@@ -51,10 +49,9 @@ TEST(Diagnostic, TabsBeforeTheSpanKeepTheMarkerAligned) {
     DiagnosticEngine diags(sm);
     diags.error(spanOf(sm, f, "\"no\""), "expected int, found string");
 
-    EXPECT_EQ(diags.render(diags.diagnostics()[0]),
-              "tabs.adr:2:10: error: expected int, found string\n"
-              "   2 | \t\treturn \"no\"\n"
-              "     | \t\t       ^~~~\n");
+    EXPECT_EQ(diags.render(diags.diagnostics()[0]), "tabs.adr:2:10: error: expected int, found string\n"
+                                                    "   2 | \t\treturn \"no\"\n"
+                                                    "     | \t\t       ^~~~\n");
 }
 
 TEST(Diagnostic, MultiLineSpanUnderlinesToEndOfFirstLine) {
@@ -63,10 +60,9 @@ TEST(Diagnostic, MultiLineSpanUnderlinesToEndOfFirstLine) {
     DiagnosticEngine diags(sm);
     diags.error(spanOf(sm, f, "add(1,\n        2)"), "wrong call");
 
-    EXPECT_EQ(diags.render(diags.diagnostics()[0]),
-              "m.adr:1:5: error: wrong call\n"
-              "   1 | x = add(1,\n"
-              "     |     ^~~~~~\n");
+    EXPECT_EQ(diags.render(diags.diagnostics()[0]), "m.adr:1:5: error: wrong call\n"
+                                                    "   1 | x = add(1,\n"
+                                                    "     |     ^~~~~~\n");
 }
 
 TEST(Diagnostic, NotesAndHelpFollowTheError) {
@@ -78,15 +74,14 @@ TEST(Diagnostic, NotesAndHelpFollowTheError) {
         .note("`final` values are deeply unmodifiable")
         .help("remove `final` to allow reassignment");
 
-    EXPECT_EQ(diags.render(diags.diagnostics()[0]),
-              "app.adr:2:1: error: `x` is final and can't be reassigned\n"
-              "   2 | x = 4\n"
-              "     | ^~~~~\n"
-              "app.adr:1:7: note: declared here\n"
-              "   1 | final x = 3\n"
-              "     |       ^\n"
-              "  note: `final` values are deeply unmodifiable\n"
-              "  help: remove `final` to allow reassignment\n");
+    EXPECT_EQ(diags.render(diags.diagnostics()[0]), "app.adr:2:1: error: `x` is final and can't be reassigned\n"
+                                                    "   2 | x = 4\n"
+                                                    "     | ^~~~~\n"
+                                                    "app.adr:1:7: note: declared here\n"
+                                                    "   1 | final x = 3\n"
+                                                    "     |       ^\n"
+                                                    "  note: `final` values are deeply unmodifiable\n"
+                                                    "  help: remove `final` to allow reassignment\n");
 }
 
 TEST(Diagnostic, DiagnosticWithoutLocation) {
@@ -105,10 +100,9 @@ TEST(Diagnostic, WideLineNumbersGrowTheGutter) {
     DiagnosticEngine diags(sm);
     diags.warning(spanOf(sm, f, "bad"), "suspicious");
 
-    EXPECT_EQ(diags.render(diags.diagnostics()[0]),
-              "big.adr:12346:1: warning: suspicious\n"
-              "12346 | bad\n"
-              "      | ^~~\n");
+    EXPECT_EQ(diags.render(diags.diagnostics()[0]), "big.adr:12346:1: warning: suspicious\n"
+                                                    "12346 | bad\n"
+                                                    "      | ^~~\n");
 }
 
 TEST(Diagnostic, CountsAndCollectsEverything) {

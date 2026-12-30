@@ -1,0 +1,45 @@
+# Arithmetic, comparisons, shifts, conversions and math builtins, printed like Python.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+fn main() -> void:
+    a = 17
+    b = -17
+    print(a + 3, a - 20, a * 3, a / 5, b / 5, 7 / -2)
+    # CHECK: 20 -3 51 3 -3 -3
+    print(0.1 + 0.2, 1.0 / 3.0, 2.5 * 4.0, -0.0, 1e100, 1e-7, 123456789.0)
+    # CHECK-NEXT: 0.30000000000000004 0.3333333333333333 10.0 -0.0 1e+100 1e-07 123456789.0
+    print(a << 2, b >> 2, b >>> 60, 1 << 62)
+    # CHECK-NEXT: 68 -5 15 4611686018427387904
+    print(a == 17, a != 17, b < a, 1 < 2 < 3, 3 > 2 > 2, not (a > 0))
+    # CHECK-NEXT: true false true true false false
+    print(int(3.9), int(-3.9), float(3), floor(-2.5), ceil(2.1), int(true))
+    # CHECK-NEXT: 3 -3 3.0 -3 3 1
+    print(abs(-4), abs(-2.5), min(5, 2, 8), max(1.5, 0.5), pow(3, 4), pow(2.0, 0.5), sqrt(16.0))
+    # CHECK-NEXT: 4 2.5 2 1.5 81 1.4142135623730951 4.0
+
+    # Sized integers wrap until overflow checking arrives (§17).
+    small: int{8} = 127
+    small += 1
+    byte: uint{8} = 255
+    print(small, byte + 1, int{8}(a * 20), uint(a))
+    # CHECK-NEXT: -128 0 84 17
+    single: float{32} = 0.1
+    print(single, single * 3.0, float{64}(single))
+    # CHECK-NEXT: 0.1 0.3 0.10000000149011612
+
+    # Compound assignment
+    x = 10
+    x += 5
+    x -= 1
+    x *= 3
+    x /= 4
+    x <<= 3
+    x >>= 1
+    print(x)
+    # CHECK-NEXT: 40
+    m = -1
+    m >>>= 60
+    print(m)
+    # CHECK-NEXT: 15

@@ -2,8 +2,10 @@
 
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/Casting.h>
+#include <llvm/Support/SaveAndRestore.h>
 
 #include <algorithm>
+#include <functional>
 
 using llvm::cast;
 using llvm::dyn_cast;
@@ -47,46 +49,52 @@ namespace {
 std::string quoted(const std::string& name) { return "`" + name + "`"; }
 
 /// First place each name is assigned or declared in a function body (in source order).
-void collectAssignedNames(const Stmt* stmt, std::unordered_map<std::string, SourceSpan>& out) {
-    if (!stmt) return;
-    auto note = [&](const std::string& name, SourceSpan span) { out.try_emplace(name, span); };
-    auto block = [&](const BlockStmt* b) {
-        if (b)
-            for (const Stmt* s : b->stmts) collectAssignedNames(s, out);
+std::unordered_map<std::string, SourceSpan> firstAssignments(const Stmt* body) {
+    std::unordered_map<std::string, SourceSpan> out;
+    std::function<void(const Stmt*)> visit = [&](const Stmt* stmt) {
+        if (!stmt) return;
+        auto note = [&](const std::string& name, SourceSpan span) { out.try_emplace(name, span); };
+        auto block = [&](const BlockStmt* b) {
+            if (b)
+                for (const Stmt* s : b->stmts) visit(s);
+        };
+        switch (stmt->kind()) {
+        case NodeKind::Block: block(cast<BlockStmt>(stmt)); break;
+        case NodeKind::AssignStmt:
+            if (cast<AssignStmt>(stmt)->op) break; // `x += 1` never declares
+            if (auto* name = dyn_cast<NameExpr>(cast<AssignStmt>(stmt)->target)) note(name->name, name->span);
+            break;
+        case NodeKind::VarDeclStmt: {
+            auto* d = cast<VarDeclStmt>(stmt);
+            note(d->name, d->nameSpan);
+            break;
+        }
+        case NodeKind::IfStmt: {
+            auto* s = cast<IfStmt>(stmt);
+            for (const CondBlock& b : s->branches) block(b.body);
+            block(s->elseBody);
+            break;
+        }
+        case NodeKind::WhileStmt: block(cast<WhileStmt>(stmt)->body); break;
+        case NodeKind::ForStmt: block(cast<ForStmt>(stmt)->body); break;
+        case NodeKind::MatchStmt:
+            for (const MatchCase& c : cast<MatchStmt>(stmt)->cases) block(c.body);
+            break;
+        case NodeKind::TryStmt: {
+            auto* s = cast<TryStmt>(stmt);
+            block(s->body);
+            for (const ExceptClause& c : s->excepts) block(c.body);
+            block(s->finallyBody);
+            break;
+        }
+        case NodeKind::WithStmt: block(cast<WithStmt>(stmt)->body); break;
+        case NodeKind::RegionStmt: block(cast<RegionStmt>(stmt)->body); break;
+        case NodeKind::UnsafeStmt: block(cast<UnsafeStmt>(stmt)->body); break;
+        default: break;
+        }
     };
-    switch (stmt->kind()) {
-    case NodeKind::Block: block(cast<BlockStmt>(stmt)); break;
-    case NodeKind::AssignStmt:
-        if (auto* name = dyn_cast<NameExpr>(cast<AssignStmt>(stmt)->target)) note(name->name, name->span);
-        break;
-    case NodeKind::VarDeclStmt: {
-        auto* d = cast<VarDeclStmt>(stmt);
-        note(d->name, d->nameSpan);
-        break;
-    }
-    case NodeKind::IfStmt: {
-        auto* s = cast<IfStmt>(stmt);
-        for (const CondBlock& b : s->branches) block(b.body);
-        block(s->elseBody);
-        break;
-    }
-    case NodeKind::WhileStmt: block(cast<WhileStmt>(stmt)->body); break;
-    case NodeKind::ForStmt: block(cast<ForStmt>(stmt)->body); break;
-    case NodeKind::MatchStmt:
-        for (const MatchCase& c : cast<MatchStmt>(stmt)->cases) block(c.body);
-        break;
-    case NodeKind::TryStmt: {
-        auto* s = cast<TryStmt>(stmt);
-        block(s->body);
-        for (const ExceptClause& c : s->excepts) block(c.body);
-        block(s->finallyBody);
-        break;
-    }
-    case NodeKind::WithStmt: block(cast<WithStmt>(stmt)->body); break;
-    case NodeKind::RegionStmt: block(cast<RegionStmt>(stmt)->body); break;
-    case NodeKind::UnsafeStmt: block(cast<UnsafeStmt>(stmt)->body); break;
-    default: break;
-    }
+    visit(body);
+    return out;
 }
 
 } // namespace
@@ -162,8 +170,9 @@ void Resolver::declarePrelude() {
     };
     for (const char* t : {"int", "uint", "float", "bool", "string", "void", "list", "view", "ptr", "thread", "channel"})
         add(SymbolKind::BuiltinType, t);
-    for (const char* f : {"print", "input", "len", "append", "pop", "range", "str", "abs", "min", "max", "pow", "sqrt",
-                          "floor", "ceil", "enumerate", "panic", "gc_collect", "alloc", "free", "perftime"})
+    for (const char* f :
+         {"print", "input", "len",   "append", "pop",       "range", "str",        "abs",   "min",  "max",
+          "pow",   "sqrt",  "floor", "ceil",   "enumerate", "panic", "gc_collect", "alloc", "free", "perftime"})
         add(SymbolKind::BuiltinFunction, f);
     add(SymbolKind::BuiltinValue, "threads");
 
@@ -174,8 +183,7 @@ void Resolver::declarePrelude() {
     error->members["message"] = message;
     error->memberOrder.push_back(message);
     for (const char* e : {"ValueError", "IOError"}) add(SymbolKind::Class, e)->base = error;
-    for (const char* i : {"Equatable", "Comparable", "Hashable", "Printable", "Number"})
-        add(SymbolKind::Interface, i);
+    for (const char* i : {"Equatable", "Comparable", "Hashable", "Printable", "Number"}) add(SymbolKind::Interface, i);
 }
 
 // ============================================================================
@@ -183,7 +191,7 @@ void Resolver::declarePrelude() {
 // ============================================================================
 
 void Resolver::resolve(ModuleNode* module) {
-    pushScope(ScopeKind::Module);
+    ScopeGuard moduleScope(*this, ScopeKind::Module);
     collectTopLevel(module);
 
     std::vector<ClassDecl*> classes;
@@ -192,26 +200,28 @@ void Resolver::resolve(ModuleNode* module) {
             classes.push_back(cls);
             resolveClassHeader(cls);
         } else if (auto* iface = dyn_cast<InterfaceDecl>(item)) {
-            pushScope(ScopeKind::TypeParams);
+            ScopeGuard scope(*this, ScopeKind::TypeParams);
             declareTypeParams(iface->typeParams);
-            popScope();
         }
     }
     checkInheritanceCycles(classes);
 
     // Globals initialise in file order.
-    inTopLevelInit_ = true;
-    for (Node* item : module->items)
-        if (auto* stmt = dyn_cast<Stmt>(item)) resolveGlobal(stmt);
-    inTopLevelInit_ = false;
+    {
+        llvm::SaveAndRestore inInit(inTopLevelInit_, true);
+        for (Node* item : module->items)
+            if (auto* stmt = dyn_cast<Stmt>(item)) resolveGlobal(stmt);
+    }
     pendingGlobals_.clear();
 
     for (Node* item : module->items) {
-        if (auto* fn = dyn_cast<FuncDecl>(item)) resolveFunction(fn, nullptr);
-        else if (auto* cls = dyn_cast<ClassDecl>(item)) resolveClassBody(cls);
-        else if (auto* iface = dyn_cast<InterfaceDecl>(item)) resolveInterfaceBody(iface);
+        if (auto* fn = dyn_cast<FuncDecl>(item))
+            resolveFunction(fn, nullptr);
+        else if (auto* cls = dyn_cast<ClassDecl>(item))
+            resolveClassBody(cls);
+        else if (auto* iface = dyn_cast<InterfaceDecl>(item))
+            resolveInterfaceBody(iface);
     }
-    popScope();
 }
 
 void Resolver::declareTopLevel(Symbol* sym) {
@@ -219,8 +229,8 @@ void Resolver::declareTopLevel(Symbol* sym) {
     if (it != current().names.end()) {
         Symbol* prev = it->second;
         diags_.error(sym->span, quoted(sym->name) + " is already declared")
-            .note(prev->span, "the " + std::string(symbolKindName(prev->kind)) + " " + quoted(sym->name) +
-                                  " is declared here");
+            .note(prev->span,
+                  "the " + std::string(symbolKindName(prev->kind)) + " " + quoted(sym->name) + " is declared here");
         return;
     }
     insert(sym);
@@ -232,8 +242,8 @@ void Resolver::collectTopLevel(ModuleNode* module) {
             fn->symbol = symbols_.make(SymbolKind::Function, fn->name, fn->nameSpan, fn);
             declareTopLevel(fn->symbol);
         } else if (auto* cls = dyn_cast<ClassDecl>(item)) {
-            cls->symbol = symbols_.make(cls->isStruct ? SymbolKind::Struct : SymbolKind::Class, cls->name,
-                                        cls->nameSpan, cls);
+            cls->symbol =
+                symbols_.make(cls->isStruct ? SymbolKind::Struct : SymbolKind::Class, cls->name, cls->nameSpan, cls);
             declareTopLevel(cls->symbol);
             collectMembers(cls->symbol, cls);
         } else if (auto* iface = dyn_cast<InterfaceDecl>(item)) {
@@ -247,7 +257,7 @@ void Resolver::collectTopLevel(ModuleNode* module) {
             declareTopLevel(decl->symbol);
         } else if (auto* assign = dyn_cast<AssignStmt>(item)) {
             auto* target = dyn_cast<NameExpr>(assign->target);
-            if (!target) {
+            if (!target || assign->op) {
                 diags_.error(assign->span, "only declarations can appear at the top level of a file")
                     .help("put statements inside a function, such as `fn main() -> int:`");
                 continue;
@@ -273,8 +283,9 @@ void Resolver::addMember(Symbol* type, Symbol* member) {
     member->owner = type;
     auto it = type->members.find(member->name);
     if (it != type->members.end()) {
-        diags_.error(member->span, quoted(type->name) + " already has a " + symbolKindName(it->second->kind) +
-                                       " named " + quoted(member->name))
+        diags_
+            .error(member->span, quoted(type->name) + " already has a " + symbolKindName(it->second->kind) + " named " +
+                                     quoted(member->name))
             .note(it->second->span, "the first " + quoted(member->name) + " is here");
         return;
     }
@@ -316,17 +327,18 @@ void Resolver::declareTypeParams(std::vector<TypeParam>& params) {
             resolveType(c);
             auto* named = dyn_cast<NamedTypeExpr>(c);
             if (named && named->symbol && named->symbol->kind != SymbolKind::Interface)
-                diags_.error(c->span, "a constraint must be an interface, but " + quoted(named->name) + " is a " +
-                                          symbolKindName(named->symbol->kind))
+                diags_
+                    .error(c->span, "a constraint must be an interface, but " + quoted(named->name) + " is a " +
+                                        symbolKindName(named->symbol->kind))
                     .help("constraints say what a type can do, like `T: Comparable`");
         }
 }
 
 void Resolver::resolveClassHeader(ClassDecl* cls) {
     Symbol* sym = cls->symbol;
-    pushScope(ScopeKind::TypeParams);
+    ScopeGuard scope(*this, ScopeKind::TypeParams);
     declareTypeParams(cls->typeParams);
-    typeOwner_ = sym;
+    llvm::SaveAndRestore owner(typeOwner_, sym);
 
     if (cls->base) {
         resolveType(cls->base);
@@ -339,11 +351,11 @@ void Resolver::resolveClassHeader(ClassDecl* cls) {
                 diags_.error(cls->base->span, quoted(base->name) + " is an interface, not a base class")
                     .help("list interfaces in `{...}`: `class " + cls->name + "{" + base->name + "}:`");
             } else if (base->kind == SymbolKind::Struct) {
-                diags_.error(cls->base->span, "classes can't inherit from structs, and " + quoted(base->name) +
-                                                  " is a struct");
+                diags_.error(cls->base->span,
+                             "classes can't inherit from structs, and " + quoted(base->name) + " is a struct");
             } else if (base->kind != SymbolKind::Class) {
-                diags_.error(cls->base->span, "a base class must be a class, but " + quoted(base->name) +
-                                                  " is a " + symbolKindName(base->kind));
+                diags_.error(cls->base->span, "a base class must be a class, but " + quoted(base->name) + " is a " +
+                                                  symbolKindName(base->kind));
             } else if (!cls->isStruct) {
                 sym->base = base;
             }
@@ -364,8 +376,6 @@ void Resolver::resolveClassHeader(ClassDecl* cls) {
                                           symbolKindName(target->kind));
         }
     }
-    typeOwner_ = nullptr;
-    popScope();
 }
 
 void Resolver::checkInheritanceCycles(const std::vector<ClassDecl*>& classes) {
@@ -397,37 +407,39 @@ void Resolver::resolveGlobal(Stmt* stmt) {
 }
 
 void Resolver::resolveClassBody(ClassDecl* cls) {
-    pushScope(ScopeKind::TypeParams);
+    ScopeGuard scope(*this, ScopeKind::TypeParams);
     for (TypeParam& tp : cls->typeParams)
         if (tp.symbol) insert(tp.symbol);
-    typeOwner_ = cls->symbol;
+    llvm::SaveAndRestore owner(typeOwner_, cls->symbol);
     for (FieldDecl* f : cls->fields) {
         resolveType(f->type);
         if (f->init) resolveExpr(f->init);
     }
     for (FuncDecl* m : cls->methods) resolveFunction(m, cls->symbol);
-    typeOwner_ = nullptr;
-    popScope();
 }
 
 void Resolver::resolveInterfaceBody(InterfaceDecl* iface) {
-    pushScope(ScopeKind::TypeParams);
+    ScopeGuard scope(*this, ScopeKind::TypeParams);
     for (TypeParam& tp : iface->typeParams)
         if (tp.symbol) insert(tp.symbol);
-    typeOwner_ = iface->symbol;
+    llvm::SaveAndRestore owner(typeOwner_, iface->symbol);
     for (FuncDecl* m : iface->methods) resolveFunction(m, iface->symbol);
-    typeOwner_ = nullptr;
-    popScope();
 }
 
 void Resolver::resolveFunction(FuncDecl* fn, Symbol* ownerType) {
-    pushScope(ScopeKind::TypeParams);
+    ScopeGuard typeParamScope(*this, ScopeKind::TypeParams);
     declareTypeParams(fn->typeParams);
 
-    fn_ = std::make_unique<FunctionContext>();
-    fn_->fn = fn;
-    fn_->ownerType = ownerType;
-    pushScope(ScopeKind::Function);
+    FunctionContext context;
+    context.fn = fn;
+    context.ownerType = ownerType;
+    llvm::SaveAndRestore current(fn_, &context);
+    resolveFunctionBody(fn, ownerType);
+    warnUnused(); // after the function scope has closed, so every local is recorded
+}
+
+void Resolver::resolveFunctionBody(FuncDecl* fn, Symbol* ownerType) {
+    ScopeGuard functionScope(*this, ScopeKind::Function);
 
     // `self` rules.
     bool isMethod = ownerType != nullptr;
@@ -462,13 +474,9 @@ void Resolver::resolveFunction(FuncDecl* fn, Symbol* ownerType) {
     for (TypeExpr* r : fn->raises) resolveType(r);
 
     if (fn->body) {
-        collectAssignedNames(fn->body, fn_->assignedLater);
+        fn_->assignedLater = firstAssignments(fn->body);
         resolveBlock(fn->body, "the function body");
     }
-    popScope();
-    warnUnused();
-    fn_.reset();
-    popScope();
 }
 
 // ============================================================================
@@ -482,8 +490,8 @@ Symbol* Resolver::declareLocal(SymbolKind kind, const std::string& name, SourceS
 
     if (Symbol* prev = lookupInFunction(name)) {
         diags_.error(span, quoted(name) + " already exists in this function")
-            .note(prev->span, "the " + std::string(symbolKindName(prev->kind)) + " " + quoted(name) +
-                                  " is declared here")
+            .note(prev->span,
+                  "the " + std::string(symbolKindName(prev->kind)) + " " + quoted(name) + " is declared here")
             .help(std::string("pick a different name for this ") + what);
         return sym;
     }
@@ -502,11 +510,10 @@ Symbol* Resolver::declareLocal(SymbolKind kind, const std::string& name, SourceS
 }
 
 void Resolver::resolveBlock(BlockStmt* block, const std::string& label, const std::function<void()>& predeclare) {
-    pushScope(ScopeKind::Block, label);
+    ScopeGuard scope(*this, ScopeKind::Block, label);
     if (predeclare) predeclare();
     if (block)
         for (Stmt* s : block->stmts) resolveStmt(s);
-    popScope();
 }
 
 void Resolver::resolveStmt(Stmt* stmt) {
@@ -527,15 +534,14 @@ void Resolver::resolveStmt(Stmt* stmt) {
     case NodeKind::WhileStmt: {
         auto* s = cast<WhileStmt>(stmt);
         resolveExpr(s->cond);
-        ++fn_->loopDepth;
+        llvm::SaveAndRestore inLoop(fn_->loopDepth, fn_->loopDepth + 1);
         resolveBlock(s->body, "the `while` loop");
-        --fn_->loopDepth;
         return;
     }
     case NodeKind::ForStmt: {
         auto* s = cast<ForStmt>(stmt);
         resolveExpr(s->iterable);
-        ++fn_->loopDepth;
+        llvm::SaveAndRestore inLoop(fn_->loopDepth, fn_->loopDepth + 1);
         resolveBlock(s->body, "the `for` loop", [&] {
             for (ForBinding& b : s->bindings) {
                 if (b.type) resolveType(b.type);
@@ -543,7 +549,6 @@ void Resolver::resolveStmt(Stmt* stmt) {
                 if (b.isRef) b.symbol->paramMode = ParamMode::Ref;
             }
         });
-        --fn_->loopDepth;
         return;
     }
     case NodeKind::ReturnStmt:
@@ -622,6 +627,27 @@ std::optional<std::string> Resolver::notAssignableReason(const Symbol* sym, cons
 void Resolver::resolveAssign(AssignStmt* assign) {
     resolveExpr(assign->value); // the value is evaluated first: `x = x + 1` needs an existing x
 
+    if (assign->op) {
+        // `x += v` reads and writes an existing target; it never declares.
+        std::string op = std::string(binaryOpSpelling(*assign->op)) + "=";
+        auto* name = dyn_cast<NameExpr>(assign->target);
+        if (!name && !isa<MemberExpr>(assign->target) && !isa<IndexExpr>(assign->target)) {
+            resolveExpr(assign->target);
+            diags_.error(assign->target->span, "can't assign to this expression")
+                .help("the left side of `" + op + "` must be a name, a field (`a.b`) or an element (`a[i]`)");
+            return;
+        }
+        if (name && !lookup(name->name) && name->name != "_") {
+            diags_.error(name->span, quoted(name->name) + " is not defined")
+                .help("`" + op + "` changes an existing variable; declare it first, like `" + name->name + " = 0`");
+            return;
+        }
+        // Whether the target may change depends on its type (`xs += ys` modifies a list but
+        // reassigns an int), so the type checker checks that.
+        resolveExpr(assign->target);
+        return;
+    }
+
     auto* target = dyn_cast<NameExpr>(assign->target);
     if (!target) {
         if (isa<MemberExpr>(assign->target) || isa<IndexExpr>(assign->target)) {
@@ -673,8 +699,9 @@ void Resolver::resolvePattern(Pattern* pattern) {
             return;
         }
         if (lookupInFunction(name->name)) {
-            diags_.error(name->span, "`case " + name->name + ":` would bind a new variable, but " +
-                                         quoted(name->name) + " already exists")
+            diags_
+                .error(name->span, "`case " + name->name + ":` would bind a new variable, but " + quoted(name->name) +
+                                       " already exists")
                 .note(existing->span, quoted(name->name) + " is declared here")
                 .help("use a new name to bind the value, or make " + quoted(name->name) +
                       " a `const` to compare against it");
@@ -707,8 +734,10 @@ void Resolver::resolveExpr(Expr* expr) {
         auto* call = cast<CallExpr>(expr);
         resolveExpr(call->callee);
         for (CallArg& arg : call->args) {
-            if (arg.isRef) resolveRefArgument(arg.value);
-            else resolveExpr(arg.value);
+            if (arg.isRef)
+                resolveRefArgument(arg.value);
+            else
+                resolveExpr(arg.value);
         }
         return;
     }
@@ -750,8 +779,7 @@ void Resolver::resolveName(NameExpr* name) {
         return;
     }
     if (name->name == "_") {
-        diags_.error(name->span, "`_` can't be read")
-            .note("`_` is a placeholder for values you don't need");
+        diags_.error(name->span, "`_` can't be read").note("`_` is a placeholder for values you don't need");
         return;
     }
 
@@ -773,8 +801,8 @@ void Resolver::resolveMember(MemberExpr* member) {
     resolveExpr(member->base);
     auto* baseName = dyn_cast<NameExpr>(member->base);
     Symbol* type = baseName ? baseName->symbol : nullptr;
-    if (!type || !(type->kind == SymbolKind::Class || type->kind == SymbolKind::Struct ||
-                   type->kind == SymbolKind::Interface))
+    if (!type ||
+        !(type->kind == SymbolKind::Class || type->kind == SymbolKind::Struct || type->kind == SymbolKind::Interface))
         return; // instance members need types (§5)
 
     Symbol* m = type->findMember(member->member);
@@ -808,8 +836,7 @@ void Resolver::resolveRefArgument(Expr* arg) {
     if (auto* name = dyn_cast<NameExpr>(arg)) {
         resolveName(name);
         if (name->symbol)
-            if (auto reason = notAssignableReason(name->symbol, "passed as `ref`"))
-                diags_.error(name->span, *reason);
+            if (auto reason = notAssignableReason(name->symbol, "passed as `ref`")) diags_.error(name->span, *reason);
         return;
     }
     resolveExpr(arg);
@@ -826,8 +853,7 @@ void Resolver::resolveType(TypeExpr* type) {
     if (named->size) resolveExpr(named->size);
 
     if (named->name == "Self") {
-        if (!typeOwner_)
-            diags_.error(named->span, "`Self` can only be used inside a class or interface");
+        if (!typeOwner_) diags_.error(named->span, "`Self` can only be used inside a class or interface");
         named->symbol = typeOwner_;
         return;
     }
@@ -849,8 +875,7 @@ void Resolver::resolveType(TypeExpr* type) {
 
 // The closest visible name to `name`, if it's a plausible typo (at most one edit per three
 // characters, so short names like `x` never get a suggestion).
-std::string Resolver::suggest(const std::string& name, bool wantType, const Symbol* exclude,
-                              bool onlyVariables) const {
+std::string Resolver::suggest(const std::string& name, bool wantType, const Symbol* exclude, bool onlyVariables) const {
     size_t limit = name.size() / 3;
     if (limit == 0) return {};
     std::string best;
@@ -885,7 +910,7 @@ void Resolver::reportUndefined(const std::string& name, SourceSpan span, bool wa
         if (ended != fn_->ended.end()) {
             ended->second.first->read = true; // explained here; don't also warn that it's unused
             d.note(ended->second.first->span, quoted(name) + " was declared here, inside " + ended->second.second +
-                                            ", and only exists until that block ends")
+                                                  ", and only exists until that block ends")
                 .help("assign " + quoted(name) + " before the block (for example `" + name +
                       " = ...`) so it's still available afterwards");
             return;
@@ -905,8 +930,8 @@ void Resolver::warnUnused() {
         Symbol* sym = local.symbol;
         if (sym->kind != SymbolKind::Local || sym->read || sym->name.empty() || sym->name[0] == '_') continue;
         bool assigned = sym->decl && (isa<AssignStmt>(sym->decl) || isa<VarDeclStmt>(sym->decl));
-        auto d = diags_.warning(sym->span, quoted(sym->name) + (assigned ? " is assigned but never read"
-                                                                         : " is never used"));
+        auto d = diags_.warning(sym->span,
+                                quoted(sym->name) + (assigned ? " is assigned but never read" : " is never used"));
         if (assigned) {
             if (!local.suggestion.empty()) d.help("did you mean to assign " + quoted(local.suggestion) + "?");
         } else if (sym->decl && isa<ForStmt>(sym->decl)) {

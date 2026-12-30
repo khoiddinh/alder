@@ -1,0 +1,12 @@
+# Integer pow with a negative exponent has no integer result.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    e = -2
+    print(pow(2, e))
+
+# CHECK:      panic: pow on integers needs a non-negative exponent
+# CHECK-NEXT:   at main ({{.*}}pow.adr:8)
+# CHECK-NEXT: exit code: 101

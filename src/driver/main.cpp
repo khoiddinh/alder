@@ -1,6 +1,8 @@
 #include "basic/Diagnostic.h"
 #include "basic/SourceManager.h"
 #include "basic/Version.h"
+#include "codegen/Backend.h"
+#include "codegen/IRGen.h"
 #include "lex/Lexer.h"
 #include "parse/ASTPrinter.h"
 #include "parse/Parser.h"
@@ -8,11 +10,14 @@
 #include "sema/TypeChecker.h"
 #include "sema/TypeDumper.h"
 
+#include <llvm/IR/LLVMContext.h>
+
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <variant>
 
 namespace {
 
@@ -23,11 +28,20 @@ struct Options {
     bool dumpAst = false;
     bool dumpTypes = false;
     bool stopAfterParse = false;
+    alder::OutputKind outputKind = alder::OutputKind::Executable;
+    unsigned optLevel = 0;
 };
 
 void printUsage(std::ostream& os) {
-    os << "usage: alderc <source.adr> [-o <binary>]\n"
+    os << "usage: alderc <source.adr> [options]\n"
           "       alderc --version\n"
+          "\n"
+          "  -o <file>        where to write the output (default: the source name, as\n"
+          "                   prog, prog.o, prog.s or prog.ll; '-' for stdout with -S or --emit-llvm)\n"
+          "  -O0 -O1 -O2 -O3  optimisation level (default -O0)\n"
+          "  -c               write an object file instead of linking\n"
+          "  -S               write assembly\n"
+          "  --emit-llvm      write LLVM IR (text)\n"
           "\n"
           "debugging:\n"
           "  --dump-tokens    print the token stream and stop\n"
@@ -37,20 +51,22 @@ void printUsage(std::ostream& os) {
           "                   stop after parsing (skip name resolution)\n";
 }
 
-/// Returns nullopt when the program should exit; `exitCode` says with what.
-std::optional<Options> parseArgs(int argc, char* argv[], int& exitCode) {
+/// The program should stop now (after --help, --version or a bad argument) with this code.
+struct Exit {
+    int code;
+};
+
+std::variant<Options, Exit> parseArgs(int argc, char* argv[]) {
     Options opts;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--version") {
             std::cout << alder::versionBanner() << "\n";
-            exitCode = 0;
-            return std::nullopt;
+            return Exit{0};
         }
         if (arg == "--help" || arg == "-h") {
             printUsage(std::cout);
-            exitCode = 0;
-            return std::nullopt;
+            return Exit{0};
         }
         if (arg == "--dump-tokens") {
             opts.dumpTokens = true;
@@ -60,30 +76,33 @@ std::optional<Options> parseArgs(int argc, char* argv[], int& exitCode) {
             opts.dumpTypes = true;
         } else if (arg == "--stop-after=parse") {
             opts.stopAfterParse = true;
+        } else if (arg == "-c") {
+            opts.outputKind = alder::OutputKind::Object;
+        } else if (arg == "-S") {
+            opts.outputKind = alder::OutputKind::Assembly;
+        } else if (arg == "--emit-llvm") {
+            opts.outputKind = alder::OutputKind::LLVMIR;
+        } else if (arg.size() == 3 && arg.starts_with("-O") && arg[2] >= '0' && arg[2] <= '3') {
+            opts.optLevel = static_cast<unsigned>(arg[2] - '0');
         } else if (arg == "-o") {
             if (i + 1 >= argc) {
                 std::cerr << "alderc: error: '-o' needs a file name\n";
-                exitCode = 1;
-                return std::nullopt;
+                return Exit{1};
             }
             opts.outputPath = argv[++i];
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "alderc: error: unknown option '" << arg << "'\n";
-            exitCode = 1;
-            return std::nullopt;
+            return Exit{1};
         } else if (opts.inputPath.empty()) {
             opts.inputPath = arg;
         } else {
-            std::cerr << "alderc: error: more than one input file ('" << opts.inputPath << "' and '" << arg
-                      << "')\n";
-            exitCode = 1;
-            return std::nullopt;
+            std::cerr << "alderc: error: more than one input file ('" << opts.inputPath << "' and '" << arg << "')\n";
+            return Exit{1};
         }
     }
     if (opts.inputPath.empty()) {
         printUsage(std::cerr);
-        exitCode = 1;
-        return std::nullopt;
+        return Exit{1};
     }
     return opts;
 }
@@ -102,18 +121,17 @@ void dumpTokens(const alder::SourceManager& sources, const std::vector<alder::To
 } // namespace
 
 int main(int argc, char* argv[]) {
-    int exitCode = 0;
-    std::optional<Options> opts = parseArgs(argc, argv, exitCode);
-    if (!opts) return exitCode;
+    std::variant<Options, Exit> parsed = parseArgs(argc, argv);
+    if (const Exit* exit = std::get_if<Exit>(&parsed)) return exit->code;
+    const Options& opts = std::get<Options>(parsed);
 
     alder::SourceManager sources;
     alder::DiagnosticEngine diags(sources);
     diags.setUseColor(isatty(STDERR_FILENO));
 
-    std::string error;
-    std::optional<alder::FileID> file = sources.addFile(opts->inputPath, &error);
+    std::expected<alder::FileID, std::string> file = sources.addFile(opts.inputPath);
     if (!file) {
-        diags.error(error);
+        diags.error(file.error());
         diags.printAll(std::cerr);
         return 1;
     }
@@ -121,7 +139,7 @@ int main(int argc, char* argv[]) {
     alder::Lexer lexer(sources, *file, diags);
     std::vector<alder::Token> tokens = lexer.lexAll();
 
-    if (opts->dumpTokens) {
+    if (opts.dumpTokens) {
         dumpTokens(sources, tokens);
         diags.printAll(std::cerr);
         return diags.hasErrors() ? 1 : 0;
@@ -134,27 +152,55 @@ int main(int argc, char* argv[]) {
     // Name resolution only runs on a clean parse: a partial tree would produce misleading
     // "not defined" errors for declarations that failed to parse.
     alder::SymbolTable symbols;
-    if (!opts->stopAfterParse && !diags.hasErrors()) alder::Resolver(symbols, diags, sources).resolve(module);
+    if (!opts.stopAfterParse && !diags.hasErrors()) alder::Resolver(symbols, diags, sources).resolve(module);
 
     // Type checking needs every name resolved; after resolver errors it would mostly repeat them.
     alder::TypeContext types;
-    if (!opts->stopAfterParse && !diags.hasErrors()) alder::TypeChecker(types, diags, sources).check(module);
+    alder::TypeChecker checker(types, diags, sources);
+    if (!opts.stopAfterParse && !diags.hasErrors()) checker.check(module);
 
-    if (opts->dumpTypes) {
+    if (opts.dumpTypes) {
         std::cout << alder::TypeDumper(sources).dump(module);
         diags.printAll(std::cerr);
         return diags.hasErrors() ? 1 : 0;
     }
 
-    if (opts->dumpAst) {
+    if (opts.dumpAst) {
         std::cout << alder::ASTPrinter().print(module);
         diags.printAll(std::cerr);
         return diags.hasErrors() ? 1 : 0;
     }
 
-    diags.printAll(std::cerr);
-    if (diags.hasErrors()) return 1;
+    if (diags.hasErrors()) {
+        diags.printAll(std::cerr);
+        return 1;
+    }
 
-    std::cerr << "alderc: compilation past type checking is not implemented yet (see plan.md)\n";
-    return 1;
+    alder::BackendOptions output;
+    output.kind = opts.outputKind;
+    output.optLevel = opts.optLevel;
+    output.outputPath =
+        opts.outputPath.empty() ? alder::defaultOutputPath(opts.inputPath, opts.outputKind) : opts.outputPath;
+    output.runtimeLib = ALDER_RUNTIME_LIB;
+    if (output.outputPath == opts.inputPath) {
+        std::cerr << "alderc: error: the output would overwrite the source file '" << opts.inputPath
+                  << "' (choose another name with -o)\n";
+        return 1;
+    }
+    std::expected<alder::Backend, std::string> backend = alder::Backend::forHost(output);
+    if (!backend) {
+        std::cerr << "alderc: error: " << backend.error() << "\n";
+        return 1;
+    }
+
+    llvm::LLVMContext context;
+    std::unique_ptr<llvm::Module> ir =
+        alder::IRGen(context, diags, sources, checker).generate(module, backend->createModule(opts.inputPath, context));
+    diags.printAll(std::cerr);
+    if (!ir) return 1;
+    if (std::expected<void, std::string> done = backend->emit(*ir); !done) {
+        std::cerr << "alderc: error: " << done.error() << "\n";
+        return 1;
+    }
+    return 0;
 }

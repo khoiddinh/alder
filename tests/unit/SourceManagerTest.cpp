@@ -65,9 +65,8 @@ TEST(SourceManager, AddFileReadsFromDisk) {
         out << "fn main() -> int:\n    return 0\n";
     }
     SourceManager sm;
-    std::string error;
-    auto f = sm.addFile(path, &error);
-    ASSERT_TRUE(f.has_value()) << error;
+    auto f = sm.addFile(path);
+    ASSERT_TRUE(f.has_value()) << f.error();
     EXPECT_EQ(sm.name(*f), path);
     EXPECT_EQ(sm.lineText(*f, 2), "    return 0");
     std::remove(path.c_str());
@@ -75,8 +74,7 @@ TEST(SourceManager, AddFileReadsFromDisk) {
 
 TEST(SourceManager, AddFileReportsMissingFile) {
     SourceManager sm;
-    std::string error;
-    auto f = sm.addFile("/nonexistent/dir/nope.adr", &error);
+    auto f = sm.addFile("/nonexistent/dir/nope.adr");
     EXPECT_FALSE(f.has_value());
-    EXPECT_NE(error.find("cannot open '/nonexistent/dir/nope.adr'"), std::string::npos);
+    EXPECT_NE(f.error().find("cannot open '/nonexistent/dir/nope.adr'"), std::string::npos);
 }

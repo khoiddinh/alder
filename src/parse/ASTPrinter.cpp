@@ -149,12 +149,15 @@ std::string ASTPrinter::pattern(const Pattern* p) {
 
 std::string ASTPrinter::typeParams(const std::vector<TypeParam>& params) {
     if (params.empty()) return "";
-    return "[" + join(params, ", ", [&](const TypeParam& tp) {
-               std::string s = tp.name;
-               if (!tp.constraints.empty())
-                   s += ": " + join(tp.constraints, " + ", [&](const TypeExpr* t) { return printType(t); });
-               return s;
-           }) + "]";
+    return "[" +
+           join(params, ", ",
+                [&](const TypeParam& tp) {
+                    std::string s = tp.name;
+                    if (!tp.constraints.empty())
+                        s += ": " + join(tp.constraints, " + ", [&](const TypeExpr* t) { return printType(t); });
+                    return s;
+                }) +
+           "]";
 }
 
 std::string ASTPrinter::funcSignature(const FuncDecl* fn) {
@@ -224,7 +227,9 @@ std::string ASTPrinter::stmtHeader(const Stmt* stmt) {
     case NodeKind::ExprStmt: return "expr " + printExpr(cast<ExprStmt>(stmt)->expr);
     case NodeKind::AssignStmt: {
         auto* a = cast<AssignStmt>(stmt);
-        return std::string(a->declares ? "declare " : "assign ") + printExpr(a->target) + " = " + printExpr(a->value);
+        std::string op = a->op ? std::string(binaryOpSpelling(*a->op)) + "=" : "=";
+        return std::string(a->declares ? "declare " : "assign ") + printExpr(a->target) + " " + op + " " +
+               printExpr(a->value);
     }
     case NodeKind::VarDeclStmt: {
         auto* d = cast<VarDeclStmt>(stmt);
@@ -298,8 +303,7 @@ void ASTPrinter::printStmt(const Stmt* stmt) {
         line("try");
         printBody(s->body);
         for (const ExceptClause& c : s->excepts) {
-            std::string header =
-                "except " + join(c.types, ", ", [&](const TypeExpr* t) { return printType(t); });
+            std::string header = "except " + join(c.types, ", ", [&](const TypeExpr* t) { return printType(t); });
             if (!c.binding.empty()) header += " as " + c.binding;
             line(header);
             printBody(c.body);

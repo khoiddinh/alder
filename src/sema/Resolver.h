@@ -61,7 +61,21 @@ private:
     };
 
     // ---- scopes ----
-    void pushScope(ScopeKind kind, std::string label = {});
+    /// Enters a scope for its lifetime: `ScopeGuard scope(*this, ScopeKind::Block, label);`.
+    class [[nodiscard]] ScopeGuard {
+    public:
+        ScopeGuard(Resolver& resolver, ScopeKind kind, std::string label = {}) : resolver_(resolver) {
+            resolver_.pushScope(kind, std::move(label));
+        }
+        ~ScopeGuard() { resolver_.popScope(); }
+        ScopeGuard(const ScopeGuard&) = delete;
+        ScopeGuard& operator=(const ScopeGuard&) = delete;
+
+    private:
+        Resolver& resolver_;
+    };
+
+    void pushScope(ScopeKind kind, std::string label = {}); // only through ScopeGuard (and the prelude)
     void popScope();
     Scope& current() { return *scopes_.back(); }
     Symbol* lookup(const std::string& name) const;
@@ -82,6 +96,7 @@ private:
     void resolveInterfaceBody(InterfaceDecl* iface);
     void declareTypeParams(std::vector<TypeParam>& params);
     void resolveFunction(FuncDecl* fn, Symbol* ownerType);
+    void resolveFunctionBody(FuncDecl* fn, Symbol* ownerType);
 
     /// Declare a new local-like name (variable or binding) in the current scope.
     Symbol* declareLocal(SymbolKind kind, const std::string& name, SourceSpan span, Node* decl, const char* what);
@@ -116,8 +131,8 @@ private:
     std::vector<std::unique_ptr<Scope>> scopes_;
     Scope* prelude_ = nullptr;
     Symbol* superSymbol_ = nullptr;
-    std::unique_ptr<FunctionContext> fn_; // null outside function bodies
-    Symbol* typeOwner_ = nullptr;         // class/interface whose body is being resolved (for `Self`)
+    FunctionContext* fn_ = nullptr; // the function being resolved (owned by resolveFunction); null outside one
+    Symbol* typeOwner_ = nullptr;   // class/interface whose body is being resolved (for `Self`)
     bool inTopLevelInit_ = false;
     std::unordered_set<Symbol*> pendingGlobals_; // globals not yet initialised at this point of the file
 };

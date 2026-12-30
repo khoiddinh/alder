@@ -92,17 +92,27 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
 - *Done early for later sections (they only need the remaining parts):* instance fields/methods, constructors via `__init__`, memberwise struct constructors (fields with defaults are optional), `Error` subclasses' `(message)` constructor, static members through the type, upcasts to base classes and interfaces (§10); "a struct can't contain itself" (§13); `.member` on an optional is an error pointing to `match` (§11); `raise`/`except`/`raises` must name `Error` classes, and multi-type `except` binds the nearest common base (§12); `try?` gives `T?` (`bool` for `void`). Generic functions/types are reported as planned (§14), and generic bodies aren't checked yet.
 
 ## §6. Codegen I: scalars & control flow
-- [ ] Compound assignment `+=`, `-=`, `*=`, `/=`, `<<=`, `>>=` (and `>>>=` to match `>>>`): lexer tokens; parser builds an `AssignStmt` with an operator (a statement, not an expression); `x op= v` means `x = x op v` with the target evaluated once (`xs[f()] += 1` calls `f` once); it only assigns, so an undefined target is an error (with a hint to write `x = …` first); the same type, literal-adaptation, `final`/`const` and `ref` rules as `=` and the binary operator; string `+=` concatenates; `xs += ys` on lists appends `ys` to `xs` in place, as in Python (so it's a modification: an error through a `final` name, and other references to the list see the change), unlike `xs = xs + ys`, which builds a new list; VS Code grammar and Alder.md operator table; tests across lexer/parser/sema/run
-- [ ] IRGen skeleton: module, functions, locals via `alloca` (mem2reg cleans up)
-- [ ] int/float arithmetic, comparisons, unary ops, short-circuit `and`/`or`, shifts (`ashr`/`lshr`)
-- [ ] if/elif/else, while, `break`/`continue`, scalar `match`
-- [ ] Calls, returns; `main` returns `i32`
-- [ ] `ref` params to variables: pass the variable's stack-slot address
-- [ ] `TargetMachine` object emission; link via `clang` with `runtime/core.c`; `--emit-llvm`, `-S`, `-c`, `-o`
-- [ ] `verifyModule` in debug builds
-- [ ] Panics: `panic(msg)`, `assert`, division by zero → message + `file:line`, exit code 101 (full stack traces with `-g` in §24)
-- [ ] Temporary C print helpers for scalars *(removed in §19)*
-- [ ] Tests: `--emit-llvm` FileCheck; run tests (factorial, fib, shifts, short-circuit side effects, match, `swap(ref x, ref y)`)
+- [x] Compound assignment `+=`, `-=`, `*=`, `/=`, `<<=`, `>>=` (and `>>>=` to match `>>>`): lexer tokens; parser builds an `AssignStmt` with an operator (a statement, not an expression); `x op= v` means `x = x op v` with the target evaluated once (`xs[f()] += 1` calls `f` once); it only assigns, so an undefined target is an error (with a hint to write `x = …` first); the same type, literal-adaptation, `final`/`const` and `ref` rules as `=` and the binary operator; string `+=` concatenates; `xs += ys` on lists appends `ys` to `xs` in place, as in Python (so it's a modification: an error through a `final` name, and other references to the list see the change), unlike `xs = xs + ys`, which builds a new list; VS Code grammar and Alder.md operator table; tests across lexer/parser/sema/run
+  - *Note:* front end and scalar codegen done here; string `+=` and list `+=` (append in place) are compiled with strings and lists in §7. The target is always a variable for now, so "evaluated once" is trivially true until §7/§10 add `xs[i] +=` and `obj.f +=`.
+- [x] IRGen skeleton: module, functions, locals via `alloca` (mem2reg cleans up)
+  - *Note:* a separate pass (`src/codegen/IRGen.cpp`, `IRGenExpr.cpp`), not methods on AST nodes, so the AST stays LLVM-free. It first runs `checkSupported`, which reports each unsupported feature once with its plan section ("lists can't be compiled yet … planned in §7") and emits nothing if there are any. User functions are `internal` and named `alder.<name>`; the C `main` calls `alder.init_globals` (globals, in file order) then `alder.main`.
+- [x] int/float arithmetic, comparisons, unary ops, short-circuit `and`/`or`, shifts (`ashr`/`lshr`)
+  - *Note:* also comparison chains (middle operands evaluated once), sized ints and `float{32}`, conversions (`fptosi.sat`, so `int(1e30)` saturates instead of being undefined), and `abs`/`min`/`max`/`pow`/`sqrt`/`floor`/`ceil`. Integer arithmetic wraps until §17. Signed `MIN / -1` is computed without LLVM's undefined behaviour (it wraps to `MIN`). Shifting by a negative amount or ≥ the width panics.
+- [x] if/elif/else, while, `break`/`continue`, scalar `match`
+  - *Note:* `for … in range(…)` is here too (it was listed under §7): a hidden counter drives the loop so assigning to the loop variable doesn't change the iteration, a negative step counts down, and a zero step panics. `match` on ints/bools becomes an LLVM `switch`.
+- [x] Calls, returns; `main` returns `i32`
+  - *Note:* `main` must take no parameters (command-line arguments come with std, §19) and return `int` or `void`; an `int` result is truncated to the 32-bit exit code.
+- [x] `ref` params to variables: pass the variable's stack-slot address
+- [x] `TargetMachine` object emission; link via `clang` with `runtime/core.c`; `--emit-llvm`, `-S`, `-c`, `-o`
+  - *Note:* `src/codegen/Backend.cpp`. The runtime is built once as a static library (`alder_rt`), and its path is compiled into `alderc`. Linking uses `cc` (falling back to `clang`) as the linker driver. `-O0..-O3` run LLVM's standard pipelines and target the host CPU. The default output is the source name without `.adr` (`.o`/`.s`/`.ll` for the other kinds), and `alderc` refuses to overwrite the source.
+- [x] `verifyModule` in debug builds
+  - *Note:* it runs in every build, before optimisation, since it's cheap next to code generation; invalid IR is reported as an internal compiler error instead of crashing in LLVM.
+- [x] Panics: `panic(msg)`, `assert`, division by zero → message + `file:line`, exit code 101 (full stack traces with `-g` in §24)
+  - *Note:* `alder_panic` is declared `cold noreturn`. Until strings exist (§7), `panic` and `assert` messages must be string literals.
+- [x] Temporary C print helpers for scalars *(removed in §19)*
+  - *Note:* floats print like Python's `repr` (shortest round-trip: `0.1`, `1e+100`, `10.0`). Until §7, `print` takes string literals but not string values.
+- [x] Tests: `--emit-llvm` FileCheck; run tests (factorial, fib, shifts, short-circuit side effects, match, `swap(ref x, ref y)`)
+  - *Note:* `tests/lit/codegen/` (IR shape, globals, `-O2` folding, unsupported features, `main` rules), `tests/lit/run/` (programs, plus `run/panic/` with one file per panic kind; `%exitcode` checks the 101), `tests/lit/driver/output.adr` (every output kind). Two §5 checker bugs showed up and were fixed: float literals given to `int(...)`/`int{N}(...)` and to `abs`/`min`/`max` were checked as ints.
 
 ## §7. Codegen II: heap objects (no freeing yet)
 - [ ] Object header `{rc, gc_prev, gc_next, typeinfo*, flags}`; `typeinfo` (size, ref-field offsets, vtable); flags `ARENA`, `SHARED`, `FROZEN`, `IMMORTAL` reserved
@@ -111,7 +121,7 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
 - [ ] Lists with **type-specialised codegen**: layout `{hdr, len, cap, T* data}`; index/store compiled inline per element type (bounds check + one load/store), with no generic `elem_size`/`memcpy` paths; `typeinfo` records whether elements are references
 - [ ] List ops: literals, index (bounds-checked, negative), `a[i] = v`, slices (copy), `len`/`append`/`pop`, `print`
 - [ ] Views: `view[T]` = `{list*, start, len}`; `x{a:b}`; indexing checked against the view and the list's current length; `view[T]` params accept lists; `copy(view)`; for-in over views
-- [ ] for-in over lists; `range` lowered to a counting loop
+- [ ] for-in over lists *(`range` loops were done in §6)*
 - [ ] `ref` to fields and list elements: write-back (load into a temporary slot, pass its address, store back after the call)
 - [ ] `input`, `int()`/`float()` conversions
 - [ ] `emitRetain`/`emitRelease` hooks (no-ops for now)

@@ -1,0 +1,21 @@
+# Panics print the message and where they happened, then exit with code 101. Output already
+# printed is flushed first.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn divide(a: int, b: int) -> int:
+    return a / b
+
+fn main() -> void:
+    print("before")
+    print(divide(-9223372036854775807 - 1, -1))
+    print(divide(1, 0))
+    print("after")
+
+# CHECK:      before
+# CHECK-NEXT: -9223372036854775808
+# CHECK-NEXT: panic: division by zero
+# CHECK-NEXT:   at divide ({{.*}}division.adr:8)
+# CHECK-NEXT: exit code: 101
+# CHECK-NOT:  after

@@ -1,0 +1,66 @@
+# The shape of the generated IR at -O0: stack slots for locals, `ref` parameters as
+# pointers, short-circuit `and` as a branch and a phi, checked division, and the C `main`
+# wrapper that returns the program's `main` result as an i32.
+#
+# RUN: %alderc %s --emit-llvm -o - | %FileCheck %s
+
+fn swap(ref x: int, ref y: int) -> void:
+    t = x
+    x = y
+    y = t
+# CHECK-LABEL: define internal void @alder.swap(ptr %x, ptr %y)
+# CHECK:         %t = alloca i64, align 8
+# CHECK:         load i64, ptr %x, align 8
+# CHECK:         store i64 {{.*}}, ptr %x, align 8
+# CHECK:         ret void
+
+fn both(a: bool, b: bool) -> bool:
+    return a and b
+# CHECK-LABEL: define internal i1 @alder.both(i1 %a, i1 %b)
+# CHECK:         br i1 %{{.*}}, label %and.rhs, label %and.end
+# CHECK:       and.end:
+# CHECK-NEXT:    %and = phi i1 [ false, %entry ], [ %{{.*}}, %and.rhs ]
+
+fn half(n: int) -> int:
+    return n / 2
+# A constant divisor needs no check.
+# CHECK-LABEL: define internal i64 @alder.half(i64 %n)
+# CHECK-NOT:     alder_panic
+# CHECK:         sdiv i64 %{{.*}}, 2
+
+fn divide(n: int, d: int) -> int:
+    return n / d
+# CHECK-LABEL: define internal i64 @alder.divide(i64 %n, i64 %d)
+# CHECK:         icmp eq i64 %{{.*}}, 0
+# CHECK:       div.by_zero:
+# CHECK-NEXT:    call void @alder_panic(ptr @{{.*}}, i64 16, ptr @{{.*}}, ptr @{{.*}}, i32 [[#@LINE-4]])
+# CHECK-NEXT:    unreachable
+# MIN / -1 divides by 1 and negates instead of overflowing.
+# CHECK:         icmp eq i64 %{{.*}}, -1
+# CHECK:         sdiv i64
+
+fn unsigned(n: uint, s: uint) -> uint:
+    return (n / 3) >> s
+# CHECK-LABEL: define internal i64 @alder.unsigned(i64 %n, i64 %s)
+# CHECK:         udiv i64 %{{.*}}, 3
+# CHECK:         icmp uge i64 %{{.*}}, 64
+# CHECK:         lshr i64
+
+fn main() -> int:
+    a = 1
+    b = 2
+    swap(ref a, ref b)
+    return a
+# CHECK-LABEL: define internal i64 @alder.main()
+# CHECK:         call void @alder.swap(ptr %a, ptr %b)
+
+# The runtime's panic never returns and is cold, so checks cost little on the fast path.
+# CHECK: declare void @alder_panic(ptr, i64, ptr, ptr, i32) #[[PANIC:[0-9]+]]
+
+# CHECK-LABEL: define i32 @main()
+# CHECK-NEXT:  entry:
+# CHECK-NEXT:    %0 = call i64 @alder.main()
+# CHECK-NEXT:    %exit_code = trunc i64 %0 to i32
+# CHECK-NEXT:    ret i32 %exit_code
+
+# CHECK: attributes #[[PANIC]] = { cold noreturn }

@@ -1,0 +1,13 @@
+# A failed assert reports its message.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    n = 3
+    assert n > 0, "n is positive"
+    assert n > 5, "n is big"
+
+# CHECK:      panic: assertion failed: n is big
+# CHECK-NEXT:   at main ({{.*}}assert.adr:9)
+# CHECK-NEXT: exit code: 101

@@ -6,14 +6,17 @@
 #   # RUN: %alderc %s -o %t && %t | %FileCheck %s
 #
 # CMake passes the tool paths with --param; run by hand with:
-#   lit -sv tests/lit --param alderc=build/alderc --param filecheck=FileCheck
+#   lit -sv tests/lit --param alderc=build/alderc --param filecheck=FileCheck --param split-file=split-file
+# (FileCheck and split-file come with LLVM; with Homebrew they're in $(brew --prefix llvm)/bin.)
 
 import os
+import sys
 import lit.formats
 
 config.name = "alder"
 config.test_format = lit.formats.ShTest(execute_external=False)
 config.suffixes = [".adr"]
+config.excludes = ["Output"]
 config.test_source_root = os.path.dirname(__file__)
 
 alderc = lit_config.params.get("alderc")
@@ -21,6 +24,9 @@ if not alderc:
     lit_config.fatal("missing --param alderc=<path to alderc>")
 alderc = os.path.abspath(alderc)  # tests run from their own directory
 filecheck = lit_config.params.get("filecheck", "FileCheck")
+split_file = lit_config.params.get("split-file", "split-file")
 
 config.substitutions.append(("%alderc", alderc))
 config.substitutions.append(("%FileCheck", filecheck))
+config.substitutions.append(("split-file", split_file))
+config.substitutions.append(("%exitcode", f'"{sys.executable}" "{os.path.join(config.test_source_root, "exit-code.py")}"'))
