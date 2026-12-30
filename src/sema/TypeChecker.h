@@ -108,6 +108,7 @@ private:
     const Type* synthConversion(CallExpr* call, const Type* target);
     const Type* synthConstruct(CallExpr* call, Symbol* type);
     const Type* synthMethodCall(CallExpr* call, MemberExpr* callee);
+    const Type* synthListMethod(CallExpr* call, MemberExpr* callee, const Type* base);
     const Type* synthTypeApplicationCall(CallExpr* call, IndexExpr* callee);
     const Type* checkArgs(CallExpr* call, const Signature& sig, const std::string& calleeName);
     const Type* comparisonResult(Expr* lhs, const Type* lt, BinaryOp op, Expr* rhs, const Type* rt, SourceSpan span);

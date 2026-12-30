@@ -115,18 +115,30 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
   - *Note:* `tests/lit/codegen/` (IR shape, globals, `-O2` folding, unsupported features, `main` rules), `tests/lit/run/` (programs, plus `run/panic/` with one file per panic kind; `%exitcode` checks the 101), `tests/lit/driver/output.adr` (every output kind). Two §5 checker bugs showed up and were fixed: float literals given to `int(...)`/`int{N}(...)` and to `abs`/`min`/`max` were checked as ints.
 
 ## §7. Codegen II: heap objects (no freeing yet)
-- [ ] Object header `{rc, gc_prev, gc_next, typeinfo*, flags}`; `typeinfo` (size, ref-field offsets, vtable); flags `ARENA`, `SHARED`, `FROZEN`, `IMMORTAL` reserved
-- [ ] `thread_local` allocator/GC/arena state in `runtime/core.c`
-- [ ] Strings: literals, `+`, `==`/`<`, `len`, `str()` conversions, `print`
-- [ ] Lists with **type-specialised codegen**: layout `{hdr, len, cap, T* data}`; index/store compiled inline per element type (bounds check + one load/store), with no generic `elem_size`/`memcpy` paths; `typeinfo` records whether elements are references
-- [ ] List ops: literals, index (bounds-checked, negative), `a[i] = v`, slices (copy), `len`/`append`/`pop`, `print`
-- [ ] Views: `view[T]` = `{list*, start, len}`; `x{a:b}`; indexing checked against the view and the list's current length; `view[T]` params accept lists; `copy(view)`; for-in over views
-- [ ] for-in over lists *(`range` loops were done in §6)*
-- [ ] `ref` to fields and list elements: write-back (load into a temporary slot, pass its address, store back after the call)
-- [ ] `input`, `int()`/`float()` conversions
-- [ ] `emitRetain`/`emitRelease` hooks (no-ops for now)
-- [ ] Milestone: `adr-test/test.adr` and `adr-test/sort.adr` run correctly
-- [ ] Tests: run tests for strings, lists, slices, views (write-through, view of view, list shrinks under a view → panic), out-of-bounds panic, `pop` on empty panic, both adr-test programs
+- [x] Object header `{rc, gc_prev, gc_next, typeinfo*, flags}`; `typeinfo` (size, ref-field offsets, vtable); flags `ARENA`, `SHARED`, `FROZEN`, `IMMORTAL` reserved
+  - *Note:* the layouts live in `runtime/alder_rt.h` and are mirrored by `IRGen::declareRuntimeTypes`. `AlderTypeInfo` is `{name, kind, elem_size, elem}` for now. Ref-field offsets and the vtable are added with classes (§10). String literals and `const` lists are static objects flagged `IMMORTAL`, so they are never allocated or freed.
+- [x] `thread_local` allocator/GC/arena state in `runtime/core.c`
+  - *Note:* so far that state is just a thread-local allocation counter (`alder_alloc_count`), which §8's leak tests will use.
+- [x] Strings: literals, `+`, `==`/`<`, `len`, `str()` conversions, `print`
+  - *Note:* strings are `{hdr, len bytes, chars, data[] + NUL}`. `len`, indexing and slicing count code points, not bytes. `print` and `str` share one path: values are formatted into a stack buffer (`AlderBuf`), which is then printed or turned into a string. Floats print like Python's `repr`. Inside lists, strings are quoted Python-style. Strings also work in `match`, `min`/`max`, `panic(msg)` and `assert c, msg`; an assert message is only built if the assertion fails.
+- [x] Lists with **type-specialised codegen**: layout `{hdr, len, cap, T* data}`; index/store compiled inline per element type (bounds check + one load/store), with no generic `elem_size`/`memcpy` paths; `typeinfo` records whether elements are references
+  - *Note:* the runtime is called only to allocate, grow, copy a range, concatenate and remove. Printing and `==` on lists use helper functions generated once per element type (`alder.format.<T>`, `alder.equals.<T>`), so nested lists work too.
+- [x] List ops: literals, index (bounds-checked, negative), `a[i] = v`, slices (copy), `len(xs)`, `xs.append(v)`/`xs.pop()`/`xs.pop(i)` as methods (the free functions `append`/`pop` are removed; calling them gets an error pointing to the method), `print`
+  - *Note:* also covers `list[T]()`, `+`, `+=` (extends in place), `==`/`!=`, and `min(xs)`/`max(xs)`, which panic on an empty list. In `xs[i] = v` the value is evaluated before the bounds check, as in Python. A `copy` parameter gets its own copy of the list. Copying nested lists (`copy(grid)`, `copy` parameters of `list[list[T]]`) needs a deep copy, so it is reported as §8.
+- [x] Views: `view[T]` = `{list*, start, len}`; `x{a:b}`; indexing checked against the view and the list's current length; `view[T]` params accept lists; `copy(view)`; for-in over views
+  - *Note:* a view is a by-value struct. A view of a view is a view of the same list. Every use of a view checks that it still fits its list; if the list has shrunk, it panics with "index i of a view is past the end of its list, which has shrunk to length n". A list converts to a view wherever a view is expected (assignments, arguments, returns, `+=`, comparisons).
+- [x] for-in over lists *(`range` loops were done in §6)*
+  - *Note:* also over views and strings, with `enumerate`. A list's length is read again each step, so appending inside the loop visits the new elements, as in Python.
+- [x] `ref` to fields and list elements: write-back (load into a temporary slot, pass its address, store back after the call)
+  - *Note:* this covers list and view elements (`f(ref xs[i])`). The index is checked again on store-back, since the callee may have shrunk the list. `ref` to fields comes with classes (§10).
+- [x] `input`, `int()`/`float()` conversions
+  - *Note:* numeric conversions were done in §6. `int("42")` can fail, so it raises `ValueError` and arrives with errors (§12).
+- [x] `emitRetain`/`emitRelease` hooks (no-ops for now)
+  - *Note:* every store of a value goes through one hook, `IRGen::storeValue(value, address, type)`. §8 makes it retain the new value and release the old one.
+- [x] Milestone: `adr-test/test.adr` and `adr-test/sort.adr` run correctly
+  - *Note:* `sort.adr` was switched to `ret.append(x)`. Its output matches Python's.
+- [x] Tests: run tests for strings, lists, slices, views (write-through, view of view, list shrinks under a view → panic), out-of-bounds panic, `pop` on empty panic, both adr-test programs
+  - *Note:* `tests/lit/run/{strings,lists,views,input}.adr`; `tests/lit/run/panic/{index,index-store,string-index,pop-empty,view-shrunk,min-empty,assert-message}.adr`.
 
 ## §8. Reference counting
 - [ ] `rt_retain`/`rt_release` with inlinable non-atomic fast path + `SHARED` atomic branch
@@ -139,6 +151,16 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
 - [ ] Deep copy in the runtime (`rt_deep_copy` via `typeinfo`, with a memo table that preserves sharing and cycles); `copy` params and `copy(x)` hand the object over instead of copying when the argument is unique (temporary or last use)
 - [ ] `final` initialisation: freeze in place when the object is uniquely referenced (rc == 1, or last use), otherwise deep-copy then freeze; sets `FROZEN` recursively
 - [ ] Tests: `allocs == frees` across loops, early returns, nested lists, reassignment; `final x = y` copies only when `y` is still used; `copy` params copy only when the argument is still used; deep copy preserves sharing (two slots → one copied object) and nested lists; full suite under `--sanitize=address`
+
+## §8b. Maps and sets
+Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `{ordered}` makes them B-trees sorted by key; `{unordered}` is the explicit default.
+- [ ] Front end: `map`/`set` type names with the `{ordered}`/`{unordered}` modifier (contextual words, not keywords); literals `{k: v, …}` and `{a, b, …}` (`{}` is an empty map; an empty set is `set[T]()`); literals adapt their kind to the expected type; key checks (hashable for unordered, orderable for ordered; no lists); `in`/`not in` for maps, sets, lists and strings (new operator, at comparison precedence, joins comparison chains as Python does); `m[k]`, `m[k] = v`, `m[k] += v`; methods `get(k)` → `V?`, `get(k, default)`, `pop(k)`, `keys()`, `values()`, `items()` (only as a `for` iterable until §13 tuples), `add`, `remove`, `discard`, `union`, `intersection`, `difference`; `first`/`last`/`range(lo, hi)` only on ordered kinds; `final` deeply read-only; VS Code grammar for the modifier words
+- [ ] Runtime/codegen, unordered: open-addressing table with keys and values stored inline per type (type-specialised probe and compare, like list access); string hashing in the runtime; growth at 7/8 load; deletion with tombstones
+- [ ] Runtime/codegen, ordered: B-tree with inline keys/values; in-order iteration; `range` as a bounded iteration
+- [ ] Iteration: `for k in m`, `for k, v in m.items()`, sets; a modification count in the object makes changing the map during a loop panic at the next step
+- [ ] Refcounting: keys and values retained on insert, released on remove/overwrite/free; `typeinfo` records whether keys/values are references; deep copy and freeze (§8 machinery)
+- [ ] `print`/`str` like Python (`{'a': 1}`, `{1, 2}`, `set()`), `==` by contents, `len`
+- [ ] Tests: missing-key and remove-missing panics, modification during iteration panics, ordered iteration is sorted, unordered behaves the same as ordered on every operation except order (run each test both ways), string keys, large maps (growth), `--rc-stats` balanced; benchmark against `std::unordered_map`/`std::map` once §9 exists
 
 ## §9. Benchmarks & `@perftime`
 - [ ] `@perftime` on functions and `with perftime("label"):` blocks: high-resolution clock at entry/exit (also on early return and error paths, through the cleanup stack); per-thread accumulators merged at exit; table printed to stderr
@@ -174,7 +196,7 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
 - [ ] `int(string)` / `float(string)` raise `ValueError`
 - [ ] Tests: errors (unhandled call, raise not in `raises`, unreachable except, override raising more, `try` in non-raising function); run tests (propagation through 3 frames, except subclass matching, `finally` on return/break/error, `try?` both ways, `main` raising → exit 1); `--rc-stats` balanced on error paths
 
-## §13. Structs
+## §13. Structs and tuples
 - [ ] Sema: `struct` declarations; fields, methods (`self` read-only), `ref self` methods, interfaces in `{}`; no inheritance; self-containing struct is an error; memberwise constructor when no `__init__`; default `==` field by field
 - [ ] Layout: LLVM struct type stored inline in locals, fields, lists and optionals; copy on assignment (retaining heap fields)
 - [ ] Large structs passed by hidden pointer when the callee doesn't modify them
@@ -182,6 +204,10 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
 - [ ] Struct → interface value: box into a heap object (documented cost)
 - [ ] Spawn arguments: struct values copied
 - [ ] Tests: errors (modifying `self` without `ref self`, recursive struct, inheritance attempt); run tests (copy semantics, list of structs in place, `for ref`, interfaces, `==`); `--emit-llvm` shows `list[Vec3]` as one contiguous array and no heap allocation for local structs
+- [ ] Tuples, front end: `(T1, T2)` types (two or more elements); tuple expressions `(a, b)` and bare `a, b` after `return` and on the right of `=`; unpacking `a, b = e` (declares or assigns each name by the usual rules; `_` is a wildcard that discards one element and may repeat; a leading `final` makes every name final, as in `final a, _ = e`, and each name must be new; `(final a: int, b: int) = e` is the per-name form with types); the whole right side is evaluated before any target is assigned, so `a, b = b, a` swaps; exact arity checked; `p[k]` only with a constant `k` (negative allowed), with an error suggesting unpacking for a variable index; elements immutable; `==`/`<` element by element
+- [ ] Tuples in `for`: `for a, b in xs` unpacks `list[(A, B)]`; `enumerate` yields `(int, T)`, replacing its special-cased bindings; `for (i: int, v: int) in …` is the typed form of the same unpacking
+- [ ] Tuples, codegen: an anonymous LLVM struct (shared layout code with structs); returned in registers when small; heap elements retained on copy; an unpacked large struct element that's never modified (nor the tuple) is read in place instead of copied, like the hidden-reference parameter rule; `print` as `(3, 'three')`
+- [ ] Tuples, tests: parser (precedence of bare `a, b`, `(x)` is not a tuple), sema (arity mismatch, variable index, element assignment, mixed-type comparison, `final a, _ = e` makes `a` final, `final` unpacking onto an existing name), run tests (swap, divmod, list of tuples, `enumerate`, nested tuples, tuple of strings refcounted), VS Code grammar unchanged (no new keywords)
 
 ## §14. Generics
 - [ ] Sema: type parameters with interface constraints (`T: A + B`); `Self` in interfaces; generic bodies type-checked once against their constraints

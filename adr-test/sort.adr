@@ -4,18 +4,18 @@ fn merge(l1: list[int], l2: list[int]) -> list[int]:
 	j: int = 0
 	while i < len(l1) and j < len(l2):
 		if l1[i] <= l2[j]:
-			append(ret, l1[i])
+			ret.append(l1[i])
 			i = i + 1
 		else:
-			append(ret, l2[j])
+			ret.append(l2[j])
 			j = j + 1
 	if i < len(l1):
 		while (i < len(l1)):
-			append(ret, l1[i])
+			ret.append(l1[i])
 			i = i + 1
 	elif j < len(l1):
 		while (j < len(l2)):
-			append(ret, l2[j])
+			ret.append(l2[j])
 			j = j + 1	
 	return ret
 

@@ -1,0 +1,12 @@
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    xs = [1]
+    print(xs.pop())
+    print(xs.pop())
+
+# CHECK:      1
+# CHECK-NEXT: panic: pop from an empty list
+# CHECK-NEXT:   at main ({{.*}}pop-empty.adr:7)
+# CHECK-NEXT: exit code: 101

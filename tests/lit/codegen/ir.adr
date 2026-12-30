@@ -33,7 +33,7 @@ fn divide(n: int, d: int) -> int:
 # CHECK-LABEL: define internal i64 @alder.divide(i64 %n, i64 %d)
 # CHECK:         icmp eq i64 %{{.*}}, 0
 # CHECK:       div.by_zero:
-# CHECK-NEXT:    call void @alder_panic(ptr @{{.*}}, i64 16, ptr @{{.*}}, ptr @{{.*}}, i32 [[#@LINE-4]])
+# CHECK-NEXT:    call void @alder_panic(ptr @{{.*}}, i64 16, ptr @.loc{{.*}})
 # CHECK-NEXT:    unreachable
 # MIN / -1 divides by 1 and negates instead of overflowing.
 # CHECK:         icmp eq i64 %{{.*}}, -1
@@ -55,7 +55,7 @@ fn main() -> int:
 # CHECK:         call void @alder.swap(ptr %a, ptr %b)
 
 # The runtime's panic never returns and is cold, so checks cost little on the fast path.
-# CHECK: declare void @alder_panic(ptr, i64, ptr, ptr, i32) #[[PANIC:[0-9]+]]
+# CHECK: declare void @alder_panic(ptr, i64, ptr) #[[PANIC:[0-9]+]]
 
 # CHECK-LABEL: define i32 @main()
 # CHECK-NEXT:  entry:

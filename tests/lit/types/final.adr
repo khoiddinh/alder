@@ -10,7 +10,7 @@ class Inventory:
         self.items = []
 
     fn add(self, item: string) -> void:
-        append(self.items, item)
+        self.items.append(item)
 
     fn count(final self) -> int:
         return len(self.items)
@@ -21,12 +21,12 @@ fn shuffle(xs: list[string]) -> void:
 fn report(final inv: Inventory, final extra: list[string]) -> list[string]:
     print(inv.count())
     inv.add("sword")
-    append(inv.items, "shield")
+    inv.items.append("shield")
     extra[0] = "x"
     shuffle(extra)
     shuffle(copy(extra))
     alias = extra
-    pop(alias)
+    alias.pop()
     for item in [extra]:
         print(item)
     return extra
@@ -37,7 +37,7 @@ fn report(final inv: Inventory, final extra: list[string]) -> list[string]:
 # CHECK-NEXT:   help: if `add` doesn't modify the object, declare it with `final self`
 # CHECK-NEXT: final.adr:12:8: note: `add` is declared here
 
-# CHECK:      final.adr:24:12: error: `inv.items` is part of `inv`, which is a `final` parameter, so it can't be appended to
+# CHECK:      final.adr:24:5: error: `inv.items` is part of `inv`, which is a `final` parameter, so it can't be appended to
 
 # CHECK:      final.adr:25:5: error: `extra` is a `final` parameter, so it can't be modified
 # CHECK-NEXT:   25 |     extra[0] = "x"
@@ -45,7 +45,7 @@ fn report(final inv: Inventory, final extra: list[string]) -> list[string]:
 # CHECK:      final.adr:26:13: error: `extra` is a `final` parameter, but argument 1 (`xs`) of `shuffle` isn't `final`, so the function could modify it
 # CHECK:        help: if `shuffle` doesn't modify `xs`, declare it as `final xs: list[string]`; otherwise pass `copy(extra)`
 
-# CHECK:      final.adr:29:9: error: `alias` refers to a final value, so it can't be popped from
+# CHECK:      final.adr:29:5: error: `alias` refers to a final value, so it can't be popped from
 # CHECK:      final.adr:28:5: note: `alias` is declared here
 
 # CHECK:      final.adr:30:18: error: `extra` is a `final` parameter, so it can't be put in a list that allows modification

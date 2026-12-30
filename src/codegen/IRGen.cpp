@@ -1,3 +1,4 @@
+// IR generation: the support check, declarations, statements and shared helpers.
 #include "codegen/IRGen.h"
 
 #include <llvm/IR/Constants.h>
@@ -27,10 +28,10 @@ std::optional<Planned> plannedFor(const Type* type) {
     case TypeKind::Int:
     case TypeKind::Float:
     case TypeKind::Bool:
-    case TypeKind::Void: return std::nullopt;
-    case TypeKind::String: return Planned{"strings", "§7"};
+    case TypeKind::Void:
+    case TypeKind::String: return std::nullopt;
     case TypeKind::List:
-    case TypeKind::View: return Planned{"lists", "§7"};
+    case TypeKind::View: return plannedFor(type->elem);
     case TypeKind::None:
     case TypeKind::Optional: return Planned{"optionals", "§11"};
     case TypeKind::Class: return type->isStruct() ? Planned{"structs", "§13"} : Planned{"classes", "§10"};
@@ -49,12 +50,17 @@ bool isBuiltin(const Symbol* sym, const char* name) {
     return sym && sym->kind == SymbolKind::BuiltinFunction && sym->name == name;
 }
 
-/// `range(...)` as a `for` iterable, or null.
-CallExpr* rangeCall(Expr* iterable) {
-    auto* call = dyn_cast<CallExpr>(iterable);
+/// A call to the builtin `name` (like `range(...)` as a `for` iterable), or null.
+CallExpr* builtinCall(Expr* expr, const char* name) {
+    auto* call = dyn_cast<CallExpr>(expr);
     auto* callee = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
-    return callee && isBuiltin(callee->symbol, "range") ? call : nullptr;
+    return callee && isBuiltin(callee->symbol, name) ? call : nullptr;
 }
+
+bool isSequence(const Type* t) { return t->is(TypeKind::List) || t->is(TypeKind::View); }
+
+/// Whether copying a value of this type needs a deep copy (§8) rather than copying one level.
+bool needsDeepCopy(const Type* t) { return isSequence(t) && isSequence(t->elem); }
 
 } // namespace
 
@@ -66,7 +72,7 @@ IRGen::IRGen(llvm::LLVMContext& context, DiagnosticEngine& diags, const SourceMa
 // ============================================================================
 
 bool IRGen::unsupported(SourceSpan at, const std::string& what, const char* section) {
-    // One report per kind of feature: a program full of strings gets one error about strings.
+    // One report per kind of feature: a program full of classes gets one error about classes.
     if (reportedUnsupported_.insert(what).second)
         diags_.error(at, what + " can't be compiled yet")
             .note(std::string("code generation for this is planned in ") + section + " of plan.md")
@@ -92,7 +98,10 @@ bool IRGen::checkSupported(ModuleNode* module) {
         } else if (auto* iface = dyn_cast<InterfaceDecl>(item)) {
             ok &= unsupported(iface->nameSpan, "interfaces", "§10");
         } else if (auto* decl = dyn_cast<VarDeclStmt>(item)) {
-            if (decl->storage == Storage::Const) continue; // used through its value
+            if (decl->storage == Storage::Const) {
+                ok &= supportedType(decl->symbol->type, decl->nameSpan); // emitted as a constant where used
+                continue;
+            }
             ok &= supportedType(decl->symbol->type, decl->nameSpan) && supportedExpr(decl->init);
         } else if (auto* assign = dyn_cast<AssignStmt>(item)) {
             ok &= supportedType(assign->declared->type, assign->target->span) && supportedExpr(assign->value);
@@ -132,8 +141,14 @@ bool IRGen::supportedFunction(FuncDecl* fn) {
     if (!fn->typeParams.empty()) return unsupported(fn->nameSpan, "generic functions", "§14");
     const Signature& sig = checker_.signature(fn);
     size_t i = 0;
-    for (const Param& p : fn->params)
-        if (!p.isSelf) ok &= supportedType(sig.params[i++], p.span);
+    for (const Param& p : fn->params) {
+        if (p.isSelf) continue;
+        const Type* t = sig.params[i];
+        ok &= supportedType(t, p.span);
+        if (sig.modes[i] == ParamMode::Copy && needsDeepCopy(t))
+            ok &= unsupported(p.span, "`copy` parameters of nested lists", "§8");
+        ++i;
+    }
     ok &= supportedType(sig.ret, fn->returnType ? fn->returnType->span : fn->nameSpan);
     return supportedBlock(fn->body) && ok;
 }
@@ -158,7 +173,7 @@ bool IRGen::supportedStmt(Stmt* stmt) {
     }
     case NodeKind::VarDeclStmt: {
         auto* d = cast<VarDeclStmt>(stmt);
-        if (d->storage == Storage::Const) return true;
+        if (d->storage == Storage::Const) return supportedType(d->symbol->type, d->nameSpan);
         return supportedType(d->symbol->type, d->nameSpan) && supportedExpr(d->init);
     }
     case NodeKind::IfStmt: {
@@ -173,15 +188,16 @@ bool IRGen::supportedStmt(Stmt* stmt) {
     }
     case NodeKind::ForStmt: {
         auto* s = cast<ForStmt>(stmt);
-        CallExpr* range = rangeCall(s->iterable);
-        if (!range) {
-            if (!supportedExpr(s->iterable)) return false;
-            return unsupported(s->iterable->span, "this kind of `for` loop", "§7");
-        }
         bool ok = true;
-        for (CallArg& a : range->args) ok &= supportedExpr(a.value);
         for (ForBinding& b : s->bindings)
             if (b.isRef) ok &= unsupported(b.nameSpan, "`for ref`", "§13");
+        if (CallExpr* range = builtinCall(s->iterable, "range")) {
+            for (CallArg& a : range->args) ok &= supportedExpr(a.value);
+        } else if (CallExpr* enumerate = builtinCall(s->iterable, "enumerate")) {
+            ok &= supportedExpr(enumerate->args[0].value);
+        } else {
+            ok &= supportedExpr(s->iterable);
+        }
         return supportedBlock(s->body) && ok;
     }
     case NodeKind::ReturnStmt: {
@@ -202,17 +218,14 @@ bool IRGen::supportedStmt(Stmt* stmt) {
     case NodeKind::TryStmt: return unsupported(stmt->span, "errors (`raise`, `try`)", "§12");
     case NodeKind::AssertStmt: {
         auto* s = cast<AssertStmt>(stmt);
-        if (s->message && !isa<StringLiteralExpr>(s->message)) return unsupported(s->message->span, "strings", "§7");
-        return supportedExpr(s->cond);
+        return supportedExpr(s->cond) && (!s->message || supportedExpr(s->message));
     }
     case NodeKind::WithStmt: {
         auto* s = cast<WithStmt>(stmt);
         Expr* first = s->items.empty() ? nullptr : s->items[0].value;
         auto* name = first ? dyn_cast<NameExpr>(first) : nullptr;
         if (name && name->name == "threads") return unsupported(stmt->span, "threads", "§22");
-        if (auto* call = first ? dyn_cast<CallExpr>(first) : nullptr)
-            if (auto* callee = dyn_cast<NameExpr>(call->callee); callee && isBuiltin(callee->symbol, "perftime"))
-                return unsupported(stmt->span, "`with perftime(...)`", "§9");
+        if (first && builtinCall(first, "perftime")) return unsupported(stmt->span, "`with perftime(...)`", "§9");
         if (first && first->type && first->type->is(TypeKind::Ptr))
             return unsupported(stmt->span, "raw pointers", "§18");
         return unsupported(stmt->span, "locks (`with x:`)", "§22");
@@ -258,10 +271,14 @@ bool IRGen::supportedExpr(Expr* expr) {
     switch (expr->kind()) {
     case NodeKind::IntLiteral:
     case NodeKind::FloatLiteral:
-    case NodeKind::BoolLiteral: return supportedType(expr->type, expr->span);
-    case NodeKind::StringLiteral: return unsupported(expr->span, "strings", "§7");
+    case NodeKind::BoolLiteral:
+    case NodeKind::StringLiteral: return supportedType(expr->type, expr->span);
     case NodeKind::NoneLiteral: return unsupported(expr->span, "optionals", "§11");
-    case NodeKind::ListLiteral: return unsupported(expr->span, "lists", "§7");
+    case NodeKind::ListLiteral: {
+        bool ok = supportedType(expr->type, expr->span);
+        for (Expr* e : cast<ListLiteralExpr>(expr)->elements) ok &= supportedExpr(e);
+        return ok;
+    }
     case NodeKind::Name: return supportedType(expr->type, expr->span);
     case NodeKind::Unary: return supportedExpr(cast<UnaryExpr>(expr)->operand) && supportedType(expr->type, expr->span);
     case NodeKind::Binary: {
@@ -274,11 +291,16 @@ bool IRGen::supportedExpr(Expr* expr) {
         return ok;
     }
     case NodeKind::Call: return supportedCall(cast<CallExpr>(expr));
-    case NodeKind::Index:
+    case NodeKind::Index: {
+        auto* index = cast<IndexExpr>(expr);
+        return supportedExpr(index->base) && supportedExpr(index->indices[0]) && supportedType(expr->type, expr->span);
+    }
     case NodeKind::Slice: {
-        Expr* base = isa<IndexExpr>(expr) ? cast<IndexExpr>(expr)->base : cast<SliceExpr>(expr)->base;
-        if (!supportedExpr(base)) return false;
-        return unsupported(expr->span, "indexing", "§7");
+        auto* slice = cast<SliceExpr>(expr);
+        bool ok = supportedExpr(slice->base);
+        if (slice->start) ok &= supportedExpr(slice->start);
+        if (slice->stop) ok &= supportedExpr(slice->stop);
+        return ok;
     }
     case NodeKind::Member: {
         auto* m = cast<MemberExpr>(expr);
@@ -287,7 +309,12 @@ bool IRGen::supportedExpr(Expr* expr) {
         return unsupported(expr->span, "fields", "§10");
     }
     case NodeKind::Try: return unsupported(expr->span, "errors (`raise`, `try`)", "§12");
-    case NodeKind::Copy: return unsupported(expr->span, "`copy(...)`", "§7");
+    case NodeKind::Copy: {
+        Expr* operand = cast<CopyExpr>(expr)->operand;
+        if (!supportedExpr(operand)) return false;
+        if (needsDeepCopy(operand->type)) return unsupported(expr->span, "copying nested lists", "§8");
+        return true;
+    }
     case NodeKind::Spawn: return unsupported(expr->span, "threads", "§22");
     case NodeKind::Sized:
     case NodeKind::ErrorExpr: return false; // the type checker reported it
@@ -326,53 +353,55 @@ bool IRGen::supportedExpr(Expr* expr) {
 }
 
 bool IRGen::supportedCall(CallExpr* call) {
-    bool ok = true;
-    auto args = [&](bool allowStringLiterals) {
-        for (CallArg& a : call->args)
-            if (!(allowStringLiterals && isa<StringLiteralExpr>(a.value))) ok &= supportedExpr(a.value);
+    auto args = [&] {
+        bool ok = true;
+        for (CallArg& a : call->args) ok &= supportedExpr(a.value);
         return ok;
     };
-    if (isa<SizedExpr>(call->callee)) return args(false) && supportedType(call->type, call->span); // int{32}(x)
+    if (isa<SizedExpr>(call->callee)) return args() && supportedType(call->type, call->span); // int{32}(x)
     if (auto* member = dyn_cast<MemberExpr>(call->callee)) {
-        // `s.upper()` on a string is about strings; `p.move()` on a class is about methods.
-        if (!member->staticMember && !supportedExpr(member->base)) return false;
+        if (member->staticMember) return unsupported(call->callee->span, "classes", "§10");
+        if (!supportedExpr(member->base)) return false;
+        if (member->base->type->is(TypeKind::List) && (member->member == "append" || member->member == "pop"))
+            return args();
         return unsupported(call->callee->span, "methods", "§10");
     }
     if (auto* index = dyn_cast<IndexExpr>(call->callee)) {
         auto* name = dyn_cast<NameExpr>(index->base);
         if (name && isBuiltin(name->symbol, "alloc")) return unsupported(call->span, "raw pointers", "§18");
         if (name && name->name == "channel") return unsupported(call->span, "threads", "§22");
-        return unsupported(call->span, "lists", "§7");
+        return supportedType(call->type, call->span); // list[T]()
     }
     auto* callee = cast<NameExpr>(call->callee);
     Symbol* sym = callee->symbol;
     switch (sym->kind) {
-    case SymbolKind::Function:
-        for (CallArg& a : call->args)
-            if (a.isRef && !isa<NameExpr>(a.value))
-                ok &= unsupported(a.value->span, "passing a field or element as `ref`", "§13");
-        return args(false);
+    case SymbolKind::Function: {
+        bool ok = true;
+        const Signature& sig = checker_.signature(cast<FuncDecl>(sym->decl));
+        for (size_t i = 0; i < call->args.size(); ++i) {
+            Expr* v = call->args[i].value;
+            if (call->args[i].isRef && isa<MemberExpr>(v))
+                ok &= unsupported(v->span, "passing a field as `ref`", "§10");
+            if (sig.modes[i] == ParamMode::Copy && needsDeepCopy(sig.params[i]))
+                ok &= unsupported(v->span, "`copy` parameters of nested lists", "§8");
+        }
+        return args() && ok;
+    }
     case SymbolKind::Class: return unsupported(call->span, "classes", "§10");
     case SymbolKind::Struct: return unsupported(call->span, "structs", "§13");
-    case SymbolKind::BuiltinType: return args(false) && supportedType(call->type, call->span);
+    case SymbolKind::BuiltinType:
+        if (!call->args.empty() && call->args[0].value->type->is(TypeKind::String))
+            return unsupported(call->span, "converting strings to numbers (it can raise `ValueError`)", "§12");
+        return args() && supportedType(call->type, call->span);
     case SymbolKind::BuiltinValue: return unsupported(call->span, "classes", "§10"); // super()
     case SymbolKind::BuiltinFunction: break;
     default: return false; // reported by the type checker
     }
     const std::string& n = sym->name;
-    if (n == "print") return args(/*allowStringLiterals=*/true);
-    if (n == "panic") {
-        if (!call->args.empty() && !isa<StringLiteralExpr>(call->args[0].value))
-            return unsupported(call->args[0].value->span, "strings", "§7");
-        return true;
-    }
-    if (n == "abs" || n == "min" || n == "max" || n == "pow" || n == "sqrt" || n == "floor" || n == "ceil")
-        return args(false) && supportedType(call->type, call->span);
-    if (n == "gc_collect") return true;
     if (n == "alloc" || n == "free") return unsupported(call->span, "raw pointers", "§18");
     if (n == "perftime") return unsupported(call->span, "`with perftime(...)`", "§9");
-    if (n == "range" || n == "enumerate") return false;       // reported by the type checker outside `for`
-    return unsupported(call->span, "`" + n + "(...)`", "§7"); // len, append, pop, str, input
+    if (n == "range" || n == "enumerate") return false; // reported by the type checker outside `for`
+    return args() && supportedType(call->type, call->span);
 }
 
 // ============================================================================
@@ -383,6 +412,7 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* module, std::unique_pt
     if (!checkSupported(module)) return nullptr;
 
     module_ = std::move(into);
+    declareRuntimeTypes();
     FuncDecl* userMain = nullptr;
     for (Node* item : module->items) {
         if (auto* fn = dyn_cast<FuncDecl>(item)) {
@@ -401,12 +431,29 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* module, std::unique_pt
     return std::move(module_);
 }
 
+void IRGen::declareRuntimeTypes() {
+    // Must match runtime/alder_rt.h.
+    llvm::Type* ptr = builder_.getPtrTy();
+    llvm::Type* i32 = builder_.getInt32Ty();
+    llvm::Type* i64 = builder_.getInt64Ty();
+    headerTy_ = llvm::StructType::create(context_, {i64, ptr, ptr, ptr, i32, i32}, "alder.header");
+    stringTy_ = llvm::StructType::create(context_, {headerTy_, i64, i64}, "alder.string"); // text follows
+    listTy_ = llvm::StructType::create(context_, {headerTy_, i64, i64, ptr}, "alder.list");
+    viewTy_ = llvm::StructType::create(context_, {ptr, i64, i64}, "alder.view");
+    bufTy_ = llvm::StructType::create(context_, {ptr, i64, i64}, "alder.buf");
+    locTy_ = llvm::StructType::create(context_, {ptr, ptr, i32}, "alder.loc");
+    typeInfoTy_ = llvm::StructType::create(context_, {ptr, i32, i32, i64, ptr}, "alder.typeinfo");
+}
+
 llvm::Type* IRGen::lower(const Type* type) {
     switch (type->kind) {
     case TypeKind::Int: return builder_.getIntNTy(type->bits);
     case TypeKind::Float: return type->bits == 32 ? builder_.getFloatTy() : builder_.getDoubleTy();
     case TypeKind::Bool: return builder_.getInt1Ty();
     case TypeKind::Void: return builder_.getVoidTy();
+    case TypeKind::String:
+    case TypeKind::List: return builder_.getPtrTy();
+    case TypeKind::View: return viewTy_;
     default: llvm_unreachable("type rejected by checkSupported");
     }
 }
@@ -442,22 +489,21 @@ void IRGen::emitGlobalInitializer(ModuleNode* module) {
 
     globalInit_ = llvm::Function::Create(llvm::FunctionType::get(builder_.getVoidTy(), false),
                                          llvm::Function::InternalLinkage, "alder.init_globals", module_.get());
-    FunctionState state{globalInit_, "the global variables"};
+    FunctionState state{globalInit_, "the global variables", nullptr};
     llvm::SaveAndRestore current(fn_, &state);
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", globalInit_));
     // In file order: a global's initializer may only use globals above it.
-    for (auto [sym, init] : globals) builder_.CreateStore(emitExpr(init), slotFor(sym));
+    for (auto [sym, init] : globals) storeValue(emitExprAs(init, sym->type), slotFor(sym), sym->type);
     builder_.CreateRetVoid();
 }
 
 void IRGen::emitFunction(FuncDecl* fn) {
     llvm::Function* f = functions_.at(fn);
-    FunctionState state{f, fn->name};
+    const Signature& sig = checker_.signature(fn);
+    FunctionState state{f, fn->name, sig.ret};
     llvm::SaveAndRestore current(fn_, &state);
 
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
-
-    const Signature& sig = checker_.signature(fn);
     size_t i = 0;
     for (const Param& p : fn->params) {
         llvm::Argument* arg = f->getArg(i);
@@ -516,15 +562,12 @@ void IRGen::emitStmt(Stmt* stmt) {
     case NodeKind::VarDeclStmt: {
         auto* d = cast<VarDeclStmt>(stmt);
         if (d->storage == Storage::Const) return; // uses become constants
-        builder_.CreateStore(emitExpr(d->init), slotFor(d->symbol));
+        storeValue(emitExprAs(d->init, d->symbol->type), slotFor(d->symbol), d->symbol->type);
         return;
     }
     case NodeKind::IfStmt: return emitIf(cast<IfStmt>(stmt));
     case NodeKind::WhileStmt: return emitWhile(cast<WhileStmt>(stmt));
-    case NodeKind::ForStmt: {
-        auto* s = cast<ForStmt>(stmt);
-        return emitForRange(s, rangeCall(s->iterable));
-    }
+    case NodeKind::ForStmt: return emitFor(cast<ForStmt>(stmt));
     case NodeKind::ReturnStmt: return emitReturn(cast<ReturnStmt>(stmt));
     case NodeKind::BreakStmt: builder_.CreateBr(fn_->loop->breakTo); return;
     case NodeKind::ContinueStmt: builder_.CreateBr(fn_->loop->continueTo); return;
@@ -536,17 +579,43 @@ void IRGen::emitStmt(Stmt* stmt) {
 }
 
 void IRGen::emitAssign(AssignStmt* assign) {
-    auto* name = cast<NameExpr>(assign->target);
-    Symbol* sym = assign->declares ? assign->declared : name->symbol;
-    llvm::Value* slot = slotFor(sym);
-    if (!assign->op) {
-        builder_.CreateStore(emitExpr(assign->value), slot);
+    // The target's storage: a variable, or a list or view element (bounds-checked once, so
+    // `xs[f()] += 1` calls `f` once).
+    llvm::Value* address;
+    const Type* type;
+    if (auto* index = dyn_cast<IndexExpr>(assign->target)) {
+        Expr* base = index->base;
+        Expr* i = index->indices[0];
+        llvm::Value* baseValue = emitExpr(base);
+        llvm::Value* indexValue = emitExpr(i);
+        // For plain assignment the value is evaluated before the bounds check, as in Python.
+        if (!assign->op) {
+            llvm::Value* value = emitExprAs(assign->value, base->type->elem);
+            address = elementAddress(baseValue, base->type, indexValue, i->type, index->span);
+            storeValue(value, address, base->type->elem);
+            return;
+        }
+        address = elementAddress(baseValue, base->type, indexValue, i->type, index->span);
+        type = base->type->elem;
+    } else {
+        Symbol* sym = assign->declares ? assign->declared : cast<NameExpr>(assign->target)->symbol;
+        address = slotFor(sym);
+        type = sym->type;
+        if (!assign->op) {
+            storeValue(emitExprAs(assign->value, type), address, type);
+            return;
+        }
+    }
+
+    llvm::Value* current = builder_.CreateLoad(lower(type), address, "current");
+    if (type->is(TypeKind::List)) { // `xs += ys` appends in place
+        emitExtend(current, emitExpr(assign->value), assign->value->type, assign->span);
         return;
     }
-    // `x op= v`: the target is a variable, so reading it twice is evaluating it once.
-    llvm::Value* current = builder_.CreateLoad(lower(sym->type), slot, sym->name);
     llvm::Value* rhs = emitExpr(assign->value);
-    builder_.CreateStore(emitArithmetic(*assign->op, current, rhs, sym->type, assign->span), slot);
+    llvm::Value* result = type->is(TypeKind::String) ? emitConcat(current, rhs, type)
+                                                     : emitArithmetic(*assign->op, current, rhs, type, assign->span);
+    storeValue(result, address, type);
 }
 
 void IRGen::emitIf(IfStmt* stmt) {
@@ -586,6 +655,11 @@ void IRGen::emitWhile(WhileStmt* stmt) {
     enter(end);
 }
 
+void IRGen::emitFor(ForStmt* stmt) {
+    if (CallExpr* range = builtinCall(stmt->iterable, "range")) return emitForRange(stmt, range);
+    emitForEach(stmt);
+}
+
 void IRGen::emitForRange(ForStmt* stmt, CallExpr* range) {
     // range(stop), range(start, stop) or range(start, stop, step), each evaluated once.
     llvm::Type* i64 = builder_.getInt64Ty();
@@ -595,14 +669,10 @@ void IRGen::emitForRange(ForStmt* stmt, CallExpr* range) {
     llvm::Value* step = n == 3 ? emitExpr(range->args[2].value) : llvm::ConstantInt::get(i64, 1);
 
     auto* constStep = dyn_cast<llvm::ConstantInt>(step);
-    if (!constStep || constStep->isZero()) {
-        llvm::BasicBlock* bad = newBlock("range.zero_step");
-        llvm::BasicBlock* ok = newBlock("range.ok");
-        builder_.CreateCondBr(builder_.CreateICmpEQ(step, llvm::ConstantInt::get(i64, 0)), bad, ok);
-        enter(bad);
-        emitPanic("range() step can't be zero", range->args[2].value->span);
-        enter(ok);
-    }
+    if (!constStep || constStep->isZero())
+        checkOrPanic(
+            builder_.CreateICmpEQ(step, llvm::ConstantInt::get(i64, 0)),
+            [&] { emitPanic("range() step can't be zero", range->args[2].value->span); }, "range.zero_step");
 
     // A hidden counter drives the loop, so assigning to the loop variable inside the body
     // doesn't change the iteration (as in Python).
@@ -643,9 +713,24 @@ void IRGen::emitForRange(ForStmt* stmt, CallExpr* range) {
     enter(end);
 }
 
+void IRGen::emitForEach(ForStmt* stmt) {
+    // `for x in xs`, `for i, x in enumerate(xs)`, and the same over views and strings.
+    CallExpr* enumerate = builtinCall(stmt->iterable, "enumerate");
+    Expr* source = enumerate ? enumerate->args[0].value : stmt->iterable;
+    llvm::Value* value = emitExpr(source);
+    Symbol* indexVar = enumerate ? stmt->bindings[0].symbol : nullptr;
+    Symbol* elementVar = stmt->bindings[enumerate ? 1 : 0].symbol;
+    emitSequenceLoop(value, source->type, source->span, [&](llvm::Value* index, llvm::Value* element) {
+        if (indexVar) builder_.CreateStore(index, slotFor(indexVar));
+        storeValue(element, slotFor(elementVar), elementVar->type);
+        emitBlock(stmt->body);
+    });
+}
+
 void IRGen::emitMatch(MatchStmt* stmt) {
     llvm::Value* subject = emitExpr(stmt->subject);
     const Type* type = stmt->subject->type;
+    if (type->is(TypeKind::String)) return emitMatchString(stmt, subject);
     llvm::BasicBlock* end = newBlock("match.end");
 
     // Constant cases become a `switch`; the first `_` or binding is its default. Cases after
@@ -687,9 +772,40 @@ void IRGen::emitMatch(MatchStmt* stmt) {
     enter(end);
 }
 
+void IRGen::emitMatchString(MatchStmt* stmt, llvm::Value* subject) {
+    // Strings are compared case by case, in order. A string match always ends with `_` or a
+    // binding (the type checker requires it), so some case always runs.
+    llvm::BasicBlock* end = newBlock("match.end");
+    for (const MatchCase& c : stmt->cases) {
+        auto* name = dyn_cast<NamePattern>(c.pattern);
+        bool catchAll = isa<WildcardPattern>(c.pattern) || (name && !name->isConstant);
+        if (catchAll) {
+            if (name) storeValue(subject, slotFor(name->symbol), stmt->subject->type);
+            emitBlock(c.body);
+            if (blockOpen()) builder_.CreateBr(end);
+            break;
+        }
+        llvm::Value* value;
+        if (auto* lit = dyn_cast<LiteralPattern>(c.pattern))
+            value = emitExpr(lit->value);
+        else
+            value = emitConstant(*checker_.constValue(name->symbol), stmt->subject->type);
+        llvm::BasicBlock* body = newBlock("match.case");
+        llvm::BasicBlock* next = newBlock("match.next");
+        llvm::Value* equal = builder_.CreateCall(runtime(Runtime::StrEq), {subject, value});
+        builder_.CreateCondBr(builder_.CreateICmpNE(equal, builder_.getInt8(0)), body, next);
+        enter(body);
+        emitBlock(c.body);
+        if (blockOpen()) builder_.CreateBr(end);
+        enter(next);
+    }
+    if (blockOpen()) builder_.CreateUnreachable();
+    enter(end);
+}
+
 void IRGen::emitReturn(ReturnStmt* stmt) {
     if (stmt->value)
-        builder_.CreateRet(emitExpr(stmt->value));
+        builder_.CreateRet(emitExprAs(stmt->value, fn_->ret));
     else
         builder_.CreateRetVoid();
 }
@@ -699,9 +815,23 @@ void IRGen::emitAssert(AssertStmt* stmt) {
     llvm::BasicBlock* ok = newBlock("assert.ok");
     builder_.CreateCondBr(emitExpr(stmt->cond), ok, fail);
     enter(fail);
-    std::string message = "assertion failed";
-    if (auto* text = dyn_cast_or_null<StringLiteralExpr>(stmt->message)) message += ": " + text->value;
-    emitPanic(message, stmt->span);
+    if (!stmt->message) {
+        emitPanic("assertion failed", stmt->span);
+    } else if (auto* text = dyn_cast<StringLiteralExpr>(stmt->message)) {
+        emitPanic("assertion failed: " + text->value, stmt->span);
+    } else {
+        // The message is only evaluated when the assertion fails.
+        llvm::Value* buf = createSlot(bufTy_, "assert.buf");
+        builder_.CreateCall(runtime(Runtime::BufInit), {buf});
+        std::string prefix = "assertion failed: ";
+        builder_.CreateCall(runtime(Runtime::BufLit), {buf, cString(prefix), builder_.getInt64(prefix.size())});
+        builder_.CreateCall(runtime(Runtime::BufStr), {buf, emitExpr(stmt->message)});
+        llvm::Value* message = builder_.CreateCall(runtime(Runtime::BufToString), {buf});
+        llvm::Value* data = builder_.CreateConstInBoundsGEP1_64(builder_.getInt8Ty(), message, sizeOf(stringTy_));
+        llvm::Value* len = builder_.CreateLoad(builder_.getInt64Ty(), builder_.CreateStructGEP(stringTy_, message, 1));
+        builder_.CreateCall(runtime(Runtime::Panic), {data, len, location(stmt->span)});
+        builder_.CreateUnreachable();
+    }
     enter(ok);
 }
 
@@ -737,50 +867,101 @@ void IRGen::ensureInsertPoint() {
     if (!blockOpen()) enter(newBlock("dead"));
 }
 
-llvm::Constant* IRGen::stringConstant(const std::string& text) {
-    auto it = strings_.find(text);
-    if (it != strings_.end()) return it->second;
+void IRGen::checkOrPanic(llvm::Value* failed, const std::function<void()>& panic, const std::string& name) {
+    llvm::BasicBlock* bad = newBlock(name);
+    llvm::BasicBlock* ok = newBlock(name + ".ok");
+    builder_.CreateCondBr(failed, bad, ok);
+    enter(bad);
+    panic();
+    if (blockOpen()) builder_.CreateUnreachable();
+    enter(ok);
+}
+
+llvm::Constant* IRGen::cString(const std::string& text) {
+    auto it = cStrings_.find(text);
+    if (it != cStrings_.end()) return it->second;
     llvm::GlobalVariable* g = builder_.CreateGlobalString(text, ".str", 0, module_.get());
     g->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-    return strings_[text] = g;
+    return cStrings_[text] = g;
+}
+
+llvm::Constant* IRGen::location(SourceSpan at) {
+    LineColumn lc = sources_.lineColumn(at.file, at.begin);
+    std::string file(sources_.name(at.file));
+    std::string key = fn_->name + "\n" + file + "\n" + std::to_string(lc.line);
+    auto it = locations_.find(key);
+    if (it != locations_.end()) return it->second;
+    auto* value = llvm::ConstantStruct::get(locTy_, {cString(fn_->name), cString(file), builder_.getInt32(lc.line)});
+    auto* g = new llvm::GlobalVariable(*module_, locTy_, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage, value,
+                                       ".loc");
+    g->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    return locations_[key] = g;
+}
+
+void IRGen::emitPanic(const std::string& message, SourceSpan at) {
+    builder_.CreateCall(runtime(Runtime::Panic), {cString(message), builder_.getInt64(message.size()), location(at)});
+    builder_.CreateUnreachable();
+}
+
+uint64_t IRGen::sizeOf(llvm::Type* type) const { return module_->getDataLayout().getTypeAllocSize(type); }
+
+llvm::Function* IRGen::helperFunction(const std::string& name, llvm::FunctionType* type,
+                                      const std::function<void(llvm::Function*)>& body) {
+    if (llvm::Function* existing = module_->getFunction(name)) return existing;
+    auto* f = llvm::Function::Create(type, llvm::Function::InternalLinkage, name, module_.get());
+    // Generate it as a function of its own, then return to where we were.
+    llvm::IRBuilderBase::InsertPointGuard keepPosition(builder_);
+    FunctionState state{f, name, nullptr};
+    llvm::SaveAndRestore current(fn_, &state);
+    builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
+    body(f);
+    return f;
 }
 
 llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     llvm::Type* ptr = builder_.getPtrTy();
-    llvm::Type* i32 = builder_.getInt32Ty();
+    llvm::Type* i8 = builder_.getInt8Ty();
     llvm::Type* i64 = builder_.getInt64Ty();
     llvm::Type* voidTy = builder_.getVoidTy();
     auto declare = [&](const char* name, llvm::Type* ret, std::vector<llvm::Type*> params) {
         return module_->getOrInsertFunction(name, llvm::FunctionType::get(ret, params, /*isVarArg=*/false));
     };
-    switch (fn) {
-    case Runtime::PrintI64: return declare("alder_print_i64", voidTy, {i64});
-    case Runtime::PrintU64: return declare("alder_print_u64", voidTy, {i64});
-    case Runtime::PrintF64: return declare("alder_print_f64", voidTy, {builder_.getDoubleTy()});
-    case Runtime::PrintF32: return declare("alder_print_f32", voidTy, {builder_.getFloatTy()});
-    case Runtime::PrintBool: return declare("alder_print_bool", voidTy, {builder_.getInt8Ty()});
-    case Runtime::PrintStr: return declare("alder_print_str", voidTy, {ptr, i64});
-    case Runtime::PrintEnd: return declare("alder_print_end", voidTy, {});
-    case Runtime::Panic: {
-        // (message, length, function, file, line); never returns, and rarely runs.
-        llvm::FunctionCallee callee = declare("alder_panic", voidTy, {ptr, i64, ptr, ptr, i32});
+    auto noReturn = [](llvm::FunctionCallee callee) {
         auto* f = cast<llvm::Function>(callee.getCallee());
         f->setDoesNotReturn();
         f->addFnAttr(llvm::Attribute::Cold);
         return callee;
-    }
-    case Runtime::PowI64:
-        return declare("alder_pow_i64", i64, {i64, i64, ptr, ptr, i32}); // (base, exp, fn, file, line)
+    };
+    switch (fn) {
+    case Runtime::Panic: return noReturn(declare("alder_panic", voidTy, {ptr, i64, ptr}));
+    case Runtime::PanicIndex: return noReturn(declare("alder_panic_index", voidTy, {i64, i64, ptr, ptr}));
+    case Runtime::PanicView: return noReturn(declare("alder_panic_view", voidTy, {i64, i64, i64, ptr}));
+    case Runtime::PowI64: return declare("alder_pow_i64", i64, {i64, i64, ptr});
+    case Runtime::StrConcat: return declare("alder_str_concat", ptr, {ptr, ptr});
+    case Runtime::StrEq: return declare("alder_str_eq", i8, {ptr, ptr});
+    case Runtime::StrCmp: return declare("alder_str_cmp", i64, {ptr, ptr});
+    case Runtime::StrIndex: return declare("alder_str_index", ptr, {ptr, i64, ptr});
+    case Runtime::StrSubstr: return declare("alder_str_substr", ptr, {ptr, i64, i64});
+    case Runtime::Input: return declare("alder_input", ptr, {ptr});
+    case Runtime::ListNew: return declare("alder_list_new", ptr, {ptr, i64});
+    case Runtime::ListGrow: return declare("alder_list_grow", voidTy, {ptr, i64});
+    case Runtime::ListCopyRange: return declare("alder_list_copy_range", ptr, {ptr, i64, i64});
+    case Runtime::ListConcat: return declare("alder_list_concat", ptr, {ptr, ptr});
+    case Runtime::ListExtend: return declare("alder_list_extend", voidTy, {ptr, ptr, i64, i64});
+    case Runtime::ListRemove: return declare("alder_list_remove", voidTy, {ptr, i64});
+    case Runtime::BufInit: return declare("alder_buf_init", voidTy, {ptr});
+    case Runtime::BufLit: return declare("alder_buf_lit", voidTy, {ptr, ptr, i64});
+    case Runtime::BufI64: return declare("alder_buf_i64", voidTy, {ptr, i64});
+    case Runtime::BufU64: return declare("alder_buf_u64", voidTy, {ptr, i64});
+    case Runtime::BufF64: return declare("alder_buf_f64", voidTy, {ptr, builder_.getDoubleTy()});
+    case Runtime::BufF32: return declare("alder_buf_f32", voidTy, {ptr, builder_.getFloatTy()});
+    case Runtime::BufBool: return declare("alder_buf_bool", voidTy, {ptr, i8});
+    case Runtime::BufStr: return declare("alder_buf_str", voidTy, {ptr, ptr});
+    case Runtime::BufStrRepr: return declare("alder_buf_str_repr", voidTy, {ptr, ptr});
+    case Runtime::BufPrintLine: return declare("alder_buf_print_line", voidTy, {ptr});
+    case Runtime::BufToString: return declare("alder_buf_to_string", ptr, {ptr});
     }
     llvm_unreachable("unknown runtime function");
-}
-
-void IRGen::emitPanic(const std::string& message, SourceSpan at) {
-    LineColumn lc = sources_.lineColumn(at.file, at.begin);
-    builder_.CreateCall(runtime(Runtime::Panic),
-                        {stringConstant(message), builder_.getInt64(message.size()), stringConstant(fn_->name),
-                         stringConstant(sources_.name(at.file)), builder_.getInt32(lc.line)});
-    builder_.CreateUnreachable();
 }
 
 } // namespace alder

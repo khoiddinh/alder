@@ -45,7 +45,7 @@ fn main() -> int:
     v.scale(SCALE)
     nums = [1, 2, 3]
     floats: list[float] = []
-    append(floats, 1)
+    floats.append(1)
     small: int{8} = -5
     u: uint{16} = 65535
     n = 0

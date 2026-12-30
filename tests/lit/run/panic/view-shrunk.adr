@@ -1,0 +1,18 @@
+# A view whose list has shrunk under it panics when used, rather than reading freed memory.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    xs = [1, 2, 3, 4]
+    v = xs{2:}
+    print(v)
+    xs.pop()
+    print(v[0])
+    print(v)
+
+# CHECK:      [3, 4]
+# CHECK-NEXT: 3
+# CHECK-NEXT: panic: index 1 of a view is past the end of its list, which has shrunk to length 3
+# CHECK-NEXT:   at main ({{.*}}view-shrunk.adr:12)
+# CHECK-NEXT: exit code: 101

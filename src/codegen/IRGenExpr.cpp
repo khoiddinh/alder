@@ -16,6 +16,10 @@ namespace alder {
 
 namespace {
 
+/// The type two compared operands are compared as: a view when one side is a view and the
+/// other a list (the list is then passed as a view of itself).
+const Type* comparedType(const Type* lhs, const Type* rhs) { return rhs->is(TypeKind::View) ? rhs : lhs; }
+
 bool isComparison(BinaryOp op) {
     return op == BinaryOp::Eq || op == BinaryOp::Ne || op == BinaryOp::Lt || op == BinaryOp::Le || op == BinaryOp::Gt ||
            op == BinaryOp::Ge;
@@ -35,6 +39,11 @@ llvm::Value* IRGen::emitExpr(Expr* expr) {
     case NodeKind::IntLiteral:
     case NodeKind::FloatLiteral:
     case NodeKind::BoolLiteral: return emitLiteral(expr);
+    case NodeKind::StringLiteral: return stringLiteral(cast<StringLiteralExpr>(expr)->value);
+    case NodeKind::ListLiteral: return emitListLiteral(cast<ListLiteralExpr>(expr));
+    case NodeKind::Index: return emitIndex(cast<IndexExpr>(expr));
+    case NodeKind::Slice: return emitSlice(cast<SliceExpr>(expr));
+    case NodeKind::Copy: return emitCopy(cast<CopyExpr>(expr));
     case NodeKind::Name: {
         Symbol* sym = cast<NameExpr>(expr)->symbol;
         if (sym->storage == Storage::Const) return emitConstant(*checker_.constValue(sym), expr->type);
@@ -46,6 +55,12 @@ llvm::Value* IRGen::emitExpr(Expr* expr) {
     case NodeKind::Call: return emitCall(cast<CallExpr>(expr));
     default: llvm_unreachable("expression rejected by checkSupported");
     }
+}
+
+llvm::Value* IRGen::emitExprAs(Expr* expr, const Type* target) {
+    llvm::Value* value = emitExpr(expr);
+    if (target && target->is(TypeKind::View) && expr->type->is(TypeKind::List)) return listToView(value);
+    return value;
 }
 
 llvm::Value* IRGen::emitLiteral(Expr* expr) {
@@ -60,19 +75,36 @@ llvm::Value* IRGen::emitLiteral(Expr* expr) {
     return builder_.getInt1(cast<BoolLiteralExpr>(expr)->value);
 }
 
-llvm::Value* IRGen::emitConstant(const ConstValue& value, const Type* type) {
-    llvm::Type* llvmType = lower(type);
+llvm::Constant* IRGen::emitConstant(const ConstValue& value, const Type* type) {
     switch (value.kind) {
     case ConstValue::Kind::Int:
-        if (type->is(TypeKind::Float)) return llvm::ConstantFP::get(llvmType, static_cast<double>(value.i));
-        return llvm::ConstantInt::get(llvmType, llvm::APInt(type->bits, static_cast<uint64_t>(value.i),
-                                                            /*isSigned=*/false, /*implicitTrunc=*/true));
-    case ConstValue::Kind::Float: return llvm::ConstantFP::get(llvmType, value.f);
+        if (type->is(TypeKind::Float)) return llvm::ConstantFP::get(lower(type), static_cast<double>(value.i));
+        return llvm::ConstantInt::get(lower(type), llvm::APInt(type->bits, static_cast<uint64_t>(value.i),
+                                                               /*isSigned=*/false, /*implicitTrunc=*/true));
+    case ConstValue::Kind::Float: return llvm::ConstantFP::get(lower(type), value.f);
     case ConstValue::Kind::Bool: return builder_.getInt1(value.b);
-    case ConstValue::Kind::String:
-    case ConstValue::Kind::List: break;
+    case ConstValue::Kind::String: return stringLiteral(value.s);
+    case ConstValue::Kind::List: {
+        // A constant list is static data, like a string literal: never allocated, counted or
+        // freed. The type checker makes sure nothing modifies it.
+        llvm::Type* elemTy = lower(type->elem);
+        std::vector<llvm::Constant*> items;
+        for (const ConstValue& item : value.items) items.push_back(emitConstant(item, type->elem));
+        auto* arrayTy = llvm::ArrayType::get(elemTy, items.size());
+        auto* data = new llvm::GlobalVariable(*module_, arrayTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+                                              llvm::ConstantArray::get(arrayTy, items), ".const.data");
+        llvm::Constant* header = llvm::ConstantStruct::get(
+            headerTy_, {builder_.getInt64(1), llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                        llvm::ConstantPointerNull::get(builder_.getPtrTy()), typeInfo(type),
+                        builder_.getInt32(8 /* ALDER_OBJ_IMMORTAL */), builder_.getInt32(0)});
+        llvm::Constant* n = builder_.getInt64(items.size());
+        auto* list =
+            new llvm::GlobalVariable(*module_, listTy_, /*isConstant=*/false, llvm::GlobalValue::PrivateLinkage,
+                                     llvm::ConstantStruct::get(listTy_, {header, n, n, data}), ".const.list");
+        return list;
     }
-    llvm_unreachable("constant type rejected by checkSupported");
+    }
+    llvm_unreachable("unknown constant kind");
 }
 
 llvm::Value* IRGen::emitUnary(UnaryExpr* un) {
@@ -84,10 +116,17 @@ llvm::Value* IRGen::emitUnary(UnaryExpr* un) {
 
 llvm::Value* IRGen::emitBinary(BinaryExpr* bin) {
     if (bin->op == BinaryOp::And || bin->op == BinaryOp::Or) return emitLogical(bin);
+    if (isComparison(bin->op)) {
+        const Type* type = comparedType(bin->lhs->type, bin->rhs->type);
+        llvm::Value* lhs = emitExprAs(bin->lhs, type);
+        llvm::Value* rhs = emitExprAs(bin->rhs, type);
+        return emitCompare(bin->op, lhs, rhs, type, bin->span);
+    }
     llvm::Value* lhs = emitExpr(bin->lhs);
     llvm::Value* rhs = emitExpr(bin->rhs);
-    if (isComparison(bin->op)) return emitCompare(bin->op, lhs, rhs, bin->lhs->type);
-    return emitArithmetic(bin->op, lhs, rhs, bin->lhs->type, bin->span);
+    const Type* type = bin->lhs->type;
+    if (type->is(TypeKind::String) || type->is(TypeKind::List)) return emitConcat(lhs, rhs, type);
+    return emitArithmetic(bin->op, lhs, rhs, type, bin->span);
 }
 
 llvm::Value* IRGen::emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
@@ -117,12 +156,9 @@ llvm::Value* IRGen::emitDivide(llvm::Value* lhs, llvm::Value* rhs, const Type* t
     if (constant && !constant->isZero() && !(isSigned && constant->isMinusOne()))
         return isSigned ? builder_.CreateSDiv(lhs, rhs, "div") : builder_.CreateUDiv(lhs, rhs, "div");
 
-    llvm::BasicBlock* bad = newBlock("div.by_zero");
-    llvm::BasicBlock* ok = newBlock("div.ok");
-    builder_.CreateCondBr(builder_.CreateICmpEQ(rhs, llvm::ConstantInt::get(rhs->getType(), 0)), bad, ok);
-    enter(bad);
-    emitPanic("division by zero", at);
-    enter(ok);
+    checkOrPanic(
+        builder_.CreateICmpEQ(rhs, llvm::ConstantInt::get(rhs->getType(), 0)),
+        [&] { emitPanic("division by zero", at); }, "div.by_zero");
     if (!isSigned) return builder_.CreateUDiv(lhs, rhs, "div");
 
     // MIN / -1 overflows, which LLVM treats as undefined: divide by 1 instead and negate,
@@ -138,14 +174,11 @@ llvm::Value* IRGen::emitShift(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, c
     unsigned bits = type->bits;
     auto* constant = dyn_cast<llvm::ConstantInt>(rhs);
     bool inRange = constant && constant->getValue().ult(bits);
-    if (!inRange) {
-        llvm::BasicBlock* bad = newBlock("shift.out_of_range");
-        llvm::BasicBlock* ok = newBlock("shift.ok");
-        builder_.CreateCondBr(builder_.CreateICmpUGE(rhs, llvm::ConstantInt::get(rhs->getType(), bits)), bad, ok);
-        enter(bad);
-        emitPanic("shift amount out of range (must be 0 to " + std::to_string(bits - 1) + ")", at);
-        enter(ok);
-    }
+    if (!inRange)
+        checkOrPanic(
+            builder_.CreateICmpUGE(rhs, llvm::ConstantInt::get(rhs->getType(), bits)),
+            [&] { emitPanic("shift amount out of range (must be 0 to " + std::to_string(bits - 1) + ")", at); },
+            "shift.out_of_range");
     llvm::Value* amount = builder_.CreateZExtOrTrunc(rhs, lhs->getType());
     switch (op) {
     case BinaryOp::Shl: return builder_.CreateShl(lhs, amount, "shl");
@@ -178,9 +211,24 @@ llvm::Value* IRGen::emitLogical(BinaryExpr* bin) {
     return phi;
 }
 
-llvm::Value* IRGen::emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type) {
+llvm::Value* IRGen::emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
     using P = llvm::CmpInst::Predicate;
-    if (type->is(TypeKind::Float)) {
+    if (type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View)) {
+        // Strings, lists and views: `==`/`!=` by contents; strings also order (by code point).
+        llvm::Value* equal = nullptr;
+        if (op == BinaryOp::Eq || op == BinaryOp::Ne) {
+            equal = type->is(TypeKind::String)
+                        ? builder_.CreateICmpNE(builder_.CreateCall(runtime(Runtime::StrEq), {lhs, rhs}),
+                                                builder_.getInt8(0))
+                        : emitEquals(lhs, rhs, type, location(at));
+            return op == BinaryOp::Eq ? equal : builder_.CreateNot(equal, "ne");
+        }
+        llvm::Value* order = builder_.CreateCall(runtime(Runtime::StrCmp), {lhs, rhs}, "order");
+        lhs = order;
+        rhs = builder_.getInt64(0);
+        type = nullptr; // compare the order as a signed integer below
+    }
+    if (type && type->is(TypeKind::Float)) {
         // Ordered comparisons are false when either side is NaN; `!=` is then true, as in Python.
         P p = op == BinaryOp::Eq   ? P::FCMP_OEQ
               : op == BinaryOp::Ne ? P::FCMP_UNE
@@ -190,7 +238,7 @@ llvm::Value* IRGen::emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs,
                                    : P::FCMP_OGE;
         return builder_.CreateFCmp(p, lhs, rhs, "cmp");
     }
-    bool isSigned = type->isInteger() && type->isSigned;
+    bool isSigned = !type || (type->isInteger() && type->isSigned);
     P p = op == BinaryOp::Eq   ? P::ICMP_EQ
           : op == BinaryOp::Ne ? P::ICMP_NE
           : op == BinaryOp::Lt ? (isSigned ? P::ICMP_SLT : P::ICMP_ULT)
@@ -204,10 +252,15 @@ llvm::Value* IRGen::emitCompareChain(CompareChainExpr* chain) {
     // `a < b < c` is `a < b and b < c`, with `b` evaluated once.
     llvm::BasicBlock* end = newBlock("chain.end");
     std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> results;
-    llvm::Value* left = emitExpr(chain->operands[0]);
+    // Each operand is evaluated once; a list compared with a view is viewed for that comparison.
+    std::vector<Expr*>& operands = chain->operands;
+    llvm::Value* left = emitExpr(operands[0]);
     for (size_t k = 0; k < chain->ops.size(); ++k) {
-        llvm::Value* right = emitExpr(chain->operands[k + 1]);
-        llvm::Value* holds = emitCompare(chain->ops[k], left, right, chain->operands[k]->type);
+        llvm::Value* right = emitExpr(operands[k + 1]);
+        const Type* type = comparedType(operands[k]->type, operands[k + 1]->type);
+        llvm::Value* l = type != operands[k]->type ? listToView(left) : left;
+        llvm::Value* r = type != operands[k + 1]->type ? listToView(right) : right;
+        llvm::Value* holds = emitCompare(chain->ops[k], l, r, type, chain->span);
         if (k + 1 == chain->ops.size()) {
             results.emplace_back(holds, builder_.GetInsertBlock());
             builder_.CreateBr(end);
@@ -232,21 +285,78 @@ llvm::Value* IRGen::emitCompareChain(CompareChainExpr* chain) {
 llvm::Value* IRGen::emitCall(CallExpr* call) {
     if (isa<SizedExpr>(call->callee)) // int{32}(x) and friends
         return emitConversion(emitExpr(call->args[0].value), call->args[0].value->type, call->type);
+    if (auto* member = dyn_cast<MemberExpr>(call->callee)) { // xs.append(v), xs.pop(), xs.pop(i)
+        if (member->member == "append") {
+            llvm::Value* list = emitExpr(member->base);
+            emitAppend(list, emitExprAs(call->args[0].value, member->base->type->elem), member->base->type);
+            return nullptr;
+        }
+        return emitPop(call);
+    }
+    if (isa<IndexExpr>(call->callee)) // list[T](): an empty list
+        return builder_.CreateCall(runtime(Runtime::ListNew), {typeInfo(call->type), builder_.getInt64(0)}, "list");
 
     Symbol* sym = cast<NameExpr>(call->callee)->symbol;
     if (sym->kind == SymbolKind::BuiltinFunction) return emitBuiltinCall(call, sym->name);
     if (sym->kind == SymbolKind::BuiltinType) // int(x), float(x)
         return emitConversion(emitExpr(call->args[0].value), call->args[0].value->type, call->type);
+    return emitUserCall(call, cast<FuncDecl>(sym->decl));
+}
 
-    auto* fn = cast<FuncDecl>(sym->decl);
+llvm::Value* IRGen::emitUserCall(CallExpr* call, FuncDecl* fn) {
     const Signature& sig = checker_.signature(fn);
+
+    // A `ref` element (`f(ref xs[i])`) is passed by write-back: the element is copied into a
+    // temporary, the callee gets the temporary's address, and the value is stored back after
+    // the call (checking the index again, since the callee may have shrunk the list).
+    struct WriteBack {
+        llvm::Value* temp;
+        llvm::Value* base;
+        llvm::Value* index;
+        IndexExpr* expr;
+    };
+    std::vector<WriteBack> writeBacks;
+
     std::vector<llvm::Value*> args;
     for (size_t k = 0; k < call->args.size(); ++k) {
         Expr* arg = call->args[k].value;
-        // A `ref` argument passes the variable's address, so the callee writes to it directly.
-        args.push_back(sig.modes[k] == ParamMode::Ref ? slotFor(cast<NameExpr>(arg)->symbol) : emitExpr(arg));
+        const Type* paramType = sig.params[k];
+        switch (sig.modes[k]) {
+        case ParamMode::Ref:
+            if (auto* index = dyn_cast<IndexExpr>(arg)) {
+                const Type* seqType = index->base->type;
+                llvm::Value* base = emitExpr(index->base);
+                llvm::Value* i = emitExpr(index->indices[0]);
+                llvm::Value* address = elementAddress(base, seqType, i, index->indices[0]->type, index->span);
+                llvm::Value* temp = createSlot(lower(seqType->elem), "ref.temp");
+                builder_.CreateStore(builder_.CreateLoad(lower(seqType->elem), address), temp);
+                writeBacks.push_back({temp, base, i, index});
+                args.push_back(temp);
+            } else {
+                args.push_back(slotFor(cast<NameExpr>(arg)->symbol)); // the variable's own storage
+            }
+            break;
+        case ParamMode::Copy: {
+            // The callee gets its own copy of a list (one level deep; nested lists need §8).
+            llvm::Value* value = emitExprAs(arg, paramType);
+            if (paramType->is(TypeKind::List)) {
+                Sequence seq = sequence(value, paramType, location(arg->span));
+                value = builder_.CreateCall(runtime(Runtime::ListCopyRange), {value, builder_.getInt64(0), seq.len},
+                                            "copy");
+            }
+            args.push_back(value);
+            break;
+        }
+        case ParamMode::Default:
+        case ParamMode::Final: args.push_back(emitExprAs(arg, paramType)); break;
+        }
     }
     llvm::CallInst* result = builder_.CreateCall(functions_.at(fn), args);
+    for (WriteBack& w : writeBacks) {
+        const Type* seqType = w.expr->base->type;
+        llvm::Value* address = elementAddress(w.base, seqType, w.index, w.expr->indices[0]->type, w.expr->span);
+        storeValue(builder_.CreateLoad(lower(seqType->elem), w.temp), address, seqType->elem);
+    }
     return sig.ret->is(TypeKind::Void) ? nullptr : result;
 }
 
@@ -256,8 +366,23 @@ llvm::Value* IRGen::emitBuiltinCall(CallExpr* call, const std::string& name) {
 
     if (name == "print") return emitPrint(call);
     if (name == "panic") {
-        emitPanic(cast<StringLiteralExpr>(call->args[0].value)->value, call->span);
+        Expr* message = call->args[0].value;
+        if (auto* text = dyn_cast<StringLiteralExpr>(message)) {
+            emitPanic(text->value, call->span);
+        } else {
+            llvm::Value* s = emitExpr(message);
+            llvm::Value* data = builder_.CreateConstInBoundsGEP1_64(builder_.getInt8Ty(), s, sizeOf(stringTy_));
+            llvm::Value* len = builder_.CreateLoad(builder_.getInt64Ty(), builder_.CreateStructGEP(stringTy_, s, 1));
+            builder_.CreateCall(runtime(Runtime::Panic), {data, len, location(call->span)});
+            builder_.CreateUnreachable();
+        }
         return nullptr;
+    }
+    if (name == "len") return emitLen(arg(0), call->args[0].value->type);
+    if (name == "str") return emitStr(arg(0), call->args[0].value->type, call->span);
+    if (name == "input") {
+        llvm::Value* prompt = call->args.empty() ? llvm::ConstantPointerNull::get(builder_.getPtrTy()) : arg(0);
+        return builder_.CreateCall(runtime(Runtime::Input), {prompt}, "line");
     }
     if (name == "gc_collect") return nullptr; // nothing to collect until §15
     if (name == "abs") {
@@ -267,26 +392,16 @@ llvm::Value* IRGen::emitBuiltinCall(CallExpr* call, const std::string& name) {
         llvm::Value* negative = builder_.CreateICmpSLT(v, llvm::ConstantInt::get(v->getType(), 0));
         return builder_.CreateSelect(negative, builder_.CreateNeg(v), v, "abs");
     }
-    if (name == "min" || name == "max") {
-        bool isMin = name == "min";
-        llvm::Intrinsic::ID id = type->is(TypeKind::Float) ? (isMin ? llvm::Intrinsic::minnum : llvm::Intrinsic::maxnum)
-                                 : type->isSigned          ? (isMin ? llvm::Intrinsic::smin : llvm::Intrinsic::smax)
-                                                           : (isMin ? llvm::Intrinsic::umin : llvm::Intrinsic::umax);
-        llvm::Value* result = arg(0);
-        for (size_t i = 1; i < call->args.size(); ++i) result = builder_.CreateBinaryIntrinsic(id, result, arg(i));
-        return result;
-    }
+    if (name == "min" || name == "max") return emitMinMax(call, name == "min");
     if (name == "pow") {
         llvm::Value* base = arg(0);
         llvm::Value* exp = arg(1);
         if (type->is(TypeKind::Float)) return builder_.CreateBinaryIntrinsic(llvm::Intrinsic::pow, base, exp);
         // Integer pow is a runtime loop; it panics on a negative exponent.
-        LineColumn lc = sources_.lineColumn(call->span.file, call->span.begin);
         llvm::Type* i64 = builder_.getInt64Ty();
         llvm::Value* result = builder_.CreateCall(
-            runtime(Runtime::PowI64),
-            {builder_.CreateIntCast(base, i64, type->isSigned), builder_.CreateIntCast(exp, i64, type->isSigned),
-             stringConstant(fn_->name), stringConstant(sources_.name(call->span.file)), builder_.getInt32(lc.line)});
+            runtime(Runtime::PowI64), {builder_.CreateIntCast(base, i64, type->isSigned),
+                                       builder_.CreateIntCast(exp, i64, type->isSigned), location(call->span)});
         return builder_.CreateIntCast(result, lower(type), type->isSigned, "pow");
     }
     if (name == "sqrt") return builder_.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, arg(0));
@@ -298,30 +413,53 @@ llvm::Value* IRGen::emitBuiltinCall(CallExpr* call, const std::string& name) {
     llvm_unreachable("builtin rejected by checkSupported");
 }
 
-llvm::Value* IRGen::emitPrint(CallExpr* call) {
-    // Arguments are separated by a space and followed by a newline, as in Python.
-    bool first = true;
-    for (CallArg& a : call->args) {
-        if (!first) builder_.CreateCall(runtime(Runtime::PrintStr), {stringConstant(" "), builder_.getInt64(1)});
-        first = false;
-        if (auto* text = dyn_cast<StringLiteralExpr>(a.value)) {
-            builder_.CreateCall(runtime(Runtime::PrintStr),
-                                {stringConstant(text->value), builder_.getInt64(text->value.size())});
-            continue;
+llvm::Value* IRGen::emitMinMax(CallExpr* call, bool isMin) {
+    const Type* type = call->type;
+    // The combining step for two values of `type`.
+    auto pick = [&](llvm::Value* a, llvm::Value* b) -> llvm::Value* {
+        if (type->is(TypeKind::String)) {
+            llvm::Value* order = builder_.CreateCall(runtime(Runtime::StrCmp), {b, a});
+            llvm::Value* better = isMin ? builder_.CreateICmpSLT(order, builder_.getInt64(0))
+                                        : builder_.CreateICmpSGT(order, builder_.getInt64(0));
+            return builder_.CreateSelect(better, b, a); // ties keep the first, as in Python
         }
-        llvm::Value* v = emitExpr(a.value);
-        const Type* t = a.value->type;
-        if (t->is(TypeKind::Bool)) {
-            builder_.CreateCall(runtime(Runtime::PrintBool), {builder_.CreateZExt(v, builder_.getInt8Ty())});
-        } else if (t->is(TypeKind::Float)) {
-            builder_.CreateCall(runtime(t->bits == 32 ? Runtime::PrintF32 : Runtime::PrintF64), {v});
-        } else {
-            builder_.CreateCall(runtime(t->isSigned ? Runtime::PrintI64 : Runtime::PrintU64),
-                                {builder_.CreateIntCast(v, builder_.getInt64Ty(), t->isSigned)});
-        }
+        llvm::Intrinsic::ID id = type->is(TypeKind::Float) ? (isMin ? llvm::Intrinsic::minnum : llvm::Intrinsic::maxnum)
+                                 : type->isSigned          ? (isMin ? llvm::Intrinsic::smin : llvm::Intrinsic::smax)
+                                                           : (isMin ? llvm::Intrinsic::umin : llvm::Intrinsic::umax);
+        return builder_.CreateBinaryIntrinsic(id, a, b);
+    };
+
+    Expr* first = call->args[0].value;
+    if (call->args.size() == 1 && (first->type->is(TypeKind::List) || first->type->is(TypeKind::View))) {
+        // min(xs): the smallest element; an empty list panics, as in Python.
+        Sequence seq = sequence(emitExpr(first), first->type, location(first->span));
+        std::string fname = isMin ? "min" : "max";
+        checkOrPanic(
+            builder_.CreateICmpEQ(seq.len, builder_.getInt64(0)),
+            [&] { emitPanic(fname + "() of an empty list", call->span); }, "minmax.empty");
+        llvm::Type* elemTy = lower(type);
+        llvm::Value* best = createSlot(elemTy, "best");
+        builder_.CreateStore(builder_.CreateLoad(elemTy, seq.data), best);
+        llvm::Value* counter = createSlot(builder_.getInt64Ty(), "i");
+        builder_.CreateStore(builder_.getInt64(1), counter);
+        llvm::BasicBlock* cond = newBlock("minmax.cond");
+        llvm::BasicBlock* body = newBlock("minmax.body");
+        llvm::BasicBlock* end = newBlock("minmax.end");
+        builder_.CreateBr(cond);
+        enter(cond);
+        llvm::Value* i = builder_.CreateLoad(builder_.getInt64Ty(), counter);
+        builder_.CreateCondBr(builder_.CreateICmpSLT(i, seq.len), body, end);
+        enter(body);
+        llvm::Value* item = builder_.CreateLoad(elemTy, builder_.CreateInBoundsGEP(elemTy, seq.data, i));
+        builder_.CreateStore(pick(builder_.CreateLoad(elemTy, best), item), best);
+        builder_.CreateStore(builder_.CreateAdd(i, builder_.getInt64(1)), counter);
+        builder_.CreateBr(cond);
+        enter(end);
+        return builder_.CreateLoad(elemTy, best, fname);
     }
-    builder_.CreateCall(runtime(Runtime::PrintEnd));
-    return nullptr;
+    llvm::Value* result = emitExpr(first);
+    for (size_t i = 1; i < call->args.size(); ++i) result = pick(result, emitExpr(call->args[i].value));
+    return result;
 }
 
 llvm::Value* IRGen::emitConversion(llvm::Value* value, const Type* from, const Type* to) {

@@ -1,0 +1,14 @@
+# Indexing past either end of a list panics with the index and the length.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    xs = [1, 2, 3]
+    print(xs[-3])
+    print(xs[-4])
+
+# CHECK:      1
+# CHECK-NEXT: panic: index -4 out of range for list of length 3
+# CHECK-NEXT:   at main ({{.*}}index.adr:9)
+# CHECK-NEXT: exit code: 101

@@ -170,9 +170,8 @@ void Resolver::declarePrelude() {
     };
     for (const char* t : {"int", "uint", "float", "bool", "string", "void", "list", "view", "ptr", "thread", "channel"})
         add(SymbolKind::BuiltinType, t);
-    for (const char* f :
-         {"print", "input", "len",   "append", "pop",       "range", "str",        "abs",   "min",  "max",
-          "pow",   "sqrt",  "floor", "ceil",   "enumerate", "panic", "gc_collect", "alloc", "free", "perftime"})
+    for (const char* f : {"print", "input", "len", "range", "str", "abs", "min", "max", "pow", "sqrt", "floor", "ceil",
+                          "enumerate", "panic", "gc_collect", "alloc", "free", "perftime"})
         add(SymbolKind::BuiltinFunction, f);
     add(SymbolKind::BuiltinValue, "threads");
 
@@ -905,6 +904,11 @@ void Resolver::reportUndefined(const std::string& name, SourceSpan span, bool wa
     }
 
     auto d = diags_.error(span, wantType ? "unknown type " + quoted(name) : quoted(name) + " is not defined");
+    if (!wantType && (name == "append" || name == "pop")) {
+        d.help(name == "append" ? "`append` is a list method: write `xs.append(x)`"
+                                : "`pop` is a list method: write `xs.pop()` or `xs.pop(i)`");
+        return;
+    }
     if (fn_ && !wantType) {
         auto ended = fn_->ended.find(name);
         if (ended != fn_->ended.end()) {

@@ -1,24 +1,314 @@
 // The Alder runtime: the small C library every compiled Alder program links against.
 //
-// Until the standard library is written in Alder (§19), this holds the helpers generated code
-// calls directly: printing scalars and string literals, and panics.
+// Until the standard library is written in Alder (§19), this holds what generated code calls
+// directly: heap objects (strings and lists), formatting for `print` and `str()`, `input`, and
+// panics. Objects are never freed yet; reference counting arrives in §8.
+#include "alder_rt.h"
+
 #include <math.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// ---- printing ----
+// ============================================================================
+// Per-thread state and allocation
+// ============================================================================
 
-void alder_print_i64(int64_t v) { printf("%lld", (long long)v); }
+/// Everything the runtime tracks per thread: allocation counts now; the cycle collector's
+/// lists and the current region later (§15, §20).
+typedef struct AlderThreadState {
+    int64_t allocs;
+} AlderThreadState;
 
-void alder_print_u64(uint64_t v) { printf("%llu", (unsigned long long)v); }
+static _Thread_local AlderThreadState alder_thread;
 
-void alder_print_bool(int8_t v) { fputs(v ? "true" : "false", stdout); }
+static _Noreturn void out_of_memory(void) {
+    fflush(stdout);
+    fputs("panic: out of memory\n", stderr);
+    exit(101);
+}
 
-void alder_print_str(const char* s, int64_t len) { fwrite(s, 1, (size_t)len, stdout); }
+static void* checked_malloc(size_t size) {
+    void* p = malloc(size ? size : 1);
+    if (!p) out_of_memory();
+    return p;
+}
 
-void alder_print_end(void) { putchar('\n'); }
+static void* checked_realloc(void* old, size_t size) {
+    void* p = realloc(old, size ? size : 1);
+    if (!p) out_of_memory();
+    return p;
+}
+
+/// A new object of `size` bytes (header included) with a count of 1.
+static void* alder_alloc(const AlderTypeInfo* type, size_t size) {
+    AlderObject* obj = checked_malloc(size);
+    obj->rc = 1;
+    obj->gc_prev = NULL;
+    obj->gc_next = NULL;
+    obj->type = type;
+    obj->flags = 0;
+    obj->reserved = 0;
+    ++alder_thread.allocs;
+    return obj;
+}
+
+int64_t alder_alloc_count(void) { return alder_thread.allocs; }
+
+// ============================================================================
+// Panics
+// ============================================================================
+
+/// Stop the program: a bug, not an error that can be handled. Exit code 101.
+_Noreturn void alder_panic(const char* msg, int64_t len, const AlderLoc* loc) {
+    fflush(stdout);
+    fprintf(stderr, "panic: %.*s\n  at %s (%s:%d)\n", (int)len, msg, loc->fn, loc->file, loc->line);
+    exit(101);
+}
+
+static _Noreturn void panicf(const AlderLoc* loc, const char* format, int64_t a, int64_t b, int64_t c) {
+    char msg[160];
+    int n = snprintf(msg, sizeof msg, format, (long long)a, (long long)b, (long long)c);
+    alder_panic(msg, n < (int)sizeof msg ? n : (int)sizeof msg - 1, loc);
+}
+
+_Noreturn void alder_panic_index(int64_t index, int64_t len, const char* what, const AlderLoc* loc) {
+    char format[96];
+    snprintf(format, sizeof format, "index %%lld out of range for %s of length %%lld", what);
+    panicf(loc, format, index, len, 0);
+}
+
+_Noreturn void alder_panic_view(int64_t index, int64_t view_len, int64_t list_len, const AlderLoc* loc) {
+    if (index < 0 || index >= view_len) alder_panic_index(index, view_len, "view", loc);
+    panicf(loc, "index %lld of a view is past the end of its list, which has shrunk to length %lld", index, list_len,
+           0);
+}
+
+// ============================================================================
+// Numbers
+// ============================================================================
+
+int64_t alder_pow_i64(int64_t base, int64_t exp, const AlderLoc* loc) {
+    if (exp < 0) {
+        static const char msg[] = "pow on integers needs a non-negative exponent";
+        alder_panic(msg, sizeof msg - 1, loc);
+    }
+    uint64_t result = 1, b = (uint64_t)base; // wraps on overflow, like the other operators (§17)
+    for (uint64_t e = (uint64_t)exp; e; e >>= 1) {
+        if (e & 1) result *= b;
+        b *= b;
+    }
+    return (int64_t)result;
+}
+
+// ============================================================================
+// Strings
+// ============================================================================
+
+const AlderTypeInfo alder_string_type = {"string", ALDER_KIND_STRING, 0, 0, NULL};
+
+static int is_continuation(unsigned char c) { return (c & 0xC0) == 0x80; }
+
+static int64_t count_chars(const char* data, int64_t len) {
+    int64_t chars = 0;
+    for (int64_t i = 0; i < len; ++i) chars += !is_continuation((unsigned char)data[i]);
+    return chars;
+}
+
+static AlderString* str_alloc(int64_t len) {
+    AlderString* s = alder_alloc(&alder_string_type, sizeof(AlderString) + (size_t)len + 1);
+    s->len = len;
+    s->data[len] = '\0';
+    return s;
+}
+
+AlderString* alder_str_new(const char* data, int64_t len) {
+    AlderString* s = str_alloc(len);
+    memcpy(s->data, data, (size_t)len);
+    s->chars = count_chars(data, len);
+    return s;
+}
+
+AlderString* alder_str_concat(const AlderString* a, const AlderString* b) {
+    AlderString* s = str_alloc(a->len + b->len);
+    memcpy(s->data, a->data, (size_t)a->len);
+    memcpy(s->data + a->len, b->data, (size_t)b->len);
+    s->chars = a->chars + b->chars;
+    return s;
+}
+
+int8_t alder_str_eq(const AlderString* a, const AlderString* b) {
+    return a == b || (a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0);
+}
+
+/// Byte order, which for UTF-8 is also code point order (as Python compares).
+int64_t alder_str_cmp(const AlderString* a, const AlderString* b) {
+    int64_t n = a->len < b->len ? a->len : b->len;
+    int c = memcmp(a->data, b->data, (size_t)n);
+    if (c != 0) return c < 0 ? -1 : 1;
+    return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
+}
+
+/// The byte offset of code point `index` (0 <= index <= chars).
+static int64_t byte_offset(const AlderString* s, int64_t index) {
+    if (s->len == s->chars) return index; // ASCII
+    int64_t seen = -1;
+    for (int64_t i = 0; i < s->len; ++i) {
+        if (!is_continuation((unsigned char)s->data[i]) && ++seen == index) return i;
+    }
+    return s->len;
+}
+
+/// One-character strings for ASCII, made once at startup, so `s[i]` on ASCII text allocates
+/// nothing. (Same layout as AlderString, with the text's size fixed.)
+typedef struct {
+    AlderObject header;
+    int64_t len;
+    int64_t chars;
+    char data[2];
+} AlderChar;
+
+static AlderChar ascii_chars[128];
+
+__attribute__((constructor)) static void init_ascii_chars(void) {
+    for (int c = 0; c < 128; ++c) {
+        AlderChar* s = &ascii_chars[c];
+        s->header.rc = 1;
+        s->header.type = &alder_string_type;
+        s->header.flags = ALDER_OBJ_IMMORTAL;
+        s->len = 1;
+        s->chars = 1;
+        s->data[0] = (char)c;
+        s->data[1] = '\0';
+    }
+}
+
+static AlderString* ascii_char(unsigned char c) { return (AlderString*)&ascii_chars[c]; }
+
+AlderString* alder_str_index(const AlderString* s, int64_t index, const AlderLoc* loc) {
+    int64_t i = index < 0 ? index + s->chars : index;
+    if (i < 0 || i >= s->chars) alder_panic_index(index, s->chars, "string", loc);
+    int64_t begin = byte_offset(s, i);
+    if ((unsigned char)s->data[begin] < 128) return ascii_char((unsigned char)s->data[begin]);
+    int64_t end = begin + 1;
+    while (end < s->len && is_continuation((unsigned char)s->data[end])) ++end;
+    return alder_str_new(s->data + begin, end - begin);
+}
+
+/// `count` code points from `start`; the caller has already clamped both to the string.
+AlderString* alder_str_substr(const AlderString* s, int64_t start, int64_t count) {
+    int64_t begin = byte_offset(s, start);
+    int64_t end = byte_offset(s, start + count);
+    return alder_str_new(s->data + begin, end - begin);
+}
+
+AlderString* alder_input(const AlderString* prompt) {
+    if (prompt) fwrite(prompt->data, 1, (size_t)prompt->len, stdout);
+    fflush(stdout);
+    AlderBuf line;
+    alder_buf_init(&line);
+    int c;
+    while ((c = getchar()) != EOF && c != '\n') {
+        char ch = (char)c;
+        alder_buf_lit(&line, &ch, 1);
+    }
+    if (line.len > 0 && line.data[line.len - 1] == '\r') --line.len; // Windows line endings
+    return alder_buf_to_string(&line);
+}
+
+// ============================================================================
+// Lists
+// ============================================================================
+
+AlderList* alder_list_new(const AlderTypeInfo* type, int64_t cap) {
+    AlderList* list = alder_alloc(type, sizeof(AlderList));
+    list->len = 0;
+    list->cap = cap;
+    list->data = checked_malloc((size_t)(cap * type->elem_size));
+    return list;
+}
+
+/// Make room for at least `min_cap` elements (generated code calls this when a list is full).
+void alder_list_grow(AlderList* list, int64_t min_cap) {
+    if (list->cap >= min_cap) return;
+    int64_t cap = list->cap < 4 ? 4 : list->cap * 2;
+    if (cap < min_cap) cap = min_cap;
+    list->data = checked_realloc(list->data, (size_t)(cap * list->header.type->elem_size));
+    list->cap = cap;
+}
+
+AlderList* alder_list_copy_range(const AlderList* list, int64_t start, int64_t count) {
+    int64_t size = list->header.type->elem_size;
+    AlderList* copy = alder_list_new(list->header.type, count);
+    memcpy(copy->data, (const char*)list->data + start * size, (size_t)(count * size));
+    copy->len = count;
+    return copy;
+}
+
+AlderList* alder_list_concat(const AlderList* a, const AlderList* b) {
+    int64_t size = a->header.type->elem_size;
+    AlderList* list = alder_list_new(a->header.type, a->len + b->len);
+    memcpy(list->data, a->data, (size_t)(a->len * size));
+    memcpy((char*)list->data + a->len * size, b->data, (size_t)(b->len * size));
+    list->len = a->len + b->len;
+    return list;
+}
+
+/// Append `count` elements of `src` starting at `start` (`xs += ys`). `src` may be `dst`.
+void alder_list_extend(AlderList* dst, const AlderList* src, int64_t start, int64_t count) {
+    int64_t size = dst->header.type->elem_size;
+    alder_list_grow(dst, dst->len + count); // may move src's data when src == dst, so read it after
+    memmove((char*)dst->data + dst->len * size, (const char*)src->data + start * size, (size_t)(count * size));
+    dst->len += count;
+}
+
+/// Remove the element at `index` (already checked), moving the rest down.
+void alder_list_remove(AlderList* list, int64_t index) {
+    int64_t size = list->header.type->elem_size;
+    char* at = (char*)list->data + index * size;
+    memmove(at, at + size, (size_t)((list->len - index - 1) * size));
+    --list->len;
+}
+
+// ============================================================================
+// Formatting
+// ============================================================================
+
+void alder_buf_init(AlderBuf* buf) {
+    buf->data = NULL;
+    buf->len = 0;
+    buf->cap = 0;
+}
+
+static void buf_reserve(AlderBuf* buf, int64_t extra) {
+    if (buf->len + extra <= buf->cap) return;
+    int64_t cap = buf->cap < 64 ? 64 : buf->cap * 2;
+    while (cap < buf->len + extra) cap *= 2;
+    buf->data = checked_realloc(buf->data, (size_t)cap);
+    buf->cap = cap;
+}
+
+void alder_buf_lit(AlderBuf* buf, const char* s, int64_t len) {
+    buf_reserve(buf, len);
+    memcpy(buf->data + buf->len, s, (size_t)len);
+    buf->len += len;
+}
+
+static void buf_cstr(AlderBuf* buf, const char* s) { alder_buf_lit(buf, s, (int64_t)strlen(s)); }
+
+void alder_buf_i64(AlderBuf* buf, int64_t v) {
+    char text[24];
+    snprintf(text, sizeof text, "%lld", (long long)v);
+    buf_cstr(buf, text);
+}
+
+void alder_buf_u64(AlderBuf* buf, uint64_t v) {
+    char text[24];
+    snprintf(text, sizeof text, "%llu", (unsigned long long)v);
+    buf_cstr(buf, text);
+}
+
+void alder_buf_bool(AlderBuf* buf, int8_t v) { buf_cstr(buf, v ? "true" : "false"); }
 
 /// Format a float the way Python's repr does: the shortest digits that read back as the same
 /// value, written positionally when the exponent is in [-4, 16) and in scientific notation
@@ -90,38 +380,60 @@ static void format_float(double v, int single, char* out, size_t size) {
     *o = '\0';
 }
 
-void alder_print_f64(double v) {
-    char buf[64];
-    format_float(v, 0, buf, sizeof buf);
-    fputs(buf, stdout);
+void alder_buf_f64(AlderBuf* buf, double v) {
+    char text[64];
+    format_float(v, 0, text, sizeof text);
+    buf_cstr(buf, text);
 }
 
-void alder_print_f32(float v) {
-    char buf[64];
-    format_float(v, 1, buf, sizeof buf);
-    fputs(buf, stdout);
+void alder_buf_f32(AlderBuf* buf, float v) {
+    char text[64];
+    format_float(v, 1, text, sizeof text);
+    buf_cstr(buf, text);
 }
 
-// ---- panics ----
+void alder_buf_str(AlderBuf* buf, const AlderString* s) { alder_buf_lit(buf, s->data, s->len); }
 
-/// Stop the program: a bug, not an error that can be handled. Exit code 101.
-_Noreturn void alder_panic(const char* msg, int64_t len, const char* fn, const char* file, int32_t line) {
-    fflush(stdout);
-    fprintf(stderr, "panic: %.*s\n  at %s (%s:%d)\n", (int)len, msg, fn, file, line);
-    exit(101);
-}
-
-// ---- arithmetic helpers ----
-
-int64_t alder_pow_i64(int64_t base, int64_t exp, const char* fn, const char* file, int32_t line) {
-    if (exp < 0) {
-        static const char msg[] = "pow on integers needs a non-negative exponent";
-        alder_panic(msg, sizeof msg - 1, fn, file, line);
+/// A string as Python's repr shows it inside a list: quoted, with escapes.
+void alder_buf_str_repr(AlderBuf* buf, const AlderString* s) {
+    int hasSingle = memchr(s->data, '\'', (size_t)s->len) != NULL;
+    int hasDouble = memchr(s->data, '"', (size_t)s->len) != NULL;
+    char quote = hasSingle && !hasDouble ? '"' : '\'';
+    alder_buf_lit(buf, &quote, 1);
+    for (int64_t i = 0; i < s->len; ++i) {
+        unsigned char c = (unsigned char)s->data[i];
+        if (c == '\\' || c == (unsigned char)quote) {
+            char esc[2] = {'\\', (char)c};
+            alder_buf_lit(buf, esc, 2);
+        } else if (c == '\n') {
+            buf_cstr(buf, "\\n");
+        } else if (c == '\r') {
+            buf_cstr(buf, "\\r");
+        } else if (c == '\t') {
+            buf_cstr(buf, "\\t");
+        } else if (c < 0x20 || c == 0x7F) {
+            char esc[8];
+            snprintf(esc, sizeof esc, "\\x%02x", c);
+            buf_cstr(buf, esc);
+        } else {
+            alder_buf_lit(buf, (const char*)&c, 1);
+        }
     }
-    uint64_t result = 1, b = (uint64_t)base; // wraps on overflow, like the other operators (§17)
-    for (uint64_t e = (uint64_t)exp; e; e >>= 1) {
-        if (e & 1) result *= b;
-        b *= b;
-    }
-    return (int64_t)result;
+    alder_buf_lit(buf, &quote, 1);
+}
+
+/// Write the text and a newline to stdout, and free the buffer.
+void alder_buf_print_line(AlderBuf* buf) {
+    alder_buf_lit(buf, "\n", 1);
+    fwrite(buf->data, 1, (size_t)buf->len, stdout);
+    free(buf->data);
+    alder_buf_init(buf);
+}
+
+/// The text as a new string, and free the buffer.
+AlderString* alder_buf_to_string(AlderBuf* buf) {
+    AlderString* s = alder_str_new(buf->data ? buf->data : "", buf->len);
+    free(buf->data);
+    alder_buf_init(buf);
+    return s;
 }

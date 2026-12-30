@@ -125,6 +125,13 @@ TEST(ResolverTest, GlobalsAreAssignedFromFunctions) {
     EXPECT_EQ(cast<NameExpr>(inner->target)->symbol, global->declared);
 }
 
+TEST(ResolverTest, OldListFunctionsPointToMethods) {
+    auto r = resolveBody("    xs = [1]\n    append(xs, 2)\n    pop(xs)\n");
+    EXPECT_EQ(r->errors(), (std::vector<std::string>{"`append` is not defined", "`pop` is not defined"}));
+    EXPECT_TRUE(contains(r->helps(), "`append` is a list method: write `xs.append(x)`"));
+    EXPECT_TRUE(contains(r->helps(), "`pop` is a list method: write `xs.pop()` or `xs.pop(i)`"));
+}
+
 TEST(ResolverTest, BuiltinFunctionNamesCanBeReusedWithAWarning) {
     auto r = resolveBody("    max = 0\n    print(max)\n");
     EXPECT_TRUE(r->errors().empty());
@@ -282,9 +289,8 @@ TEST(ResolverTest, UnknownTypesGetTypeSuggestions) {
 }
 
 TEST(ResolverTest, BuiltinsResolve) {
-    auto r =
-        resolveBody("    xs: list[int{32}] = []\n    append(xs, int{32}(5))\n    print(len(xs), str(1), float(2))\n"
-                    "    n = try? int(\"4\")\n    print(n)\n");
+    auto r = resolveBody("    xs: list[int{32}] = []\n    xs.append(int{32}(5))\n    print(len(xs), str(1), float(2))\n"
+                         "    n = try? int(\"4\")\n    print(n)\n");
     EXPECT_TRUE(r->errors().empty()) << (r->errors().empty() ? "" : r->errors()[0]);
 }
 

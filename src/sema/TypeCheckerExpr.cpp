@@ -748,14 +748,9 @@ const Type* TypeChecker::synthMember(MemberExpr* member) {
         return fieldType(m);
     }
     auto d = diags_.error(member->memberSpan, quoted(base) + " has no member " + quoted(member->member));
-    if (base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::String)) {
-        static const char* const fns[] = {"append", "pop", "len"};
-        for (const char* f : fns)
-            if (member->member == f)
-                d.help(std::string("`") + f + "` is a function: write `" + f + "(" +
-                       std::string(sources_.text(member->base->span)) + (std::string(f) == "append" ? ", x" : "") +
-                       ")`");
-    }
+    if (member->member == "len" && (base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::String)))
+        d.help("`len` is a function, as in Python: write `len(" + std::string(sources_.text(member->base->span)) +
+               ")`");
     return types_.errorType();
 }
 
@@ -1299,6 +1294,9 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
         for (CallArg& a : call->args) synth(a.value);
         if (!call->args.empty()) diags_.error(call->span, std::string("`") + method + "()` takes no arguments");
     };
+    if ((base->is(TypeKind::List) || base->is(TypeKind::View)) &&
+        (callee->member == "append" || callee->member == "pop"))
+        return synthListMethod(call, callee, base);
     if (base->is(TypeKind::Thread) && callee->member == "join") {
         noArgs("join");
         return base->elem;
@@ -1360,6 +1358,42 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
     for (CallArg& a : call->args) synth(a.value);
     if (!t->isError()) diags_.error(callee->span, quoted(callee->member) + " is " + quoted(t) + ", not a method");
     return types_.errorType();
+}
+
+/// `xs.append(v)`, `xs.pop()` and `xs.pop(i)`. (Written in Alder in the standard library from
+/// §19; built in until then.)
+const Type* TypeChecker::synthListMethod(CallExpr* call, MemberExpr* callee, const Type* base) {
+    const std::string& method = callee->member;
+    if (base->is(TypeKind::View)) {
+        for (CallArg& a : call->args) synth(a.value);
+        diags_.error(callee->memberSpan, "a view can't " + method + ": it has a fixed size")
+            .help("`" + method + "` the list the view comes from");
+        return method == "pop" ? base->elem : types_.voidType();
+    }
+    if (method == "append") {
+        if (call->args.size() != 1) {
+            for (CallArg& a : call->args) synth(a.value);
+            diags_.error(call->span, "`append` takes one value");
+            return types_.voidType();
+        }
+        Expr* value = call->args[0].value;
+        requireModifiable(callee->base, "appended to", callee->base->span);
+        checkExpr(value, base->elem, "the appended value");
+        if (escapes(base->elem))
+            if (auto reason = readOnlyReason(value))
+                diags_.error(value->span, *reason + ", so it can't be added to a list that allows modification")
+                    .help("append `copy(" + std::string(sources_.text(value->span)) + ")` instead");
+        return types_.voidType();
+    }
+    // pop
+    if (call->args.size() > 1) {
+        for (CallArg& a : call->args) synth(a.value);
+        diags_.error(call->span, "`pop` takes at most one index");
+        return base->elem;
+    }
+    if (call->args.size() == 1) checkExpr(call->args[0].value, types_.intType(), "the index");
+    requireModifiable(callee->base, "popped from", callee->base->span);
+    return base->elem;
 }
 
 const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* callee) {
@@ -1537,39 +1571,6 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
         auto d = diags_.error(value(0)->span, quoted(t) + " has no length");
         if (t->is(TypeKind::Optional)) d.help("use `match` to get the value out first");
         return types_.intType();
-    }
-    if (n == "append") {
-        if (!arity(2, 2)) return types_.voidType();
-        const Type* t = synth(value(0));
-        if (t->isError()) {
-            synth(value(1));
-            return types_.voidType();
-        }
-        if (!t->is(TypeKind::List)) {
-            synth(value(1));
-            auto d = diags_.error(value(0)->span, "`append` needs a list, but this is " + quoted(t));
-            if (t->is(TypeKind::View)) d.note("a view has a fixed size; append to the list it comes from");
-            return types_.voidType();
-        }
-        requireModifiable(value(0), "appended to", value(0)->span);
-        checkExpr(value(1), t->elem, "the appended value");
-        if (escapes(t->elem))
-            if (auto reason = readOnlyReason(value(1)))
-                diags_.error(value(1)->span, *reason + ", so it can't be added to a list that allows modification")
-                    .help("append `copy(" + std::string(sources_.text(value(1)->span)) + ")` instead");
-        return types_.voidType();
-    }
-    if (n == "pop") {
-        if (!arity(1, 2)) return types_.errorType();
-        const Type* t = synth(value(0));
-        if (args.size() == 2) checkExpr(value(1), types_.intType(), "the index");
-        if (t->isError()) return t;
-        if (!t->is(TypeKind::List)) {
-            diags_.error(value(0)->span, "`pop` needs a list, but this is " + quoted(t));
-            return types_.errorType();
-        }
-        requireModifiable(value(0), "popped from", value(0)->span);
-        return t->elem;
     }
     if (n == "range") {
         if (arity(1, 3))

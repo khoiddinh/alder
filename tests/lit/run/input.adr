@@ -1,0 +1,15 @@
+# `input` reads a line without its newline, and gives "" at the end of input.
+#
+# RUN: %alderc %s -o %t
+# RUN: printf 'one\nzoë\n' | %t | %FileCheck %s
+
+fn main() -> void:
+    a = input()
+    b = input("name: ")
+    print()
+    print(a + "|" + b, len(b))
+    print(input() == "")
+
+# CHECK:      name:
+# CHECK-NEXT: one|zoë 3
+# CHECK-NEXT: true

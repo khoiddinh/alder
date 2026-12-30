@@ -1,0 +1,70 @@
+# Lists: literals, indexing (negative counts from the end), slices that copy, methods,
+# `+` and `+=`, equality, `min`/`max`, and printing like Python.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+const PRIMES = [2, 3, 5]
+
+fn total(final xs: list[int]) -> int:
+    t = 0
+    for x in xs:
+        t += x
+    return t
+
+fn fill(copy xs: list[int]) -> list[int]:
+    xs.append(0)
+    return xs
+
+fn double(ref n: int) -> void:
+    n *= 2
+
+fn main() -> void:
+    xs = [3, 1, 2]
+    print(xs, len(xs), xs[0], xs[-1], total(xs))
+    # CHECK: [3, 1, 2] 3 3 2 6
+    xs.append(10)
+    xs[1] = 7
+    xs[-1] += 1
+    print(xs, xs[1:3], xs[:-1], xs[5:], xs[-2:])
+    # CHECK-NEXT: [3, 7, 2, 11] [7, 2] [3, 7, 2] [] [2, 11]
+    part = xs[1:3]
+    part[0] = 100
+    print(xs, part)
+    # CHECK-NEXT: [3, 7, 2, 11] [100, 2]
+    print(xs.pop(), xs.pop(0), xs)
+    # CHECK-NEXT: 11 3 [7, 2]
+    ys = xs + [9]
+    ys += ys
+    print(ys, xs)
+    # CHECK-NEXT: [7, 2, 9, 7, 2, 9] [7, 2]
+    print(fill(xs), xs, copy(xs) == xs, [1, 2] == [1, 2, 3], [1] != [2])
+    # CHECK-NEXT: [7, 2, 0] [7, 2] true false true
+    double(ref xs[0])
+    print(xs, min(xs), max(ys), min(3, 9), PRIMES, total(PRIMES))
+    # CHECK-NEXT: [14, 2] 2 9 3 [2, 3, 5] 10
+
+    words: list[string] = ["a", "it's", "tab\t"]
+    print(words, words[1], max(words))
+    # CHECK-NEXT: ['a', "it's", 'tab\t'] it's tab
+    grid = [[1, 2], [3]]
+    grid[1].append(4)
+    print(grid, len(grid[0]), grid == [[1, 2], [3, 4]], str(grid))
+    # CHECK-NEXT: {{\[\[1, 2\], \[3, 4\]\]}} 2 true {{\[\[1, 2\], \[3, 4\]\]}}
+    empty: list[float] = []
+    print(empty, list[bool](), [0.5, -1.0])
+    # CHECK-NEXT: [] [] [0.5, -1.0]
+
+    # A loop over a list reads its length each step, so it sees elements appended meanwhile.
+    grow = [1]
+    for g in grow:
+        if len(grow) < 4:
+            grow.append(g * 10)
+    print(grow)
+    # CHECK-NEXT: [1, 10, 100, 1000]
+    for i, w in enumerate(words):
+        if i == 1:
+            continue
+        print(i, w)
+    # CHECK-NEXT: 0 a
+    # CHECK-NEXT: 2 tab

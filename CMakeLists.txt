@@ -41,6 +41,8 @@ add_library(alder_core STATIC
   src/sema/TypeDumper.cpp
   src/codegen/IRGen.cpp
   src/codegen/IRGenExpr.cpp
+  src/codegen/IRGenHeap.cpp
+  src/codegen/IRGenFormat.cpp
   src/codegen/Backend.cpp
 )
 target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})

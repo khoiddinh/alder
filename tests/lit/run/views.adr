@@ -1,0 +1,38 @@
+# Views are windows onto a list: writes go through to the list, slicing a view gives a view
+# of the same list, and a list passes where a view is expected.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+fn total(xs: view[int]) -> int:
+    t = 0
+    for x in xs:
+        t += x
+    return t
+
+fn zero_first(xs: view[int]) -> void:
+    xs[0] = 0
+
+fn main() -> void:
+    xs = [1, 2, 3, 4, 5]
+    v = xs{1:4}
+    print(v, len(v), v[0], v[-1], total(v), total(xs))
+    # CHECK: [2, 3, 4] 3 2 4 9 15
+    v[1] = 30
+    zero_first(v)
+    print(xs, v)
+    # CHECK-NEXT: [1, 0, 30, 4, 5] [0, 30, 4]
+    inner = v{1:}
+    inner[0] += 1
+    print(inner, xs, v[1:], copy(inner))
+    # CHECK-NEXT: [31, 4] [1, 0, 31, 4, 5] [31, 4] [31, 4]
+    print(xs{:-3}, xs{10:}, xs{-1:} == [5], min(v), max(inner))
+    # CHECK-NEXT: [1, 0] [] true 0 31
+    ys = [7]
+    ys += v
+    print(ys)
+    # CHECK-NEXT: [7, 0, 31, 4]
+    xs.append(6)
+    print(v)
+    # A view keeps its start and length when its list grows.
+    # CHECK-NEXT: [0, 31, 4]

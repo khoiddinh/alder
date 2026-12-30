@@ -21,25 +21,27 @@ Each feature below comes with a short **Design note** explaining why it works th
 9. [Control flow](#control-flow)
 10. [`match`](#match)
 11. [Lists: indexing and slicing](#lists-indexing-and-slicing)
-12. [Classes](#classes)
-13. [Interfaces](#interfaces)
-14. [Structs](#structs)
-15. [Generics](#generics)
-16. [Optionals](#optionals)
-17. [Errors](#errors)
-18. [Builtins (the prelude)](#builtins-the-prelude)
-19. [Memory model](#memory-model)
-20. [Threads](#threads)
-21. [Performance](#performance)
-22. [Standard library and FFI (internals)](#standard-library-and-ffi-internals)
-23. [Full example](#full-example)
-24. [Design decisions at a glance](#design-decisions-at-a-glance)
+12. [Maps and sets](#maps-and-sets)
+13. [Classes](#classes)
+14. [Interfaces](#interfaces)
+15. [Structs](#structs)
+16. [Tuples](#tuples)
+17. [Generics](#generics)
+18. [Optionals](#optionals)
+19. [Errors](#errors)
+20. [Builtins (the prelude)](#builtins-the-prelude)
+21. [Memory model](#memory-model)
+22. [Threads](#threads)
+23. [Performance](#performance)
+24. [Standard library and FFI (internals)](#standard-library-and-ffi-internals)
+25. [Full example](#full-example)
+26. [Design decisions at a glance](#design-decisions-at-a-glance)
 
 ---
 
 ## Compiling
 
-*(available now for programs using numbers, bools, functions, `ref` parameters, globals and control flow, §6; strings and lists §7, the rest as marked)*
+*(available now for programs using numbers, bools, strings, lists, views, functions, `ref` parameters, globals and control flow, §6–7; the rest as marked)*
 
 ```
 alderc <source.adr>                 # compile to a binary named after the source file
@@ -96,6 +98,9 @@ total = add(first_value,
 | `T?` | optional `T`: either a `T` or `none` (see [Optionals](#optionals)) | depends on `T` |
 | class / interface names | see [Classes](#classes) and [Interfaces](#interfaces) | heap object |
 | struct names | see [Structs](#structs) | plain value |
+| `map[K, V]` | key → value table; `map{ordered}[K, V]` keeps keys sorted (see [Maps and sets](#maps-and-sets)) | heap object |
+| `set[T]` | collection of distinct values; `set{ordered}[T]` keeps them sorted | heap object |
+| `(T1, T2, …)` | tuple: a fixed group of values (see [Tuples](#tuples)) | plain value |
 
 **Plain values** are stored directly in the variable and copied on assignment. **Heap objects** are referenced: a variable holds a reference, and assigning or passing it shares the same object (see [Memory model](#memory-model)).
 
@@ -192,7 +197,7 @@ Alder has two keywords for values that don't change:
 |---|---|---|
 | Value known | at **runtime** (can come from input, files, calls) | at **compile time** |
 | Name can be reassigned | no | no |
-| Object can be modified | **no, deeply**: no `append`, no `x[i] = …`, no field writes, all the way down | no |
+| Object can be modified | **no, deeply**: no `.append`, no `x[i] = …`, no field writes, all the way down | no |
 | Lives in | normal memory | the binary itself (read-only data) |
 | Usable in types, `match` cases, sizes | no | **yes** |
 
@@ -202,7 +207,7 @@ Alder has two keywords for values that don't change:
 
 ```python
 final words = read_lines("dict.txt")   # computed at runtime, then frozen
-append(words, "x")        # error: `words` is final and can't be modified
+words.append("x")        # error: `words` is final and can't be modified
 words[0] = "y"            # error: `words` is final and can't be modified
 words = []                # error: `words` can't be reassigned
 
@@ -218,7 +223,7 @@ A final value is **deeply** unmodifiable: the lists and objects it contains can'
 ```python
 nums = [1, 2, 3]
 final snapshot = nums     # nums is still used below, so snapshot is a frozen copy
-append(nums, 4)           # fine: nums is a normal list
+nums.append(4)           # fine: nums is a normal list
 print(snapshot)           # [1, 2, 3]
 ```
 
@@ -236,7 +241,7 @@ fn total(final xs: list[int]) -> int:     # promises not to modify xs
     return t
 
 fn add_one(xs: list[int]) -> void:
-    append(xs, 1)
+    xs.append(1)
 
 final nums = [1, 2, 3]
 total(nums)               # ok
@@ -263,7 +268,7 @@ p.norm2()                 # ok
 p.move(1)                 # error: `move` may modify `self`, but `p` is final
 ```
 
-Builtins follow the same rule: `len`, `print`, `str` and indexing accept final values; `append`, `pop` and `x[i] = …` don't.
+Builtins follow the same rule: `len`, `print`, `str` and indexing accept final values; `.append`, `.pop` and `x[i] = …` don't.
 
 **A final value stays final.** Assigning one to a new variable makes that variable read-only too (`alias = nums` can't be appended to), and so are loop variables over a final list's elements. A final value can't go anywhere it could be modified from later: it can't be stored in a field or a non-final variable, appended to a list, put in a list literal, returned, or passed to a non-`final` parameter. Use `copy(x)` to get a modifiable copy (a `copy` parameter does this for you).
 
@@ -304,7 +309,7 @@ fn fib(n: int) -> int:
 fn make_squares(n: int) -> list[int]:
     out: list[int] = []
     for i in range(n):
-        append(out, i * i)
+        out.append(i * i)
     return out
 
 const FIB_30 = fib(30)                 # computed by the compiler; the binary just holds 832040
@@ -344,7 +349,7 @@ const MAX_THREADS = 8
 
 fn log(msg: string) -> void:
     if DEBUG:                          # folded away at compile time when DEBUG is false
-        print("[debug] ", msg)
+        print("[debug]", msg)
 ```
 
 ```
@@ -383,6 +388,7 @@ A `.` after an integer only starts a fraction when a digit follows, so `1.bits` 
 | String | `+` concatenates two strings |
 | Comparison | `== != < <= > >=` |
 | Logical | `and or not` (short-circuit) |
+| Membership | `x in c`, `x not in c` for maps (keys), sets, lists and strings (substrings) *(planned, §8b)* |
 | Shifts | `<<`, `>>` (arithmetic), `>>>` (logical); shifting by a negative amount or by the type's width or more panics |
 | Assignment | `=` (targets: variable, `a[i]`, `obj.field`) |
 | Compound assignment | `+= -= *= /= <<= >>= >>>=` |
@@ -421,7 +427,7 @@ fn add(x: int, y: int) -> int:
     return x + y
 
 fn greet(name: string) -> void:
-    print("hello ", name)
+    print("hello", name)
 ```
 
 Parameter and return types are always written out. Functions can be called before they are defined, in any order. Every path through a non-`void` function must `return` a value, or compilation fails. There are no lambdas or closures.
@@ -430,14 +436,14 @@ Parameter and return types are always written out. Functions can be called befor
 
 ### Passing arguments: value, reference, `final`, `copy`, `ref`
 
-*(checks implemented, §5; runtime behaviour §7–8)*
+*(checks implemented, §5; runtime behaviour available now, §7, except copying nested lists, §8)*
 
 **Plain values** (`int`, `float`, `bool`, and sized numbers) are always passed **by value**: the function gets its own copy of the number and can never change the caller's variable. **Heap objects** (lists, class instances) are passed **by reference**: the function sees the caller's object, and changes it makes are visible to the caller, just like Python. Strings are heap objects but immutable, so it makes no difference for them.
 
 ```python
 fn bump(n: int, xs: list[int]) -> void:
     n = n + 1           # changes only the local n
-    append(xs, 1)       # changes the caller's list
+    xs.append(1)       # changes the caller's list
 
 count = 0
 nums: list[int] = []
@@ -552,7 +558,7 @@ for n in nums:               # the loop variable's type is inferred
 for (i: int) in range(5):    # or written explicitly
     print(i)
 
-for (i: int, v: int) in pairs:   # several bindings
+for (i: int, v: int) in pairs:   # several bindings unpack a tuple (see Tuples)
     print(i)
 ```
 
@@ -574,7 +580,7 @@ class Empty:
 
 ## `match`
 
-*(numbers and bools available now, §6; strings §7; optionals §11)*
+*(numbers, bools and strings available now, §6–7; optionals §11)*
 
 `match` picks a branch by value. The compiler checks that it is **exhaustive**: every possible value must be handled.
 
@@ -616,7 +622,7 @@ d = nums[-2:]           # [40, 50]
 
 ### Slice views
 
-*(planned, §7–8)*
+*(available now, §7)*
 
 A slice with `[]` makes a **copy**, as in Python. A slice with `{}` makes a **view**: a window onto the original list, with no copying and no allocation:
 
@@ -662,6 +668,62 @@ fn sort(l: view[int]) -> list[int]:
 - Cost: a view is three words (list, start, length), copied like an `int`.
 
 > **Design note.** `[]` keeps Python's "slices are copies" behaviour. `{}` gives C++20 `std::span`-style views for when copies matter, with one character of difference and no lifetime rules to learn.
+
+---
+
+## Maps and sets
+
+*(planned, §8b)*
+
+```python
+ages: map[string, int] = {"ann": 31, "bo": 27}   # a hash table
+ages["cy"] = 40                  # add, or replace the value
+print(ages["ann"])               # 31; a missing key panics
+if "dee" in ages:                # membership
+    print(ages["dee"])
+n = ages.get("dee", 0)           # a default instead of a panic
+maybe = ages.get("dee")          # int?: `none` when missing
+old = ages.pop("bo")             # remove and return the value (panics if missing)
+for name in ages:                # keys
+    print(name)
+for name, age in ages.items():   # keys and values
+    print(name, age)
+print(len(ages), ages)           # 2 {'ann': 31, 'cy': 40}
+
+seen: set[int] = {3, 1, 2}
+seen.add(5)
+seen.remove(1)                   # panics if missing; .discard(x) doesn't
+print(2 in seen, len(seen))      # true 3
+both = seen.intersection(other)  # also .union(...) and .difference(...): new sets
+empty = set[int]()               # `{}` is an empty map, so an empty set is written like this
+```
+
+**Ordered and unordered.** A modifier in braces, like the size modifier `int{32}`, picks the data structure:
+
+| Type | Structure | Lookup, insert, remove | Iteration order |
+|---|---|---|---|
+| `map[K, V]`, `set[T]` (the default; same as `{unordered}`) | hash table | O(1) on average | not specified: don't rely on it |
+| `map{ordered}[K, V]`, `set{ordered}[T]` | B-tree, sorted by key | O(log n) | ascending key order |
+
+```python
+scores: map{ordered}[string, int] = {"bo": 2, "ann": 9}
+for name in scores:              # ann, bo: always sorted
+    print(name)
+print(scores.first(), scores.last())     # smallest and largest key (panic if empty)
+for name in scores.range("a", "b"):      # keys from "a" up to, not including, "b"
+    print(name)
+```
+
+`first`, `last` and `range` exist only on ordered maps and sets. A literal takes the kind from where it goes: `{1, 2}` assigned to a `set{ordered}[int]` builds an ordered set.
+
+- **Keys** must be hashable for unordered maps and sets (numbers, `bool`, strings, and later structs and tuples made of them), and orderable with `<` for ordered ones (numbers and strings). Lists can't be keys, because a list can change after it has been stored.
+- **Elements are stored inline** and type-specialised, like list elements: a `map[int, float]` holds plain ints and floats, with no boxing.
+- **Changing a map or set while looping over it** panics at the next step of the loop, rather than giving unpredictable results.
+- `==` compares contents. Maps print like Python's dicts and sets like Python's sets (an empty set prints as `set()`).
+- `final` works as for lists: a final map or set is deeply unmodifiable.
+- `m.keys()` and `m.values()` return new lists. `m.items()` can only be used directly in a `for` loop until tuples arrive (§13); then it gives `(K, V)` tuples.
+
+> **Design note.** Python's `dict` keeps insertion order and C++ offers both `std::map` (sorted) and `std::unordered_map`. Alder defaults to the fast hash table, and one modifier switches to a sorted B-tree when order matters, with range queries that a hash table can't offer.
 
 ---
 
@@ -825,7 +887,7 @@ fn main() -> int:
     a = Vec3(1.0, 2.0, 3.0)              # without __init__, a struct gets a constructor taking its fields in order
     b = a                                # b is a COPY
     b.scale(2.0)
-    print(a, b)                          # (1.0, 2.0, 3.0)(2.0, 4.0, 6.0)
+    print(a, b)                          # (1.0, 2.0, 3.0) (2.0, 4.0, 6.0)
 
     pts: list[Vec3] = [a, b]             # stored inline: one contiguous block, like std::vector<Vec3>
     pts[0].x = 9.0                       # changes the element in the list
@@ -855,6 +917,54 @@ fn main() -> int:
 
 ---
 
+## Tuples
+
+*(planned, §13)*
+
+A tuple groups a fixed number of values, possibly of different types, without declaring a struct. It's written with parentheses and commas, and its type is written the same way:
+
+```python
+fn divmod(a: int, b: int) -> (int, int):     # returns two values
+    q = a / b
+    return q, a - q * b                       # parentheses are optional after `return`
+
+q, r = divmod(17, 5)                          # unpacking: declares q and r
+a, b = b, a + b                               # the whole right side is evaluated first, so this swaps
+p = (3, "three")                              # (int, string), inferred
+print(p[0], p[1], p)                          # 3 three (3, 'three')
+
+people: list[(string, int)] = [("ann", 31), ("bo", 27)]
+for name, age in people:                      # loop bindings unpack each tuple
+    print(name, age)
+for i, v in enumerate(xs):                    # enumerate gives (index, element) pairs
+    print(i, v)
+```
+
+A tuple is an **anonymous struct** with numbered fields: a plain value, stored inline with no heap allocation and copied on assignment. Returning `(int, int)` costs the same as returning two ints in registers, and a `list[(int, float)]` is one contiguous block. Copying a tuple that holds a list or string copies the reference, not the object, just like a struct field.
+
+- **Immutable.** Elements can't be assigned (`p[0] = 5` is an error); build a new tuple instead. Since tuples are copied values, nothing else could see the change anyway, so allowing it would only be confusing.
+- **Constant indexes only.** `p[0]` and `p[1]` work, as does `p[-1]`. `p[i]` with a variable `i` is an error, because the elements can have different types. Unpack instead, or use a list.
+- **Exact unpacking.** `a, b = (1, 2, 3)` is a compile error, since the length is part of the type. Use `_` for values you don't need: `q, _ = divmod(17, 5)`.
+- **Unpacking declares or assigns** each name by the usual rules (see [Variables](#variables-and-type-inference)). Each name gets the element's value. A list, string or object element is shared, not copied, just as with `=`, so `ys, n = (xs, 5)` makes `ys` the same list as `xs`. There's no `ref` unpacking, because tuple elements can't be modified anyway. Large struct elements aren't physically copied when neither the tuple nor the new name is changed afterwards; the compiler reads them in place.
+- **`_` is the wildcard:** it matches one element and throws it away, so it's never declared or read and can appear several times (`_, y, _ = point3`).
+- **`final` applies to every name** when it starts the unpacking: `final a, _ = pair` declares `a` as final and discards the second element. As with `final x = v`, each name must be new. To make only some names final, or to write types, use the parenthesised form: `(final a: int, b: int) = pair`.
+
+```python
+final q, _ = divmod(17, 5)     # q is final; the remainder is discarded
+q = 4                          # error: `q` is final and can't be reassigned
+final lo, hi = bounds(xs)      # both final
+(final key: string, count: int) = entry   # only key is final
+```
+- **Comparisons** work element by element, as in Python: `(1, "b") < (1, "c")`, and `==` compares each element.
+- **Two or more elements.** `(x)` is just `x` in parentheses, and there's no `(x,)` or `()`; use the value itself, or `void`.
+- **Printing** uses Python's form: `(3, 'three')`, with strings quoted.
+
+Use a struct when the values have meaning worth naming (`Point(x, y)` rather than `(float, float)`), and when the data has methods or is used in many places.
+
+> **Design note.** Tuples cover multiple return values, swaps and `enumerate` without heap allocation. They're immutable and index-only-by-constant so the type checker always knows each element's type, and the code compiles to the same LLVM struct as an equivalent `struct`.
+
+---
+
 ## Generics
 
 *(planned, §14)*
@@ -872,11 +982,11 @@ class Stack[T]{Printable}:
     fn __init__(self) -> void:
         self.items = []
     fn push(self, x: T) -> void:
-        append(self.items, x)
+        self.items.append(x)
     fn pop(self) -> T raises EmptyError:
         if len(self.items) == 0:
             raise EmptyError("pop from empty stack")
-        return pop(self.items)
+        return self.items.pop()
     fn __str__(self) -> string:
         return "Stack" + str(self.items)
 
@@ -947,7 +1057,7 @@ An optional **must be opened with `match`** (OCaml-style). Using `n.value` direc
 
 ## Errors
 
-*(panics from `panic`, `assert`, division by zero, bad shifts and a zero `range` step available now, §6; index panics §7; integer overflow §17; stack traces §24; errors §12)*
+*(panics from `panic`, `assert`, division by zero, bad shifts and a zero `range` step, out-of-range indexes and `pop` on an empty list available now, §6–7; integer overflow §17; stack traces §24; errors §12)*
 
 Alder separates two kinds of errors:
 
@@ -1014,9 +1124,9 @@ try:
     port = parse_port(text)             # no `try` prefix needed: the except clauses below cover it
     connect(port)
 except PortError as e:
-    print("bad port: ", e.message)
+    print("bad port:", e.message)
 except ValueError, IOError as e:        # several types in one clause
-    print("error: ", e)
+    print("error:", e)
 finally:
     print("done")                       # always runs: success, error, return or break
 ```
@@ -1068,7 +1178,7 @@ These are always available with no import. *(Implemented in Alder itself from §
 ### I/O
 ```python
 print("hello")          # prints its arguments, then a newline
-print("x = ", x)        # several arguments, no separator added
+print("x =", x)         # several arguments are separated by a space, as in Python
 print()                 # blank line
 line = input()          # read a line from stdin ("" at end of input)
 name = input("name: ")  # with a prompt
@@ -1077,17 +1187,19 @@ name = input("name: ")  # with a prompt
 
 ### Lists
 ```python
-append(nums, 42)        # add to the end
-last = pop(nums)        # remove and return the last element (panics if empty)
+nums.append(42)         # add to the end
+last = nums.pop()       # remove and return the last element (panics if empty)
+first = nums.pop(0)     # remove and return the element at an index
 n = len(nums)           # number of elements (also works on strings, and on classes with __len__)
 ```
+`append` and `pop` are list methods, as in Python (they'll be written in Alder in the standard library, §19). `len` is a function, also as in Python, so it works the same on lists, strings, maps, sets and classes that define `__len__`. Maps and sets have their own methods (see [Maps and sets](#maps-and-sets)).
 
 ### Ranges
 ```python
 for i in range(5):        # 0 1 2 3 4
 for i in range(2, 5):     # 2 3 4
 ```
-`range(start, stop, step)` counts down with a negative step (`range(10, 0, -3)` is 10 7 4 1), and a zero step panics. Assigning to the loop variable inside the body doesn't change the iteration, as in Python. `for … in range(…)` compiles to a plain counting loop and allocates nothing. `range` and `enumerate` can only be used directly in a `for` loop.
+`range(start, stop, step)` counts down with a negative step (`range(10, 0, -3)` is 10 7 4 1), and a zero step panics. Assigning to the loop variable inside the body doesn't change the iteration, as in Python. `for … in range(…)` compiles to a plain counting loop and allocates nothing. `range` and `enumerate` can only be used directly in a `for` loop. Each item of `enumerate(xs)` is a tuple `(int, T)`, usually unpacked as `for i, v in enumerate(xs):`.
 
 ### Conversions
 ```python
@@ -1138,7 +1250,7 @@ a ──► ┌─────────────────────�
 fn main() -> int:
     a = [1, 2, 3]
     b = a
-    append(b, 4)
+    b.append(4)
     print(a)
     a = [9]
     return 0
@@ -1148,7 +1260,7 @@ fn main() -> int:
 |---|---|---|---|
 | `a = [1, 2, 3]` | allocate L1; `a` refers to it | rc=1 | — |
 | `b = a` | `b` refers to the **same** list | rc=2 | — |
-| `append(b, 4)` | changes L1 in place | rc=2 | — |
+| `b.append(4)` | changes L1 in place | rc=2 | — |
 | `print(a)` | prints `[1, 2, 3, 4]`, since `a` and `b` are the same list (just like Python) | rc=2 | — |
 | `a = [9]` | allocate L2; `a` lets go of L1 | rc=1 | rc=1 |
 | `return 0` | scope ends: `a` and `b` let go | **0 → freed** | **0 → freed** |
@@ -1188,7 +1300,7 @@ fn make_grid() -> list[list[int]]:
     grid: list[list[int]] = []
     for i in range(3):
         row = [0, 0, 0]       # rc=1
-        append(grid, row)     # rc=2 (grid holds it too)
+        grid.append(row)      # rc=2 (grid holds it too)
                               # end of loop body: `row` lets go → rc=1
     return grid
 ```
@@ -1254,7 +1366,7 @@ region:
     s = [1, 2, 3]
     keep = s              # error: `s` was allocated in a region and would outlive it
     keep = copy(s)        # ok: the copy is made in normal memory (passing s to a `copy` parameter works too)
-    append(keep, s[0])    # ok: s[0] is an int (a plain value)
+    keep.append(s[0])     # ok: s[0] is an int (a plain value)
 ```
 
 Escaping by being returned, stored in an outer variable, list or field, or assigned to a `static` field is also caught, including through calls into other functions.
@@ -1358,7 +1470,7 @@ fn main() -> int:
     with threads:
         a = spawn count_long(words[:500], hits)
         b = spawn count_long(words[500:], hits)
-        append(hits, 0)                 # main can use hits too; still safe
+        hits.append(0)                 # main can use hits too; still safe
     # every thread started in the block has finished by here,
     # even if the block was left early by return or break
     print(a.join() + b.join())          # already finished, so this returns at once
@@ -1533,7 +1645,7 @@ The repository keeps a benchmark suite (`bench/`): each program is written in Al
 The builtins are mostly **written in Alder** (`std/*.adr`), on top of a very small C core (`runtime/core.c`) that handles allocation, the cycle collector, arenas, threads and raw I/O:
 
 ```
-user code  ──calls──►  std/*.adr (print, len, append, str, math, channel…)
+user code  ──calls──►  std/*.adr (print, len, list methods, str, math, channel…)
                             │  uses unsafe + extern fn
                             ▼
                        runtime/core.c  +  libc / libm
@@ -1591,7 +1703,7 @@ fn main() -> int:
         case none:
             print("no shapes")
         case s:
-            print("biggest: ", s)          # biggest: Rect(4.0x4.0)
+            print("biggest:", s)           # biggest: Rect(4.0x4.0)
     return 0
 ```
 
@@ -1612,6 +1724,8 @@ fn main() -> int:
 | Argument passing | plain values by value; heap objects by reference; `final` (read-only), `copy` (deep, private, free when unique) and `ref` (change the caller's variable; `ref` at the call site too) params | Python default, with intent stated in the signature |
 | Constants | `const` + compile-time evaluation of side-effect-free functions; optional `@pure`; `-D` overrides; no macros | typed, scoped, checked replacement for macros and `constexpr` |
 | Value types | `struct`: inline, copied, no refcount; `ref self` to modify | contiguous data and no per-object overhead, like C++ |
+| Maps and sets | `map[K, V]`, `set[T]` hash tables by default; `{ordered}` for sorted B-trees | fast by default, sorted with range queries when asked |
+| Tuples | immutable anonymous structs `(int, string)`; constant indexes, unpacking | multiple returns and swaps with no heap allocation |
 | Generics | `[T: Constraint]`, one compiled copy per type, constraints are interfaces | template speed, checked once with clear errors |
 | Views | `xs{a:b}` zero-copy `view[T]`; `[]` slices still copy | `std::span` speed with Python defaults |
 | Performance | automatic inlining, devirtualisation, stack allocation, RC optimisation; opt-in `@inline`/`@unchecked`/`@fastmath`/`@cold`; `@perftime` | fast by default, manual control when asked |

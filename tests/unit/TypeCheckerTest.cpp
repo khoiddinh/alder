@@ -274,8 +274,8 @@ TEST(TypeCheckerTest, IndexErrors) {
 }
 
 TEST(TypeCheckerTest, BuiltinSignatures) {
-    auto c = body("    xs = [1]\n    append(xs, \"a\")\n    n = len(3)\n    r = range(3)\n    q = sqrt(n)\n"
-                  "    p: int = pop(xs)\n    print(n, r, q, p, min(1, 2.5), max(xs))\n    print(print())\n");
+    auto c = body("    xs = [1]\n    xs.append(\"a\")\n    n = len(3)\n    r = range(3)\n    q = sqrt(n)\n"
+                  "    p: int = xs.pop()\n    print(n, r, q, p, min(1, 2.5), max(xs))\n    print(print())\n");
     EXPECT_ERROR(c, "the appended value should be `int`, but it's `string`");
     EXPECT_ERROR(c, "`int` has no length");
     EXPECT_ERROR(c, "`range(...)` can only be used directly in a `for` loop");
@@ -370,7 +370,7 @@ TEST(TypeCheckerTest, MatchOptional) {
 // ---- deep final ----
 
 TEST(TypeCheckerTest, FinalParamCantBeModified) {
-    auto c = check("fn f(final xs: list[int]) -> void:\n    append(xs, 1)\n    xs[0] = 2\n    pop(xs)\n");
+    auto c = check("fn f(final xs: list[int]) -> void:\n    xs.append(1)\n    xs[0] = 2\n    xs.pop()\n");
     EXPECT_ERROR(c, "`xs` is a `final` parameter, so it can't be appended to");
     EXPECT_ERROR(c, "`xs` is a `final` parameter, so it can't be modified");
     EXPECT_ERROR(c, "`xs` is a `final` parameter, so it can't be popped from");
@@ -378,13 +378,13 @@ TEST(TypeCheckerTest, FinalParamCantBeModified) {
 
 TEST(TypeCheckerTest, FinalIsDeep) {
     auto c = check("class Box:\n    items: list[int]\n    fn __init__(self) -> void:\n        self.items = []\n"
-                   "fn f(final b: Box) -> void:\n    append(b.items, 1)\n    b.items = []\n");
+                   "fn f(final b: Box) -> void:\n    b.items.append(1)\n    b.items = []\n");
     EXPECT_ERROR(c, "`b.items` is part of `b`, which is a `final` parameter, so it can't be appended to");
     EXPECT_ERROR(c, "`b` is a `final` parameter, so it can't be modified");
 }
 
 TEST(TypeCheckerTest, FinalLocalAndConst) {
-    auto c = body("    final xs = [1]\n    append(xs, 2)\n");
+    auto c = body("    final xs = [1]\n    xs.append(2)\n");
     EXPECT_ERROR(c, "`xs` is final, so it can't be appended to");
 }
 
@@ -412,7 +412,7 @@ TEST(TypeCheckerTest, FinalSelfIsReadOnly) {
 }
 
 TEST(TypeCheckerTest, AliasOfFinalIsReadOnly) {
-    auto c = check("fn f(final xs: list[int]) -> void:\n    ys = xs\n    append(ys, 1)\n"
+    auto c = check("fn f(final xs: list[int]) -> void:\n    ys = xs\n    ys.append(1)\n"
                    "    for row in [xs]:\n        pass\n");
     EXPECT_ERROR(c, "`ys` refers to a final value, so it can't be appended to");
     EXPECT_ERROR(c, "can't be put in a list that allows modification");
@@ -429,7 +429,7 @@ TEST(TypeCheckerTest, FinalCantEscapeThroughReturnOrStore) {
 }
 
 TEST(TypeCheckerTest, LoopOverFinalGivesReadOnlyElements) {
-    auto c = check("fn f(final grid: list[list[int]]) -> void:\n    for row in grid:\n        append(row, 1)\n");
+    auto c = check("fn f(final grid: list[list[int]]) -> void:\n    for row in grid:\n        row.append(1)\n");
     EXPECT_ERROR(c, "`row` refers to a final value, so it can't be appended to");
 }
 
@@ -561,10 +561,14 @@ TEST(TypeCheckerTest, StaticMembers) {
     EXPECT_EQ(c->errors().size(), 1u) << c->all();
 }
 
-TEST(TypeCheckerTest, ListMethodSyntaxHint) {
-    auto c = body("    xs = [1]\n    xs.append(2)\n");
-    EXPECT_ERROR(c, "`list[int]` has no member `append`");
-    EXPECT_TRUE(contains(c->helps(), "`append` is a function: write `append(xs, x)`"));
+TEST(TypeCheckerTest, ListMethods) {
+    auto c = body("    xs = [1]\n    xs.append(2)\n    n = xs.pop() + xs.pop(0)\n    print(xs.len, n)\n");
+    EXPECT_ERROR(c, "`list[int]` has no member `len`");
+    EXPECT_TRUE(contains(c->helps(), "`len` is a function, as in Python: write `len(xs)`"));
+    EXPECT_TRUE(contains(c->dump(), "n: int"));
+    EXPECT_EQ(c->errors().size(), 1u) << c->all();
+    auto v = body("    xs = [1]\n    v = xs{:}\n    v.append(2)\n");
+    EXPECT_ERROR(v, "a view can't append: it has a fixed size");
 }
 
 TEST(TypeCheckerTest, TypeUsedAsValue) {
