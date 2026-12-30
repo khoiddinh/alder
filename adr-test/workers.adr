@@ -4,5 +4,19 @@ interface Worker:
 class Job{Worker}:
     fn __init__(self, n: int) -> void:
         self.n = n
+
+    fn work(self) -> void:
+        count = 0
+        for i in range(n):
+            count += i
+
+const job_size = 1000
+
+@perftime
+fn main() -> void:
+    num_threads = 10
+    with threads:
+        for (i: int) in range(num_threads):
+            spawn Job(1000).work()
     
-    fn work(self)
+        
