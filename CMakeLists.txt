@@ -38,10 +38,12 @@ add_library(alder_core STATIC
   src/sema/Type.cpp
   src/sema/TypeChecker.cpp
   src/sema/TypeCheckerExpr.cpp
+  src/sema/TypeCheckerMaps.cpp
   src/sema/TypeDumper.cpp
   src/codegen/IRGen.cpp
   src/codegen/IRGenExpr.cpp
   src/codegen/IRGenHeap.cpp
+  src/codegen/IRGenMaps.cpp
   src/codegen/IRGenFormat.cpp
   src/codegen/IRGenRefCount.cpp
   src/codegen/Backend.cpp
@@ -58,7 +60,7 @@ endif()
 target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 # ---- Runtime library (linked into every compiled Alder program) ----
-add_library(alder_rt STATIC runtime/core.c)
+add_library(alder_rt STATIC runtime/core.c runtime/map.c)
 set_target_properties(alder_rt PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
 
@@ -92,6 +94,15 @@ add_executable(alder_unit_tests
 target_link_libraries(alder_unit_tests PRIVATE alder_core GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(alder_unit_tests)
+
+# ---- Runtime tests (C) ----
+# The map runtime's hash table and B-tree against a reference, checking the B-tree's invariants.
+add_executable(map_stress tests/runtime/map_stress.c)
+set_target_properties(map_stress PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(map_stress PRIVATE runtime)
+target_compile_options(map_stress PRIVATE -O1 -Wall -Wextra)
+target_link_libraries(map_stress PRIVATE alder_rt)
+add_test(NAME runtime-map-stress COMMAND map_stress)
 
 # ---- Golden tests (lit + FileCheck) ----
 find_program(LIT_EXECUTABLE NAMES lit llvm-lit)

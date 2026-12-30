@@ -1,0 +1,60 @@
+# Sets: literals, `add`/`remove`/`discard`, `in`, set operations, loops, nesting, printing and
+# `==`. Run as written (hash tables) and with `{unordered}` turned into `{ordered}` (B-trees);
+# elements go in in ascending order, so both print the same.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+# RUN: sed 's/{unordered}/{ordered}/g' %s > %t.ordered.adr
+# RUN: %alderc --rc-stats %t.ordered.adr -o %t.ordered
+# RUN: %t.ordered 2>&1 | %FileCheck %s
+
+fn evens(n: int) -> set{unordered}[int]:
+    s = set{unordered}[int]()
+    for i in range(0, n, 2):
+        s.add(i)
+    return s
+
+fn main() -> void:
+    seen: set{unordered}[int] = {1, 2, 3}
+    seen.add(9)
+    seen.add(2)
+    seen.discard(1)
+    seen.discard(100)
+    seen.remove(3)
+    print(seen, len(seen), 2 in seen, 3 not in seen)
+    # CHECK: {2, 9} 2 true true
+    a: set{unordered}[int] = {1, 2, 3, 4}
+    b: set{unordered}[int] = {3, 4, 5}
+    print(a.union(b), a.intersection(b), a.difference(b), a.union(b) == {1, 2, 3, 4, 5})
+    # CHECK-NEXT: {1, 2, 3, 4, 5} {3, 4} {1, 2} true
+    names: set{unordered}[string] = {"ann", "bob", "ann"}
+    for n in names:
+        print(n)
+    # CHECK-NEXT: ann
+    # CHECK-NEXT: bob
+    e = set{unordered}[string]()
+    print(e, len(e), e == names, str(names))
+    # CHECK-NEXT: set() 0 false {'ann', 'bob'}
+
+    # Growth and removal.
+    big = evens(40000)
+    for i in range(0, 40000, 4):
+        big.remove(i)
+    total = 0
+    for x in big:
+        total += x
+    print(len(big), total, 6 in big, 8 in big)
+    # CHECK-NEXT: 10000 200000000 true false
+
+    # Sets in lists and maps; copies are deep.
+    rows: list[set{unordered}[int]] = [{1}, {2, 3}]
+    rows[0].add(5)
+    copied = copy(rows)
+    copied[1].add(4)
+    print(rows, copied, rows[0] == {5, 1})
+    # CHECK-NEXT: [{1, 5}, {2, 3}] [{1, 5}, {2, 3, 4}] true
+    tags: map{unordered}[string, set{unordered}[string]] = {"a": {"x"}}
+    tags["a"].add("y")
+    print(tags, "y" in tags["a"])
+    # CHECK-NEXT: {'a': {'x', 'y'}} true
+    # CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

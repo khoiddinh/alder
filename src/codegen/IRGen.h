@@ -43,8 +43,8 @@ struct IRGenOptions {
 ///
 /// The code is split by topic: IRGen.cpp (support check, declarations, statements),
 /// IRGenExpr.cpp (scalar expressions and calls), IRGenHeap.cpp (strings, lists, views, loops
-/// over them), IRGenFormat.cpp (`print`, `str`, equality of lists), IRGenRefCount.cpp
-/// (ownership, cleanup and copying).
+/// over them), IRGenMaps.cpp (maps and sets), IRGenFormat.cpp (`print`, `str`, equality of
+/// lists), IRGenRefCount.cpp (ownership, cleanup and copying).
 class IRGen {
 public:
     using Options = IRGenOptions;
@@ -157,6 +157,26 @@ private:
         TakeOrCopy,
         Freeze,
         RcStats,
+        StrContains,
+        MapNew,
+        MapGet,
+        MapFind,
+        MapContains,
+        MapSet,
+        MapDelete,
+        MapPop,
+        MapKeys,
+        MapValues,
+        SetUnion,
+        SetIntersection,
+        SetDifference,
+        MapFirst,
+        MapLast,
+        MapRange,
+        MapIterInit,
+        MapNext,
+        MapEq,
+        BufMap,
     };
 
     // ---- support check (before any IR is made) ----
@@ -222,6 +242,8 @@ private:
     llvm::Value* emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitCompareChain(CompareChainExpr* chain);
     llvm::Value* emitDivide(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
+    /// `%` as in Python: the result has the divisor's sign.
+    llvm::Value* emitRemainder(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitShift(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitCall(CallExpr* call);
     llvm::Value* emitUserCall(CallExpr* call, FuncDecl* fn);
@@ -231,7 +253,11 @@ private:
 
     // ---- strings, lists and views (IRGenHeap.cpp) ----
     llvm::Constant* stringLiteral(const std::string& text);
-    llvm::Constant* typeInfo(const Type* listType);
+    /// The type info of a list, map or set type.
+    llvm::Constant* typeInfo(const Type* type);
+    /// The type info a container records for elements (or values) of this type: null unless
+    /// they're counted.
+    llvm::Constant* elementTypeInfo(const Type* elem);
     /// The type info of a view stored in a list: it tells the runtime the element holds a list.
     llvm::Constant* viewTypeInfo(const Type* viewType);
     llvm::Value* emitListLiteral(ListLiteralExpr* list);
@@ -257,6 +283,25 @@ private:
     /// Replace what `address` holds with `value` (owned): store it, then release the old value
     /// (in that order, so `a = a` is safe).
     void storeValue(llvm::Value* value, llvm::Value* address, const Type* type);
+
+    // ---- maps and sets (IRGenMaps.cpp) ----
+    llvm::Value* emitMapLiteral(MapLiteralExpr* map);
+    llvm::Value* emitSetLiteral(SetLiteralExpr* set);
+    /// A stack slot holding `value`, for passing a key or value to the runtime by address.
+    llvm::Value* spill(llvm::Value* value, const char* name);
+    /// `m[k]`: the value, with a count of its own.
+    llvm::Value* emitMapIndex(IndexExpr* index);
+    /// `m[k] = v` and `m[k] op= v`, inside the statement's full expression.
+    void emitMapAssign(AssignStmt* assign, IndexExpr* target);
+    llvm::Value* emitMapMethod(CallExpr* call, MemberExpr* member);
+    /// `x in c` for maps, sets, lists, views and strings.
+    llvm::Value* emitMembership(llvm::Value* item, llvm::Value* container, const Type* containerType, SourceSpan at);
+    llvm::Function* containsFunction(const Type* elem);
+    /// `for k in m`, `for x in s` and `for k, v in m.items()`.
+    void emitMapLoop(ForStmt* stmt, Expr* source, bool items);
+    /// Helpers the runtime calls for each value when printing or comparing maps.
+    llvm::Function* valueFormatFunction(const Type* type);
+    llvm::Function* valueEqualsFunction(const Type* type);
 
     // ---- formatting and equality (IRGenFormat.cpp) ----
     llvm::Value* emitPrint(CallExpr* call);
@@ -346,6 +391,8 @@ private:
     llvm::StructType* bufTy_ = nullptr;
     llvm::StructType* locTy_ = nullptr;
     llvm::StructType* typeInfoTy_ = nullptr;
+    llvm::StructType* mapTy_ = nullptr;     // only the fields generated code reads (`len`)
+    llvm::StructType* mapIterTy_ = nullptr; // AlderMapIter
 
     std::unordered_map<const FuncDecl*, llvm::Function*> functions_;
     std::unordered_map<const Symbol*, llvm::Value*> slots_; // variables' storage addresses
@@ -355,6 +402,7 @@ private:
     std::unordered_map<const Type*, llvm::Constant*> typeInfos_;
     std::unordered_map<const Type*, llvm::Function*> formatFunctions_;
     std::unordered_map<const Type*, llvm::Function*> equalsFunctions_;
+    std::unordered_map<const Type*, llvm::Function*> containsFunctions_;
     llvm::Function* globalInit_ = nullptr;
     std::unordered_set<std::string> reportedUnsupported_;
     llvm::Function* retainFn_ = nullptr;

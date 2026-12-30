@@ -27,7 +27,7 @@ std::string quoted(const Type* t) { return "`" + t->str() + "`"; }
 
 bool isComparison(BinaryOp op) {
     return op == BinaryOp::Eq || op == BinaryOp::Ne || op == BinaryOp::Lt || op == BinaryOp::Le || op == BinaryOp::Gt ||
-           op == BinaryOp::Ge;
+           op == BinaryOp::Ge || op == BinaryOp::In || op == BinaryOp::NotIn;
 }
 
 const char* opSpelling(BinaryOp op) {
@@ -36,12 +36,15 @@ const char* opSpelling(BinaryOp op) {
     case BinaryOp::Sub: return "-";
     case BinaryOp::Mul: return "*";
     case BinaryOp::Div: return "/";
+    case BinaryOp::Mod: return "%";
     case BinaryOp::Eq: return "==";
     case BinaryOp::Ne: return "!=";
     case BinaryOp::Lt: return "<";
     case BinaryOp::Le: return "<=";
     case BinaryOp::Gt: return ">";
     case BinaryOp::Ge: return ">=";
+    case BinaryOp::In: return "in";
+    case BinaryOp::NotIn: return "not in";
     case BinaryOp::And: return "and";
     case BinaryOp::Or: return "or";
     case BinaryOp::Shl: return "<<";
@@ -57,6 +60,7 @@ const char* dunderName(BinaryOp op) {
     case BinaryOp::Sub: return "__sub__";
     case BinaryOp::Mul: return "__mul__";
     case BinaryOp::Div: return "__div__";
+    case BinaryOp::Mod: return "__mod__";
     case BinaryOp::Eq:
     case BinaryOp::Ne: return "__eq__";
     case BinaryOp::Lt: return "__lt__";
@@ -65,6 +69,14 @@ const char* dunderName(BinaryOp op) {
     case BinaryOp::Ge: return "__ge__";
     default: return nullptr;
     }
+}
+
+/// Python's `%` on floats: the result has the divisor's sign.
+double pythonFmod(double a, double b) {
+    double r = std::fmod(a, b);
+    if (r != 0 && (r < 0) != (b < 0)) r += b;
+    if (r == 0) r = std::copysign(0.0, b);
+    return r;
 }
 
 std::string int128Str(__int128 v) {
@@ -358,6 +370,20 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
             out.kind = K::Float;
             return out;
         };
+        if (bin->op == BinaryOp::In || bin->op == BinaryOp::NotIn) {
+            bool found = false;
+            if (a->kind == K::String && b->kind == K::String)
+                found = b->s.find(a->s) != std::string::npos;
+            else if (b->kind == K::List)
+                for (const ConstValue& item : b->items)
+                    found = found || (item.kind == a->kind && item.i == a->i && item.f == a->f && item.b == a->b &&
+                                      item.s == a->s);
+            else
+                return std::nullopt;
+            out.kind = K::Bool;
+            out.b = found == (bin->op == BinaryOp::In);
+            return out;
+        }
         if (a->kind == K::Int && b->kind == K::Float) a = asFloat(*a);
         if (a->kind == K::Float && b->kind == K::Int) b = asFloat(*b);
         if (a->kind != b->kind) return std::nullopt;
@@ -403,6 +429,10 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
             case BinaryOp::Sub: out.f = a->f - b->f; return out;
             case BinaryOp::Mul: out.f = a->f * b->f; return out;
             case BinaryOp::Div: out.f = a->f / b->f; return out;
+            case BinaryOp::Mod:
+                if (b->f == 0) return fail("modulo by zero in a constant");
+                out.f = pythonFmod(a->f, b->f);
+                return out;
             default: return std::nullopt;
             }
         }
@@ -419,6 +449,11 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
             case BinaryOp::Div:
                 if (b->i == 0) return fail("division by zero in a constant");
                 out.i = a->i / b->i; // truncates toward zero, like the runtime
+                break;
+            case BinaryOp::Mod:
+                if (b->i == 0) return fail("modulo by zero in a constant");
+                out.i = a->i % b->i;
+                if (out.i != 0 && (out.i < 0) != (b->i < 0)) out.i += b->i; // the divisor's sign, like Python
                 break;
             case BinaryOp::Shl:
                 if (b->i < 0 || b->i >= 64) return fail("shift amount must be between 0 and 63");
@@ -459,6 +494,8 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
         }
         return out;
     }
+    if (isa<MapLiteralExpr>(expr) || isa<SetLiteralExpr>(expr))
+        return fail("constant maps and sets aren't supported; use `final` for a map or set that never changes");
     if (isa<CallExpr>(expr))
         return fail("calling functions in a constant is planned (§16); use literals, operators and other constants");
     return fail("this can't be computed at compile time; constants can use literals, operators and other constants");
@@ -489,6 +526,10 @@ const Type* TypeChecker::synth(Expr* expr) {
 const Type* TypeChecker::checkExpr(Expr* expr, const Type* expected, const std::string& context) {
     if (!expr) return types_.errorType();
     if (expected->isError()) {
+        // An empty literal has nothing more to say once its declared type is wrong.
+        auto* map = dyn_cast<MapLiteralExpr>(expr);
+        auto* list = dyn_cast<ListLiteralExpr>(expr);
+        if ((map && map->keys.empty()) || (list && list->elements.empty())) return expr->type = expected;
         synth(expr);
         return expected;
     }
@@ -515,6 +556,14 @@ const Type* TypeChecker::checkExpr(Expr* expr, const Type* expected, const std::
             reportMismatch(expr, types_.list(types_.intType()), expected, context);
             return expr->type;
         }
+    }
+    if (auto* map = dyn_cast<MapLiteralExpr>(expr); map && target->is(TypeKind::Map))
+        return expr->type = synthMapLiteral(map, target);
+    if (auto* set = dyn_cast<SetLiteralExpr>(expr); set && target->is(TypeKind::Set))
+        return expr->type = synthSetLiteral(set, target);
+    if (auto* map = dyn_cast<MapLiteralExpr>(expr); map && map->keys.empty() && target->is(TypeKind::Set)) {
+        diags_.error(expr->span, "`{}` is an empty map; write an empty set as `set[" + target->elem->str() + "]()`");
+        return expr->type = types_.errorType();
     }
     if (isAdaptableLiteral(expr) && !isa<ListLiteralExpr>(expr) && target->isNumeric()) {
         if (literalFits(expr, target)) {
@@ -552,6 +601,8 @@ const Type* TypeChecker::synthInner(Expr* expr) {
     case NodeKind::StringLiteral: return types_.stringType();
     case NodeKind::BoolLiteral: return types_.boolType();
     case NodeKind::NoneLiteral: return types_.noneType();
+    case NodeKind::MapLiteral: return synthMapLiteral(cast<MapLiteralExpr>(expr), nullptr);
+    case NodeKind::SetLiteral: return synthSetLiteral(cast<SetLiteralExpr>(expr), nullptr);
     case NodeKind::ListLiteral: {
         auto* list = cast<ListLiteralExpr>(expr);
         if (list->elements.empty()) {
@@ -780,6 +831,16 @@ const Type* TypeChecker::synthIndex(IndexExpr* index) {
             return get->ret;
         }
     }
+    if (base->is(TypeKind::Map)) {
+        checkExpr(i, base->key, "the key");
+        return base->elem;
+    }
+    if (base->is(TypeKind::Set)) {
+        synth(i);
+        diags_.error(index->span, "a set has no positions to index")
+            .help("check membership with `x in s`, or loop over it with `for x in s:`");
+        return types_.errorType();
+    }
     const Type* elem = nullptr;
     if (base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::Ptr))
         elem = base->elem;
@@ -880,10 +941,17 @@ std::pair<const Type*, const Type*> TypeChecker::synthOperands(Expr* lhs, Expr* 
         if (isFloatLit(lhs) || isFloatLit(rhs))
             return {checkExpr(lhs, types_.floatType()), checkExpr(rhs, types_.floatType())};
     }
-    // `x == none` and `xs == []` take their type from the other side.
-    if (isa<NoneLiteralExpr>(rhs) || isa<ListLiteralExpr>(rhs)) {
+    // `x == none`, `xs == []` and `m == {}` take their type from the other side.
+    auto takesType = [](Expr* e) {
+        return isa<NoneLiteralExpr>(e) || isa<ListLiteralExpr>(e) || isa<MapLiteralExpr>(e) || isa<SetLiteralExpr>(e);
+    };
+    if (takesType(rhs)) {
         const Type* lt = synth(lhs);
         return {lt, lt->isError() ? synth(rhs) : checkExpr(rhs, lt)};
+    }
+    if ((isa<MapLiteralExpr>(lhs) || isa<SetLiteralExpr>(lhs)) && !takesType(rhs)) {
+        const Type* rt = synth(rhs);
+        return {rt->isError() ? synth(lhs) : checkExpr(lhs, rt), rt};
     }
     return {synth(lhs), synth(rhs)};
 }
@@ -891,6 +959,10 @@ std::pair<const Type*, const Type*> TypeChecker::synthOperands(Expr* lhs, Expr* 
 const Type* TypeChecker::comparisonResult(Expr* lhs, const Type* lt, BinaryOp op, Expr* rhs, const Type* rt,
                                           SourceSpan span) {
     const Type* boolT = types_.boolType();
+    if (op == BinaryOp::In || op == BinaryOp::NotIn) {
+        checkMembership(lhs, lt, rhs, rt, span);
+        return boolT;
+    }
     if (lt->isError() || rt->isError()) return boolT;
     bool equality = op == BinaryOp::Eq || op == BinaryOp::Ne;
     std::string sym = opSpelling(op);
@@ -909,7 +981,8 @@ const Type* TypeChecker::comparisonResult(Expr* lhs, const Type* lt, BinaryOp op
     }
     if (lt == rt) {
         if (lt->isNumeric() || lt->is(TypeKind::String)) return boolT;
-        if (equality && (lt->is(TypeKind::Bool) || lt->isStruct() || lt->is(TypeKind::List) || lt->is(TypeKind::View)))
+        if (equality && (lt->is(TypeKind::Bool) || lt->isStruct() || lt->is(TypeKind::List) || lt->is(TypeKind::View) ||
+                         lt->isMapOrSet()))
             return boolT;
         if (lt->isStruct())
             if (dunder(lt, dunderName(op))) return boolT;
@@ -922,6 +995,9 @@ const Type* TypeChecker::comparisonResult(Expr* lhs, const Type* lt, BinaryOp op
     if ((lt->is(TypeKind::List) && rt->is(TypeKind::View)) || (lt->is(TypeKind::View) && rt->is(TypeKind::List))) {
         if (equality && lt->elem == rt->elem) return boolT;
     }
+    // An ordered and an unordered map (or set) compare by contents too.
+    if (equality && lt->kind == rt->kind && lt->isMapOrSet() && lt->key == rt->key && lt->elem == rt->elem)
+        return boolT;
     auto d = diags_.error(span, "can't compare " + quoted(lt) + " with " + quoted(rt));
     if (lt->isNumeric() && rt->isNumeric())
         d.help("there are no implicit number conversions; convert one side, like `" + lt->str() + "(...)`");
@@ -938,6 +1014,10 @@ const Type* TypeChecker::synthBinary(BinaryExpr* bin) {
                 diags_.error(side->span, "`" + sym + "` needs `bool` values, but this is " + quoted(t))
                     .help("there's no implicit truthiness; compare explicitly, like `x != 0`");
         }
+        return types_.boolType();
+    }
+    if (bin->op == BinaryOp::In || bin->op == BinaryOp::NotIn) {
+        checkMembership(bin->lhs, nullptr, bin->rhs, synth(bin->rhs), bin->span);
         return types_.boolType();
     }
     auto [lt, rt] = synthOperands(bin->lhs, bin->rhs);
@@ -988,6 +1068,14 @@ const Type* TypeChecker::synthCompareChain(CompareChainExpr* chain) {
         Expr* r = chain->operands[k + 1];
         const Type* lt;
         const Type* rt;
+        if (chain->ops[k] == BinaryOp::In || chain->ops[k] == BinaryOp::NotIn) {
+            rt = synth(r);
+            SourceSpan span{l->span.file, l->span.begin, r->span.end};
+            checkMembership(l, ts[k], r, rt, span);
+            ts[k] = l->type ? l->type : types_.errorType();
+            ts[k + 1] = rt;
+            continue;
+        }
         if (ts[k]) {
             lt = ts[k];
             bool ra = isAdaptableLiteral(r) && !isa<ListLiteralExpr>(r) && !isa<NoneLiteralExpr>(r);
@@ -1297,6 +1385,7 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
     if ((base->is(TypeKind::List) || base->is(TypeKind::View)) &&
         (callee->member == "append" || callee->member == "pop"))
         return synthListMethod(call, callee, base);
+    if (base->isMapOrSet()) return synthMapMethod(call, callee, base);
     if (base->is(TypeKind::Thread) && callee->member == "join") {
         noArgs("join");
         return base->elem;
@@ -1397,79 +1486,32 @@ const Type* TypeChecker::synthListMethod(CallExpr* call, MemberExpr* callee, con
 }
 
 const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* callee) {
-    auto* name = dyn_cast<NameExpr>(callee->base);
+    Expr* calleeBase = callee->base;
+    if (auto* sized = dyn_cast<SizedExpr>(calleeBase); sized && !sized->modifier.empty()) calleeBase = sized->base;
+    auto* name = dyn_cast<NameExpr>(calleeBase);
     Symbol* sym = name ? name->symbol : nullptr;
-    auto argsAsTypes = [&]() -> std::vector<const Type*> {
-        // Type arguments arrive as expressions (`list[int]`); resolve the simple forms here.
+    auto argsAsTypes = [&]() {
+        // Type arguments arrive as expressions (`list[int]`).
         std::vector<const Type*> out;
-        for (Expr* e : callee->indices) {
-            const Type* t = types_.errorType();
-            if (auto* n = dyn_cast<NameExpr>(e); n && n->symbol && n->symbol->isType()) {
-                if (n->symbol->kind == SymbolKind::BuiltinType) {
-                    const std::string& s = n->symbol->name;
-                    if (s == "int")
-                        t = types_.intType();
-                    else if (s == "uint")
-                        t = types_.intN(64, false);
-                    else if (s == "float")
-                        t = types_.floatType();
-                    else if (s == "bool")
-                        t = types_.boolType();
-                    else if (s == "string")
-                        t = types_.stringType();
-                    else
-                        diags_.error(e->span, quoted(s) + " needs a type argument here");
-                } else {
-                    t = typeOfSymbol(n->symbol);
-                }
-            } else if (auto* inner = dyn_cast<IndexExpr>(e); inner && isa<NameExpr>(inner->base)) {
-                auto* n2 = cast<NameExpr>(inner->base);
-                if (n2->symbol && n2->symbol->kind == SymbolKind::BuiltinType && inner->indices.size() == 1) {
-                    // One level of nesting: list[list[int]](), etc.
-                    const Type* elem = nullptr;
-                    if (auto* en = dyn_cast<NameExpr>(inner->indices[0]); en && en->symbol) {
-                        const std::string& s = en->symbol->name;
-                        if (s == "int")
-                            elem = types_.intType();
-                        else if (s == "float")
-                            elem = types_.floatType();
-                        else if (s == "bool")
-                            elem = types_.boolType();
-                        else if (s == "string")
-                            elem = types_.stringType();
-                        else if (en->symbol->isType() && en->symbol->kind != SymbolKind::BuiltinType)
-                            elem = typeOfSymbol(en->symbol);
-                    }
-                    if (elem) {
-                        const std::string& s = n2->symbol->name;
-                        if (s == "list")
-                            t = types_.list(elem);
-                        else if (s == "view")
-                            t = types_.view(elem);
-                    }
-                }
-                if (t->isError()) diags_.error(e->span, "write this type as a variable annotation instead");
-            } else if (auto* sized = dyn_cast<SizedExpr>(e)) {
-                auto* n = dyn_cast<NameExpr>(sized->base);
-                std::optional<ConstValue> v = evalConst(sized->size, true);
-                if (n && v && v->kind == ConstValue::Kind::Int) {
-                    unsigned bits = static_cast<unsigned>(v->i);
-                    if (n->name == "float" && (bits == 32 || bits == 64))
-                        t = types_.floatN(bits);
-                    else if ((n->name == "int" || n->name == "uint") &&
-                             (bits == 8 || bits == 16 || bits == 32 || bits == 64))
-                        t = types_.intN(bits, n->name == "int");
-                }
-                if (t->isError()) diags_.error(e->span, "not a valid sized type");
-            } else {
-                diags_.error(e->span, "expected a type here");
-            }
-            e->type = t;
-            out.push_back(t);
-        }
+        for (Expr* e : callee->indices) out.push_back(typeFromExpr(e));
         return out;
     };
 
+    if (sym && sym->kind == SymbolKind::BuiltinType && (sym->name == "map" || sym->name == "set")) {
+        // `map[K, V]()` and `set{ordered}[T]()`: empty.
+        const Type* t = typeFromExpr(callee);
+        for (CallArg& a : call->args) synth(a.value);
+        if (!call->args.empty())
+            diags_.error(call->span, "`" + std::string(sources_.text(callee->span)) + "()` takes no arguments")
+                .help(sym->name == "map" ? "write the entries as a map literal: `{k: v, ...}`"
+                                         : "write the elements as a set literal: `{a, b, c}`");
+        return t;
+    }
+    if (auto* sized = dyn_cast<SizedExpr>(callee->base); sized && !sized->modifier.empty()) {
+        for (CallArg& a : call->args) synth(a.value);
+        diags_.error(sized->span, "only `map` and `set` take `{" + sized->modifier + "}`");
+        return types_.errorType();
+    }
     if (sym && sym->kind == SymbolKind::BuiltinType && (sym->name == "list" || sym->name == "channel")) {
         std::vector<const Type*> args = argsAsTypes();
         if (args.size() != 1) {
@@ -1557,7 +1599,8 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     if (n == "len") {
         if (!arity(1, 1)) return types_.intType();
         const Type* t = synth(value(0));
-        if (t->isError() || t->is(TypeKind::List) || t->is(TypeKind::View) || t->is(TypeKind::String))
+        if (t->isError() || t->is(TypeKind::List) || t->is(TypeKind::View) || t->is(TypeKind::String) ||
+            t->isMapOrSet())
             return types_.intType();
         if (t->is(TypeKind::Class)) {
             if (const Signature* d = dunder(t, "__len__")) {

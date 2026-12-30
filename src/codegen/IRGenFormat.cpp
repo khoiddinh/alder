@@ -60,6 +60,13 @@ void IRGen::emitFormat(llvm::Value* buf, llvm::Value* value, const Type* type, b
         builder_.CreateCall(formatFunction(type), {buf, seq.data, seq.len, loc});
         return;
     }
+    case TypeKind::Map:
+    case TypeKind::Set: {
+        llvm::Value* formatValue = type->is(TypeKind::Map) ? static_cast<llvm::Value*>(valueFormatFunction(type->elem))
+                                                           : llvm::ConstantPointerNull::get(builder_.getPtrTy());
+        builder_.CreateCall(runtime(Runtime::BufMap), {buf, value, formatValue, loc});
+        return;
+    }
     default: llvm_unreachable("type rejected by checkSupported");
     }
 }
@@ -120,6 +127,13 @@ llvm::Value* IRGen::emitEquals(llvm::Value* lhs, llvm::Value* rhs, const Type* t
         Sequence a = sequence(lhs, type, loc);
         Sequence b = sequence(rhs, type, loc);
         return builder_.CreateCall(equalsFunction(type), {a.data, a.len, b.data, b.len, loc}, "eq");
+    }
+    case TypeKind::Map:
+    case TypeKind::Set: {
+        llvm::Value* valueEq = type->is(TypeKind::Map) ? static_cast<llvm::Value*>(valueEqualsFunction(type->elem))
+                                                       : llvm::ConstantPointerNull::get(builder_.getPtrTy());
+        llvm::Value* eq = builder_.CreateCall(runtime(Runtime::MapEq), {lhs, rhs, valueEq, loc});
+        return builder_.CreateICmpNE(eq, builder_.getInt8(0), "eq");
     }
     default: llvm_unreachable("type rejected by checkSupported");
     }

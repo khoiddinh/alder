@@ -57,6 +57,7 @@ std::string ASTPrinter::printType(const TypeExpr* type) {
     if (auto* opt = dyn_cast<OptionalTypeExpr>(type)) return printType(opt->inner) + "?";
     auto* named = cast<NamedTypeExpr>(type);
     std::string out = named->name;
+    if (!named->modifier.empty()) out += "{" + named->modifier + "}";
     if (!named->args.empty())
         out += "[" + join(named->args, ", ", [&](const TypeExpr* t) { return printType(t); }) + "]";
     if (named->size) out += "{" + printExpr(named->size) + "}";
@@ -79,6 +80,19 @@ std::string ASTPrinter::printExpr(const Expr* expr) {
         auto* list = cast<ListLiteralExpr>(expr);
         std::string out = "(list";
         for (const Expr* e : list->elements) out += " " + printExpr(e);
+        return out + ")";
+    }
+    case NodeKind::MapLiteral: {
+        auto* map = cast<MapLiteralExpr>(expr);
+        std::string out = "(map";
+        for (size_t i = 0; i < map->keys.size(); ++i)
+            out += " (" + printExpr(map->keys[i]) + " " + printExpr(map->values[i]) + ")";
+        return out + ")";
+    }
+    case NodeKind::SetLiteral: {
+        auto* set = cast<SetLiteralExpr>(expr);
+        std::string out = "(set";
+        for (const Expr* e : set->elements) out += " " + printExpr(e);
         return out + ")";
     }
     case NodeKind::Unary: {
@@ -116,7 +130,8 @@ std::string ASTPrinter::printExpr(const Expr* expr) {
     }
     case NodeKind::Sized: {
         auto* sized = cast<SizedExpr>(expr);
-        return "(sized " + printExpr(sized->base) + " " + printExpr(sized->size) + ")";
+        return "(sized " + printExpr(sized->base) + " " + (sized->size ? printExpr(sized->size) : sized->modifier) +
+               ")";
     }
     case NodeKind::Member: {
         auto* m = cast<MemberExpr>(expr);

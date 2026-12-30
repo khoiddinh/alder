@@ -41,7 +41,7 @@ Each feature below comes with a short **Design note** explaining why it works th
 
 ## Compiling
 
-*(available now for programs using numbers, bools, strings, lists, views, functions, `ref` parameters, globals and control flow, §6–7; the rest as marked)*
+*(available now for programs using numbers, bools, strings, lists, views, maps, sets, functions, `ref` parameters, globals and control flow, §6–8b; the rest as marked)*
 
 ```
 alderc <source.adr>                 # compile to a binary named after the source file
@@ -180,7 +180,7 @@ Every expression's type comes either from its parts (`a + b` has the type of `a`
 - **Number literals adapt.** `1` is an `int` on its own, but takes the type the context needs: `ratio: float = 1`, `small: int{8} = -5`, `fs: list[float] = [1, 2.5]`. In arithmetic a literal takes the type of the other operand, so `x * 2` works whether `x` is an `int`, a `float` or an `int{32}`. A literal that doesn't fit is an error (`b: int{8} = 200`).
 - **No other implicit conversions.** `n + f` with `n: int` and `f: float` is an error; write `float(n) + f`. The same goes for mixing sizes (`int{32}` with `int`) and for passing an `int` variable to a `float` parameter.
 - **`[]` and `none` need context.** `xs = []` and `x = none` are errors because nothing says what the list holds or what the optional wraps; write `xs: list[int] = []`. As an argument or a return value, the parameter or return type provides the context.
-- **`int / int` truncates** toward zero and stays an `int` (`7 / 2 == 3`). `+` also joins two strings or two lists of the same type; joining a string with anything else needs `str(...)`.
+- **`int / int` truncates** toward zero and stays an `int` (`7 / 2 == 3`). **`%` is Python's**: the result has the divisor's sign, for ints and floats (`-7 % 3 == 2`, `7 % -3 == -2`, `-7.5 % 2.0 == 0.5`), so it always lands in `[0, b)` for a positive `b`. With negative operands that means `(a / b) * b + a % b` isn't always `a`, since `/` truncates while `%` floors. `% 0` panics. `+` also joins two strings or two lists of the same type; joining a string with anything else needs `str(...)`.
 - **Conditions are `bool`.** `if`, `while`, `assert`, `not`, `and` and `or` take only `bool`.
 - **Comparisons:** numbers and strings can be ordered; `==` also works on bools, lists, structs, and class instances (identity, or `__eq__`). Both sides must have the same type. Optionals can't be compared, not even with `none`: use `match`.
 - **Subtypes:** an instance of a class can be used where its base class or one of its interfaces is expected, a `T` where a `T?` is expected, and a `list[T]` where a `view[T]` is expected.
@@ -384,14 +384,14 @@ A `.` after an integer only starts a fraction when a digit follows, so `1.bits` 
 
 | Kind | Operators |
 |---|---|
-| Arithmetic | `+ - * /` (`/` on two ints truncates toward zero) |
+| Arithmetic | `+ - * / %` (`/` on two ints truncates toward zero; `%` takes the divisor's sign, as in Python) |
 | String | `+` concatenates two strings |
 | Comparison | `== != < <= > >=` |
 | Logical | `and or not` (short-circuit) |
-| Membership | `x in c`, `x not in c` for maps (keys), sets, lists and strings (substrings) *(planned, §8b)* |
+| Membership | `x in c`, `x not in c` for maps (keys), sets, lists and strings (substrings) |
 | Shifts | `<<`, `>>` (arithmetic), `>>>` (logical); shifting by a negative amount or by the type's width or more panics |
 | Assignment | `=` (targets: variable, `a[i]`, `obj.field`) |
-| Compound assignment | `+= -= *= /= <<= >>= >>>=` |
+| Compound assignment | `+= -= *= /= %= <<= >>= >>>=` |
 | Member | `obj.field`, `obj.method(...)`, `Class.static_member` |
 
 Classes can define these operators for their own types with [dunder methods](#dunder-methods).
@@ -673,7 +673,7 @@ fn sort(l: view[int]) -> list[int]:
 
 ## Maps and sets
 
-*(planned, §8b)*
+*(available now, §8b; `get(k)` without a default returns an optional, §11)*
 
 ```python
 ages: map[string, int] = {"ann": 31, "bo": 27}   # a hash table
@@ -710,7 +710,7 @@ scores: map{ordered}[string, int] = {"bo": 2, "ann": 9}
 for name in scores:              # ann, bo: always sorted
     print(name)
 print(scores.first(), scores.last())     # smallest and largest key (panic if empty)
-for name in scores.range("a", "b"):      # keys from "a" up to, not including, "b"
+for name in scores.range("a", "b"):      # a new list of the keys from "a" up to, not including, "b"
     print(name)
 ```
 
@@ -719,7 +719,9 @@ for name in scores.range("a", "b"):      # keys from "a" up to, not including, "
 - **Keys** must be hashable for unordered maps and sets (numbers, `bool`, strings, and later structs and tuples made of them), and orderable with `<` for ordered ones (numbers and strings). Lists can't be keys, because a list can change after it has been stored.
 - **Elements are stored inline** and type-specialised, like list elements: a `map[int, float]` holds plain ints and floats, with no boxing.
 - **Changing a map or set while looping over it** panics at the next step of the loop, rather than giving unpredictable results.
-- `==` compares contents. Maps print like Python's dicts and sets like Python's sets (an empty set prints as `set()`).
+- `==` compares contents, also between an ordered and an unordered map of the same key and value types. Maps print like Python's dicts and sets like Python's sets (an empty set prints as `set()`).
+- **Missing keys panic** with the key in the message: `m[k]`, `m.pop(k)` and `s.remove(x)` (Python raises `KeyError`); so do `first()` and `last()` on an empty map or set.
+- `m[k] += v` looks `k` up, evaluates `v`, then stores with a second lookup, as Python does, so `v` may safely change the map.
 - `final` works as for lists: a final map or set is deeply unmodifiable.
 - `m.keys()` and `m.values()` return new lists. `m.items()` can only be used directly in a `for` loop until tuples arrive (§13); then it gives `(K, V)` tuples.
 
@@ -790,7 +792,7 @@ Define these to plug your class into the language:
 | `__str__(self) -> string` | `print(x)`, `str(x)` |
 | `__eq__(self, other: ClassName) -> bool` | `==`, `!=` (default: identity, as in Python) |
 | `__lt__`, `__le__`, `__gt__`, `__ge__` | `<`, `<=`, `>`, `>=` |
-| `__add__`, `__sub__`, `__mul__`, `__div__` | `+`, `-`, `*`, `/` |
+| `__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__` | `+`, `-`, `*`, `/`, `%` |
 | `__getitem__(self, i)`, `__setitem__(self, i, v)` | `x[i]`, `x[i] = v` |
 | `__len__(self) -> int` | `len(x)` |
 | `__copy__(final self) -> ClassName` | `copy(x)` and `copy` parameters (default: deep copy of every field) |
@@ -1057,7 +1059,7 @@ An optional **must be opened with `match`** (OCaml-style). Using `n.value` direc
 
 ## Errors
 
-*(panics from `panic`, `assert`, division by zero, bad shifts and a zero `range` step, out-of-range indexes and `pop` on an empty list available now, §6–7; integer overflow §17; stack traces §24; errors §12)*
+*(panics from `panic`, `assert`, division and modulo by zero, bad shifts and a zero `range` step, out-of-range indexes, `pop` on an empty list, missing map keys and changing a map during a loop available now, §6–8b; integer overflow §17; stack traces §24; errors §12)*
 
 Alder separates two kinds of errors:
 

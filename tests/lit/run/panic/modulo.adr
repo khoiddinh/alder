@@ -1,0 +1,16 @@
+# `%` by zero panics, for integers and floats alike (Python raises ZeroDivisionError).
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn rem(a: float, b: float) -> float:
+    return a % b
+
+fn main() -> void:
+    print(rem(7.0, 2.0))
+    print(rem(1.0, 0.0))
+
+# CHECK:      1.0
+# CHECK-NEXT: panic: modulo by zero
+# CHECK-NEXT:   at rem ({{.*}}modulo.adr:7)
+# CHECK-NEXT: exit code: 101

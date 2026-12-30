@@ -3,7 +3,7 @@
 // Until the standard library is written in Alder (§19), this holds what generated code calls
 // directly: heap objects (strings and lists), formatting for `print` and `str()`, `input`, and
 // panics, and reference counting.
-#include "alder_rt.h"
+#include "internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -23,27 +23,34 @@ typedef struct AlderThreadState {
 
 static _Thread_local AlderThreadState alder_thread;
 
-static _Noreturn void out_of_memory(void) {
+_Noreturn void rt_out_of_memory(void) {
     fflush(stdout);
     fputs("panic: out of memory\n", stderr);
     exit(101);
 }
 
-static void* checked_malloc(size_t size) {
+void* rt_malloc(size_t size) {
     void* p = malloc(size ? size : 1);
-    if (!p) out_of_memory();
+    if (!p) rt_out_of_memory();
     return p;
 }
 
-static void* checked_realloc(void* old, size_t size) {
+void* rt_calloc(size_t count, size_t size) {
+    void* p = calloc(count ? count : 1, size ? size : 1);
+    if (!p) rt_out_of_memory();
+    return p;
+}
+
+void* rt_realloc(void* old, size_t size) {
     void* p = realloc(old, size ? size : 1);
-    if (!p) out_of_memory();
+    if (!p) rt_out_of_memory();
     return p;
 }
 
-/// A new object of `size` bytes (header included) with a count of 1.
-static void* alder_alloc(const AlderTypeInfo* type, size_t size) {
-    AlderObject* obj = checked_malloc(size);
+void rt_count_free(void) { ++alder_thread.frees; }
+
+void* rt_alloc_object(const AlderTypeInfo* type, size_t size) {
+    AlderObject* obj = rt_malloc(size);
     obj->rc = 1;
     obj->gc_prev = NULL;
     obj->gc_next = NULL;
@@ -68,8 +75,6 @@ void alder_rc_stats(void) {
 // Reference counting
 // ============================================================================
 
-enum { SLOW_FLAGS = ALDER_OBJ_SHARED | ALDER_OBJ_IMMORTAL };
-
 void alder_retain_slow(AlderObject* obj) {
     if (obj->flags & ALDER_OBJ_IMMORTAL) return;
     __atomic_fetch_add(&obj->rc, 1, __ATOMIC_RELAXED); // SHARED
@@ -80,20 +85,12 @@ void alder_release_slow(AlderObject* obj) {
     if (__atomic_fetch_sub(&obj->rc, 1, __ATOMIC_ACQ_REL) == 1) alder_free(obj); // SHARED
 }
 
-static inline void retain(AlderObject* obj) {
-    if (obj->flags & SLOW_FLAGS)
-        alder_retain_slow(obj);
-    else
-        ++obj->rc;
-}
-
-static inline void release(AlderObject* obj) {
-    if (!obj) return;
-    if (obj->flags & SLOW_FLAGS)
-        alder_release_slow(obj);
-    else if (--obj->rc == 0)
-        alder_free(obj);
-}
+#define retain rt_retain
+#define release rt_release
+#define checked_malloc rt_malloc
+#define checked_realloc rt_realloc
+#define out_of_memory rt_out_of_memory
+#define alder_alloc rt_alloc_object
 
 /// The object a list element refers to, for lists whose elements hold references.
 static inline AlderObject* element_object(const AlderList* list, int64_t i) {
@@ -109,7 +106,9 @@ static void retain_elements(const AlderList* list, int64_t start, int64_t count)
 
 void alder_free(AlderObject* obj) {
     ++alder_thread.frees;
-    if (obj->type->kind == ALDER_KIND_LIST) {
+    if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET) {
+        rt_map_free_contents((AlderMap*)obj);
+    } else if (obj->type->kind == ALDER_KIND_LIST) {
         AlderList* list = (AlderList*)obj;
         if (obj->type->elem)
             for (int64_t i = 0; i < list->len; ++i) release(element_object(list, i));
@@ -121,12 +120,12 @@ void alder_free(AlderObject* obj) {
 // ---- deep copy ----
 
 /// Maps objects already copied to their copies, so shared structure stays shared.
-typedef struct {
+struct CopyMemo {
     AlderObject** keys;
     AlderObject** values;
     size_t cap; // a power of two; 0 until first used
     size_t count;
-} CopyMemo;
+};
 
 static size_t memo_slot(const CopyMemo* memo, const AlderObject* key) {
     size_t h = ((uintptr_t)key >> 4) * 0x9E3779B97F4A7C15ull;
@@ -141,14 +140,14 @@ static AlderObject* memo_get(const CopyMemo* memo, const AlderObject* key) {
     return memo->keys[i] ? memo->values[i] : NULL;
 }
 
-static void memo_put(CopyMemo* memo, AlderObject* key, AlderObject* value) {
+void rt_memo_put(CopyMemo* memo, AlderObject* key, AlderObject* value) {
     if ((memo->count + 1) * 2 > memo->cap) {
         CopyMemo bigger = {NULL, NULL, memo->cap ? memo->cap * 2 : 16, 0};
         bigger.keys = calloc(bigger.cap, sizeof(AlderObject*));
         bigger.values = calloc(bigger.cap, sizeof(AlderObject*));
         if (!bigger.keys || !bigger.values) out_of_memory();
         for (size_t i = 0; i < memo->cap; ++i)
-            if (memo->keys[i]) memo_put(&bigger, memo->keys[i], memo->values[i]);
+            if (memo->keys[i]) rt_memo_put(&bigger, memo->keys[i], memo->values[i]);
         free(memo->keys);
         free(memo->values);
         *memo = bigger;
@@ -161,7 +160,7 @@ static void memo_put(CopyMemo* memo, AlderObject* key, AlderObject* value) {
 
 /// `nested` is set for objects reached through another one: those may be reached twice, so
 /// they go in the memo. (A flat list copied on its own doesn't need it.)
-static AlderObject* deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
+AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
     if (obj->type->kind == ALDER_KIND_STRING) { // immutable: share it
         retain(obj);
         return obj;
@@ -171,19 +170,21 @@ static AlderObject* deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
         retain(seen);
         return seen;
     }
+    if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET)
+        return rt_map_deep_copy((AlderMap*)obj, memo, nested);
     AlderList* list = (AlderList*)obj;
     const AlderTypeInfo* elem = obj->type->elem;
     int64_t size = obj->type->elem_size;
     AlderList* copy = alder_list_new(obj->type, list->len);
     memcpy(copy->data, list->data, (size_t)(list->len * size));
     copy->len = list->len;
-    int has_lists = elem && elem->kind != ALDER_KIND_STRING;
+    int has_lists = rt_holds_modifiable(elem);
     // Remember this copy before copying what it holds, so a list reached twice is copied once.
-    if (nested || has_lists) memo_put(memo, obj, &copy->header);
+    if (nested || has_lists) rt_memo_put(memo, obj, &copy->header);
     if (has_lists) {
         for (int64_t i = 0; i < list->len; ++i) {
             AlderObject** slot = (AlderObject**)((char*)copy->data + i * size);
-            *slot = deep_copy(*slot, memo, 1); // a view's start and length are kept as they are
+            *slot = rt_deep_copy(*slot, memo, 1); // a view's start and length are kept as they are
         }
     } else {
         retain_elements(copy, 0, copy->len);
@@ -193,7 +194,7 @@ static AlderObject* deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
 
 AlderObject* alder_deep_copy(AlderObject* obj) {
     CopyMemo memo = {NULL, NULL, 0, 0};
-    AlderObject* copy = deep_copy(obj, &memo, 0);
+    AlderObject* copy = rt_deep_copy(obj, &memo, 0);
     free(memo.keys);
     free(memo.values);
     return copy;
@@ -201,37 +202,41 @@ AlderObject* alder_deep_copy(AlderObject* obj) {
 
 /// Whether nothing but the caller's one reference can reach `obj` or anything it holds that
 /// could be modified (strings can't be, so they don't count).
-static int deeply_unique(const AlderObject* obj) {
+int rt_deeply_unique(const AlderObject* obj) {
     if (obj->type->kind == ALDER_KIND_STRING) return 1;
-    if (obj->rc != 1 || (obj->flags & (SLOW_FLAGS | ALDER_OBJ_FROZEN))) return 0;
+    if (obj->rc != 1 || (obj->flags & (RT_SLOW_FLAGS | ALDER_OBJ_FROZEN))) return 0;
+    if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET)
+        return rt_map_deeply_unique((const AlderMap*)obj);
     const AlderList* list = (const AlderList*)obj;
-    const AlderTypeInfo* elem = obj->type->elem;
-    if (elem && elem->kind != ALDER_KIND_STRING)
+    if (rt_holds_modifiable(obj->type->elem))
         for (int64_t i = 0; i < list->len; ++i)
-            if (!deeply_unique(element_object(list, i))) return 0;
+            if (!rt_deeply_unique(element_object(list, i))) return 0;
     return 1;
 }
 
 AlderObject* alder_take_or_copy(AlderObject* obj) {
-    if (deeply_unique(obj)) return obj;
+    if (rt_deeply_unique(obj)) return obj;
     AlderObject* copy = alder_deep_copy(obj);
     release(obj);
     return copy;
 }
 
-static void freeze(AlderObject* obj) {
+void rt_freeze(AlderObject* obj) {
     if (obj->type->kind == ALDER_KIND_STRING) return; // already unmodifiable
     obj->flags |= ALDER_OBJ_FROZEN;
+    if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET) {
+        rt_map_freeze((AlderMap*)obj);
+        return;
+    }
     const AlderList* list = (const AlderList*)obj;
-    const AlderTypeInfo* elem = obj->type->elem;
-    if (elem && elem->kind != ALDER_KIND_STRING)
-        for (int64_t i = 0; i < list->len; ++i) freeze(element_object(list, i));
+    if (rt_holds_modifiable(obj->type->elem))
+        for (int64_t i = 0; i < list->len; ++i) rt_freeze(element_object(list, i));
 }
 
 AlderObject* alder_freeze(AlderObject* obj) {
     if (obj->flags & ALDER_OBJ_IMMORTAL) return obj; // a constant: never modified anyway
     obj = alder_take_or_copy(obj);
-    freeze(obj);
+    rt_freeze(obj);
     return obj;
 }
 
@@ -285,7 +290,7 @@ int64_t alder_pow_i64(int64_t base, int64_t exp, const AlderLoc* loc) {
 // Strings
 // ============================================================================
 
-const AlderTypeInfo alder_string_type = {"string", ALDER_KIND_STRING, 0, 0, NULL};
+const AlderTypeInfo alder_string_type = {"string", ALDER_KIND_STRING, 0, 0, NULL, 0, 0};
 
 static int is_continuation(unsigned char c) { return (c & 0xC0) == 0x80; }
 
@@ -330,6 +335,18 @@ int64_t alder_str_cmp(const AlderString* a, const AlderString* b) {
 }
 
 /// The byte offset of code point `index` (0 <= index <= chars).
+int8_t alder_str_contains(const AlderString* needle, const AlderString* haystack) {
+    if (needle->len == 0) return 1;
+    if (needle->len > haystack->len) return 0;
+    const char* end = haystack->data + (haystack->len - needle->len);
+    for (const char* p = haystack->data; p <= end; ++p) {
+        p = memchr(p, needle->data[0], (size_t)(end - p + 1));
+        if (!p) return 0;
+        if (memcmp(p, needle->data, (size_t)needle->len) == 0) return 1;
+    }
+    return 0;
+}
+
 static int64_t byte_offset(const AlderString* s, int64_t index) {
     if (s->len == s->chars) return index; // ASCII
     int64_t seen = -1;
@@ -613,6 +630,9 @@ void alder_buf_print_line(AlderBuf* buf) {
     free(buf->data);
     alder_buf_init(buf);
 }
+
+/// Panic with the buffer's text as the message.
+_Noreturn void rt_panic_buf(AlderBuf* buf, const AlderLoc* loc) { alder_panic(buf->data, buf->len, loc); }
 
 /// The text as a new string, and free the buffer.
 AlderString* alder_buf_to_string(AlderBuf* buf) {

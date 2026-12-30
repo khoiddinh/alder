@@ -1,0 +1,39 @@
+# Adding or removing keys while looping over a map or set panics at the loop's next step (in
+# Python, a RuntimeError). Changing a value is fine. Run for both kinds.
+#
+# RUN: split-file %s %t
+# RUN: %alderc %t/add.adr -o %t/add
+# RUN: %exitcode %t/add 2>&1 | %FileCheck %s --check-prefix=ADD
+# RUN: sed 's/{unordered}/{ordered}/g' %t/add.adr > %t/add-ordered.adr
+# RUN: %alderc %t/add-ordered.adr -o %t/add-ordered
+# RUN: %exitcode %t/add-ordered 2>&1 | %FileCheck %s --check-prefix=ADD
+# RUN: %alderc %t/remove.adr -o %t/remove
+# RUN: %exitcode %t/remove 2>&1 | %FileCheck %s --check-prefix=REMOVE
+# RUN: sed 's/{unordered}/{ordered}/g' %t/remove.adr > %t/remove-ordered.adr
+# RUN: %alderc %t/remove-ordered.adr -o %t/remove-ordered
+# RUN: %exitcode %t/remove-ordered 2>&1 | %FileCheck %s --check-prefix=REMOVE
+
+#--- add.adr
+fn main() -> void:
+    m: map{unordered}[string, int] = {"a": 1, "b": 2}
+    for k in m:
+        m[k] = 10
+        print(k)
+        m[k + "!"] = 0
+
+# ADD:      a
+# ADD-NEXT: panic: the map was changed while looping over it
+# ADD-NEXT:   at main ({{.*}}.adr:3)
+# ADD-NEXT: exit code: 101
+
+#--- remove.adr
+fn main() -> void:
+    s: set{unordered}[int] = {1, 2, 3}
+    for x in s:
+        print(x)
+        s.remove(3)
+
+# REMOVE:      1
+# REMOVE-NEXT: panic: the set was changed while looping over it
+# REMOVE-NEXT:   at main ({{.*}}.adr:3)
+# REMOVE-NEXT: exit code: 101

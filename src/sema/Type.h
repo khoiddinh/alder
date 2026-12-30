@@ -19,6 +19,8 @@ enum class TypeKind {
     None,     // the type of the `none` literal before it meets an optional
     List,     // list[T]
     View,     // view[T]
+    Map,      // map[K, V], map{ordered}[K, V]
+    Set,      // set[T], set{ordered}[T]
     Ptr,      // ptr[T]
     Thread,   // thread[T]
     Channel,  // channel[T]
@@ -37,7 +39,9 @@ public:
     TypeKind kind;
     unsigned bits = 0;          // Int, Float
     bool isSigned = true;       // Int
-    const Type* elem = nullptr; // List, View, Ptr, Thread, Channel, Optional
+    const Type* elem = nullptr; // List, View, Ptr, Thread, Channel, Optional; a Map's values; a Set's elements
+    const Type* key = nullptr;  // Map
+    bool ordered = false;       // Map, Set: a B-tree sorted by key rather than a hash table
     Symbol* decl = nullptr;     // Class, Interface, TypeParam
 
     bool is(TypeKind k) const { return kind == k; }
@@ -49,6 +53,9 @@ public:
     /// Values whose contents can be changed through a reference: lists, views, class
     /// instances, interfaces. `final` matters for these when passing and storing.
     bool isModifiableHeap() const;
+    bool isMapOrSet() const { return kind == TypeKind::Map || kind == TypeKind::Set; }
+    /// A map's key type, or a set's element type.
+    const Type* keyType() const { return kind == TypeKind::Map ? key : elem; }
     /// int, uint, float, bool: copying is all there is to them.
     bool isPlainScalar() const { return isNumeric() || kind == TypeKind::Bool; }
 
@@ -83,6 +90,8 @@ public:
     const Type* thread(const Type* elem) { return wrap(TypeKind::Thread, elem); }
     const Type* channel(const Type* elem) { return wrap(TypeKind::Channel, elem); }
     const Type* optional(const Type* elem);
+    const Type* map(const Type* key, const Type* value, bool ordered);
+    const Type* set(const Type* elem, bool ordered);
     const Type* named(TypeKind kind, Symbol* decl); // Class, Interface, TypeParam
 
 private:
@@ -93,6 +102,7 @@ private:
     std::map<std::tuple<int, unsigned, bool>, const Type*> scalars_;
     std::map<std::pair<int, const Type*>, const Type*> wrapped_;
     std::map<std::pair<int, Symbol*>, const Type*> named_;
+    std::map<std::tuple<int, const Type*, const Type*, bool>, const Type*> keyed_; // maps and sets
     const Type *int64_, *float64_, *bool_, *string_, *void_, *none_, *range_, *error_;
 };
 

@@ -31,7 +31,9 @@ std::optional<Planned> plannedFor(const Type* type) {
     case TypeKind::Void:
     case TypeKind::String: return std::nullopt;
     case TypeKind::List:
-    case TypeKind::View: return plannedFor(type->elem);
+    case TypeKind::View:
+    case TypeKind::Set: return plannedFor(type->elem);
+    case TypeKind::Map: return plannedFor(type->key) ? plannedFor(type->key) : plannedFor(type->elem);
     case TypeKind::None:
     case TypeKind::Optional: return Planned{"optionals", "§11"};
     case TypeKind::Class: return type->isStruct() ? Planned{"structs", "§13"} : Planned{"classes", "§10"};
@@ -234,6 +236,8 @@ bool IRGen::supportedStmt(Stmt* stmt) {
     case NodeKind::BoolLiteral:
     case NodeKind::NoneLiteral:
     case NodeKind::ListLiteral:
+    case NodeKind::MapLiteral:
+    case NodeKind::SetLiteral:
     case NodeKind::Name:
     case NodeKind::Unary:
     case NodeKind::Binary:
@@ -270,6 +274,18 @@ bool IRGen::supportedExpr(Expr* expr) {
     case NodeKind::ListLiteral: {
         bool ok = supportedType(expr->type, expr->span);
         for (Expr* e : cast<ListLiteralExpr>(expr)->elements) ok &= supportedExpr(e);
+        return ok;
+    }
+    case NodeKind::MapLiteral: {
+        auto* map = cast<MapLiteralExpr>(expr);
+        bool ok = supportedType(expr->type, expr->span);
+        for (size_t i = 0; i < map->keys.size(); ++i)
+            ok &= supportedExpr(map->keys[i]) && supportedExpr(map->values[i]);
+        return ok;
+    }
+    case NodeKind::SetLiteral: {
+        bool ok = supportedType(expr->type, expr->span);
+        for (Expr* e : cast<SetLiteralExpr>(expr)->elements) ok &= supportedExpr(e);
         return ok;
     }
     case NodeKind::Name: return supportedType(expr->type, expr->span);
@@ -352,6 +368,7 @@ bool IRGen::supportedCall(CallExpr* call) {
         if (!supportedExpr(member->base)) return false;
         if (member->base->type->is(TypeKind::List) && (member->member == "append" || member->member == "pop"))
             return args();
+        if (member->base->type->isMapOrSet()) return args() && supportedType(call->type, call->span);
         return unsupported(call->callee->span, "methods", "§10");
     }
     if (auto* index = dyn_cast<IndexExpr>(call->callee)) {
@@ -426,7 +443,9 @@ void IRGen::declareRuntimeTypes() {
     viewTy_ = llvm::StructType::create(context_, {ptr, i64, i64}, "alder.view");
     bufTy_ = llvm::StructType::create(context_, {ptr, i64, i64}, "alder.buf");
     locTy_ = llvm::StructType::create(context_, {ptr, ptr, i32}, "alder.loc");
-    typeInfoTy_ = llvm::StructType::create(context_, {ptr, i32, i32, i64, ptr}, "alder.typeinfo");
+    typeInfoTy_ = llvm::StructType::create(context_, {ptr, i32, i32, i64, ptr, i32, i32}, "alder.typeinfo");
+    mapTy_ = llvm::StructType::create(context_, {headerTy_, i64, i64}, "alder.map"); // the rest is the runtime's
+    mapIterTy_ = llvm::StructType::create(context_, {i64, i64, i64}, "alder.map_iter");
 }
 
 llvm::Type* IRGen::lower(const Type* type) {
@@ -436,7 +455,9 @@ llvm::Type* IRGen::lower(const Type* type) {
     case TypeKind::Bool: return builder_.getInt1Ty();
     case TypeKind::Void: return builder_.getVoidTy();
     case TypeKind::String:
-    case TypeKind::List: return builder_.getPtrTy();
+    case TypeKind::List:
+    case TypeKind::Map:
+    case TypeKind::Set: return builder_.getPtrTy();
     case TypeKind::View: return viewTy_;
     default: llvm_unreachable("type rejected by checkSupported");
     }
@@ -630,6 +651,8 @@ void IRGen::emitAssign(AssignStmt* assign) {
     // `xs[f()] += 1` calls `f` once).
     llvm::Value* address;
     const Type* type;
+    if (auto* index = dyn_cast<IndexExpr>(assign->target); index && index->base->type->is(TypeKind::Map))
+        return emitMapAssign(assign, index);
     if (auto* index = dyn_cast<IndexExpr>(assign->target)) {
         Expr* base = index->base;
         Expr* i = index->indices[0];
@@ -798,6 +821,10 @@ llvm::Value* IRGen::emitHeld(Expr* expr, const std::string& name) {
 
 void IRGen::emitForEach(ForStmt* stmt) {
     // `for x in xs`, `for i, x in enumerate(xs)`, and the same over views and strings.
+    if (auto* call = dyn_cast<CallExpr>(stmt->iterable)) // m.items() (typed as the map itself)
+        if (auto* member = dyn_cast<MemberExpr>(call->callee); member && member->base->type->is(TypeKind::Map))
+            return emitMapLoop(stmt, member->base, /*items=*/true);
+    if (stmt->iterable->type->isMapOrSet()) return emitMapLoop(stmt, stmt->iterable, /*items=*/false);
     CallExpr* enumerate = builtinCall(stmt->iterable, "enumerate");
     Expr* source = enumerate ? enumerate->args[0].value : stmt->iterable;
     pushScope(); // holds the sequence for the whole loop
@@ -1071,6 +1098,26 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::TakeOrCopy: return declare("alder_take_or_copy", ptr, {ptr});
     case Runtime::Freeze: return declare("alder_freeze", ptr, {ptr});
     case Runtime::RcStats: return declare("alder_rc_stats", voidTy, {});
+    case Runtime::StrContains: return declare("alder_str_contains", i8, {ptr, ptr});
+    case Runtime::MapNew: return declare("alder_map_new", ptr, {ptr});
+    case Runtime::MapGet: return declare("alder_map_get", ptr, {ptr, ptr, ptr});
+    case Runtime::MapFind: return declare("alder_map_find", ptr, {ptr, ptr});
+    case Runtime::MapContains: return declare("alder_map_contains", i8, {ptr, ptr});
+    case Runtime::MapSet: return declare("alder_map_set", voidTy, {ptr, ptr, ptr});
+    case Runtime::MapDelete: return declare("alder_map_delete", i8, {ptr, ptr, ptr});
+    case Runtime::MapPop: return declare("alder_map_pop", voidTy, {ptr, ptr, ptr, ptr});
+    case Runtime::MapKeys: return declare("alder_map_keys", ptr, {ptr, ptr});
+    case Runtime::MapValues: return declare("alder_map_values", ptr, {ptr, ptr});
+    case Runtime::SetUnion: return declare("alder_set_union", ptr, {ptr, ptr});
+    case Runtime::SetIntersection: return declare("alder_set_intersection", ptr, {ptr, ptr});
+    case Runtime::SetDifference: return declare("alder_set_difference", ptr, {ptr, ptr});
+    case Runtime::MapFirst: return declare("alder_map_first", ptr, {ptr, ptr});
+    case Runtime::MapLast: return declare("alder_map_last", ptr, {ptr, ptr});
+    case Runtime::MapRange: return declare("alder_map_range", ptr, {ptr, ptr, ptr, ptr});
+    case Runtime::MapIterInit: return declare("alder_map_iter_init", voidTy, {ptr, ptr});
+    case Runtime::MapNext: return declare("alder_map_next", i8, {ptr, ptr, ptr, ptr, ptr});
+    case Runtime::MapEq: return declare("alder_map_eq", i8, {ptr, ptr, ptr, ptr});
+    case Runtime::BufMap: return declare("alder_buf_map", voidTy, {ptr, ptr, ptr, ptr});
     }
     llvm_unreachable("unknown runtime function");
 }

@@ -41,6 +41,8 @@ llvm::Value* IRGen::emitRaw(Expr* expr) {
     case NodeKind::BoolLiteral: return emitLiteral(expr);
     case NodeKind::StringLiteral: return stringLiteral(cast<StringLiteralExpr>(expr)->value);
     case NodeKind::ListLiteral: return emitListLiteral(cast<ListLiteralExpr>(expr));
+    case NodeKind::MapLiteral: return emitMapLiteral(cast<MapLiteralExpr>(expr));
+    case NodeKind::SetLiteral: return emitSetLiteral(cast<SetLiteralExpr>(expr));
     case NodeKind::Index: return emitIndex(cast<IndexExpr>(expr));
     case NodeKind::Slice: return emitSlice(cast<SliceExpr>(expr));
     case NodeKind::Copy: return emitCopy(cast<CopyExpr>(expr));
@@ -109,6 +111,11 @@ llvm::Value* IRGen::emitUnary(UnaryExpr* un) {
 
 llvm::Value* IRGen::emitBinary(BinaryExpr* bin) {
     if (bin->op == BinaryOp::And || bin->op == BinaryOp::Or) return emitLogical(bin);
+    if (bin->op == BinaryOp::In || bin->op == BinaryOp::NotIn) {
+        llvm::Value* item = emitExpr(bin->lhs);
+        llvm::Value* found = emitMembership(item, emitExpr(bin->rhs), bin->rhs->type, bin->span);
+        return bin->op == BinaryOp::In ? found : builder_.CreateNot(found, "not_in");
+    }
     if (isComparison(bin->op)) {
         const Type* type = comparedType(bin->lhs->type, bin->rhs->type);
         llvm::Value* lhs = emitExprAs(bin->lhs, type);
@@ -130,6 +137,7 @@ llvm::Value* IRGen::emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* r
         case BinaryOp::Sub: return builder_.CreateFSub(lhs, rhs, "sub");
         case BinaryOp::Mul: return builder_.CreateFMul(lhs, rhs, "mul");
         case BinaryOp::Div: return builder_.CreateFDiv(lhs, rhs, "div");
+        case BinaryOp::Mod: return emitRemainder(lhs, rhs, type, at);
         default: llvm_unreachable("not an arithmetic operator");
         }
     }
@@ -139,6 +147,7 @@ llvm::Value* IRGen::emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* r
     case BinaryOp::Sub: return builder_.CreateSub(lhs, rhs, "sub");
     case BinaryOp::Mul: return builder_.CreateMul(lhs, rhs, "mul");
     case BinaryOp::Div: return emitDivide(lhs, rhs, type, at);
+    case BinaryOp::Mod: return emitRemainder(lhs, rhs, type, at);
     default: llvm_unreachable("not an arithmetic operator");
     }
 }
@@ -160,6 +169,43 @@ llvm::Value* IRGen::emitDivide(llvm::Value* lhs, llvm::Value* rhs, const Type* t
     llvm::Value* divisor = builder_.CreateSelect(minusOne, llvm::ConstantInt::get(rhs->getType(), 1), rhs);
     llvm::Value* quotient = builder_.CreateSDiv(lhs, divisor, "div");
     return builder_.CreateSelect(minusOne, builder_.CreateNeg(lhs), quotient, "div");
+}
+
+llvm::Value* IRGen::emitRemainder(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
+    // Python's `%`: the result has the divisor's sign (`-7 % 3 == 2`), and `% 0` is an error.
+    if (type->is(TypeKind::Float)) {
+        checkOrPanic(
+            builder_.CreateFCmpOEQ(rhs, llvm::ConstantFP::get(rhs->getType(), 0.0)),
+            [&] { emitPanic("modulo by zero", at); }, "mod.by_zero");
+        llvm::Value* zero = llvm::ConstantFP::get(rhs->getType(), 0.0);
+        llvm::Value* r = builder_.CreateFRem(lhs, rhs, "rem"); // the dividend's sign, like C's fmod
+        llvm::Value* signsDiffer =
+            builder_.CreateXor(builder_.CreateFCmpOLT(r, zero), builder_.CreateFCmpOLT(rhs, zero));
+        llvm::Value* adjust = builder_.CreateAnd(builder_.CreateFCmpUNE(r, zero), signsDiffer);
+        r = builder_.CreateSelect(adjust, builder_.CreateFAdd(r, rhs), r);
+        // A zero result takes the divisor's sign too: `-4.0 % 2.0 == 0.0`, `4.0 % -2.0 == -0.0`.
+        llvm::Value* signedZero = builder_.CreateCopySign(zero, rhs);
+        return builder_.CreateSelect(builder_.CreateFCmpOEQ(r, zero), signedZero, r, "mod");
+    }
+    bool isSigned = type->isSigned;
+    auto* constant = dyn_cast<llvm::ConstantInt>(rhs);
+    bool safe = constant && !constant->isZero() && !(isSigned && constant->isMinusOne());
+    if (!safe)
+        checkOrPanic(
+            builder_.CreateICmpEQ(rhs, llvm::ConstantInt::get(rhs->getType(), 0)),
+            [&] { emitPanic("modulo by zero", at); }, "mod.by_zero");
+    if (!isSigned) return builder_.CreateURem(lhs, rhs, "mod");
+    // MIN % -1 overflows in LLVM; anything % -1 is 0, which is also what % 1 gives.
+    llvm::Value* divisor = rhs;
+    if (!safe) {
+        llvm::Value* minusOne = builder_.CreateICmpEQ(rhs, llvm::ConstantInt::getSigned(rhs->getType(), -1));
+        divisor = builder_.CreateSelect(minusOne, llvm::ConstantInt::get(rhs->getType(), 1), rhs);
+    }
+    llvm::Value* r = builder_.CreateSRem(lhs, divisor, "rem"); // the dividend's sign
+    llvm::Value* zero = llvm::ConstantInt::get(r->getType(), 0);
+    llvm::Value* signsDiffer = builder_.CreateICmpSLT(builder_.CreateXor(r, divisor), zero);
+    llvm::Value* adjust = builder_.CreateAnd(builder_.CreateICmpNE(r, zero), signsDiffer);
+    return builder_.CreateSelect(adjust, builder_.CreateAdd(r, divisor), r, "mod");
 }
 
 llvm::Value* IRGen::emitShift(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
@@ -206,8 +252,9 @@ llvm::Value* IRGen::emitLogical(BinaryExpr* bin) {
 
 llvm::Value* IRGen::emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
     using P = llvm::CmpInst::Predicate;
-    if (type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View)) {
-        // Strings, lists and views: `==`/`!=` by contents; strings also order (by code point).
+    if (type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View) || type->isMapOrSet()) {
+        // Strings, lists, views, maps and sets: `==`/`!=` by contents; strings also order (by
+        // code point).
         llvm::Value* equal = nullptr;
         if (op == BinaryOp::Eq || op == BinaryOp::Ne) {
             equal = type->is(TypeKind::String)
@@ -244,34 +291,40 @@ llvm::Value* IRGen::emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs,
 llvm::Value* IRGen::emitCompareChain(CompareChainExpr* chain) {
     // `a < b < c` is `a < b and b < c`, with `b` evaluated once.
     std::vector<Expr*>& operands = chain->operands;
-    bool counted = isCounted(operands[0]->type);
     llvm::BasicBlock* end = newBlock("chain.end");
     std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> results;
     // Counted operands after the first are only evaluated on some paths, so each is held in a
     // slot (null until evaluated) and all are released where the paths meet.
-    std::vector<Counted> held;
-    if (counted)
-        for (size_t k = 1; k < operands.size(); ++k) {
-            llvm::Type* type = lower(operands[k]->type);
-            llvm::AllocaInst* slot = createSlot(type, "chain.operand");
-            builder_.CreateStore(llvm::Constant::getNullValue(type), slot);
-            held.push_back({slot, operands[k]->type});
-        }
+    std::vector<Counted> held(operands.size(), Counted{nullptr, nullptr});
+    for (size_t k = 1; k < operands.size(); ++k) {
+        if (!isCounted(operands[k]->type)) continue;
+        llvm::Type* type = lower(operands[k]->type);
+        llvm::AllocaInst* slot = createSlot(type, "chain.operand");
+        builder_.CreateStore(llvm::Constant::getNullValue(type), slot);
+        held[k] = {slot, operands[k]->type};
+    }
     llvm::Value* left = emitExpr(operands[0]);
     for (size_t k = 0; k < chain->ops.size(); ++k) {
         Expr* rightExpr = operands[k + 1];
         llvm::Value* right;
-        if (counted) {
+        if (held[k + 1].value) {
             FullExpr full(*this);
             right = emitOwned(rightExpr, nullptr);
-            builder_.CreateStore(right, held[k].value);
+            builder_.CreateStore(right, held[k + 1].value);
         } else {
             right = emitExpr(rightExpr);
         }
-        const Type* type = comparedType(operands[k]->type, rightExpr->type);
-        llvm::Value* l = type != operands[k]->type ? listToView(left) : left;
-        llvm::Value* r = type != rightExpr->type ? listToView(right) : right;
-        llvm::Value* holds = emitCompare(chain->ops[k], l, r, type, chain->span);
+        BinaryOp op = chain->ops[k];
+        llvm::Value* holds;
+        if (op == BinaryOp::In || op == BinaryOp::NotIn) {
+            holds = emitMembership(left, right, rightExpr->type, chain->span);
+            if (op == BinaryOp::NotIn) holds = builder_.CreateNot(holds, "not_in");
+        } else {
+            const Type* type = comparedType(operands[k]->type, rightExpr->type);
+            llvm::Value* l = type != operands[k]->type ? listToView(left) : left;
+            llvm::Value* r = type != rightExpr->type ? listToView(right) : right;
+            holds = emitCompare(op, l, r, type, chain->span);
+        }
         if (k + 1 == chain->ops.size()) {
             results.emplace_back(holds, builder_.GetInsertBlock());
             builder_.CreateBr(end);
@@ -286,7 +339,8 @@ llvm::Value* IRGen::emitCompareChain(CompareChainExpr* chain) {
     enter(end);
     llvm::PHINode* phi = builder_.CreatePHI(builder_.getInt1Ty(), static_cast<unsigned>(results.size()), "chain");
     for (auto [value, block] : results) phi->addIncoming(value, block);
-    for (Counted& h : held) emitRelease(builder_.CreateLoad(lower(h.type), h.value), h.type);
+    for (Counted& h : held)
+        if (h.value) emitRelease(builder_.CreateLoad(lower(h.type), h.value), h.type);
     return phi;
 }
 
@@ -298,6 +352,7 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
     if (isa<SizedExpr>(call->callee)) // int{32}(x) and friends
         return emitConversion(emitExpr(call->args[0].value), call->args[0].value->type, call->type);
     if (auto* member = dyn_cast<MemberExpr>(call->callee)) { // xs.append(v), xs.pop(), xs.pop(i)
+        if (member->base->type->isMapOrSet()) return emitMapMethod(call, member);
         if (member->member == "append") {
             llvm::Value* list = emitExpr(member->base);
             emitAppend(list, emitOwned(call->args[0].value, member->base->type->elem), member->base->type);
@@ -305,8 +360,11 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
         }
         return emitPop(call);
     }
-    if (isa<IndexExpr>(call->callee)) // list[T](): an empty list
+    if (isa<IndexExpr>(call->callee)) { // list[T](), map[K, V](), set[T](): empty
+        if (call->type->isMapOrSet())
+            return builder_.CreateCall(runtime(Runtime::MapNew), {typeInfo(call->type)}, "map");
         return builder_.CreateCall(runtime(Runtime::ListNew), {typeInfo(call->type), builder_.getInt64(0)}, "list");
+    }
 
     Symbol* sym = cast<NameExpr>(call->callee)->symbol;
     if (sym->kind == SymbolKind::BuiltinFunction) return emitBuiltinCall(call, sym->name);

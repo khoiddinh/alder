@@ -133,6 +133,9 @@
           "include": "#comment"
         },
         {
+          "include": "#collection-modifier"
+        },
+        {
           "include": "#sized-type"
         },
         {
@@ -144,7 +147,7 @@
         },
         {
           "name": "support.type.builtin.alder",
-          "match": "\\b(?:list|view|ptr|thread|channel)\\b"
+          "match": "\\b(?:list|view|map|set|ptr|thread|channel)\\b"
         },
         {
           "name": "storage.type.self.alder",
@@ -167,6 +170,24 @@
           "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
         }
       ]
+    },
+    "collection-modifier": {
+      "comment": "map{ordered}, set{unordered}: the words are only special here",
+      "match": "\\b(map|set)\\s*(\\{)\\s*(ordered|unordered)\\s*(\\})",
+      "captures": {
+        "1": {
+          "name": "support.type.builtin.alder"
+        },
+        "2": {
+          "name": "punctuation.definition.modifier.begin.alder"
+        },
+        "3": {
+          "name": "storage.modifier.collection.alder"
+        },
+        "4": {
+          "name": "punctuation.definition.modifier.end.alder"
+        }
+      }
     },
     "sized-type": {
       "begin": "\\b(int|uint|float)\\s*(\\{)",
@@ -647,12 +668,15 @@
     "builtin-type": {
       "patterns": [
         {
+          "include": "#collection-modifier"
+        },
+        {
           "name": "support.type.primitive.alder",
           "match": "\\b(?:int|uint|float|bool|string|void)\\b"
         },
         {
           "name": "support.type.builtin.alder",
-          "match": "\\b(?:list|view|ptr|thread|channel)\\b(?=\\s*\\[)"
+          "match": "\\b(?:list|view|map|set|ptr|thread|channel)\\b(?=\\s*\\[)"
         },
         {
           "name": "storage.type.self.alder",
@@ -718,7 +742,7 @@
         },
         {
           "name": "keyword.operator.assignment.augmented.alder",
-          "match": ">>>=|<<=|>>=|\\+=|-=|\\*=|/="
+          "match": ">>>=|<<=|>>=|\\+=|-=|\\*=|/=|%="
         },
         {
           "name": "keyword.operator.bitwise.shift.alder",
@@ -730,7 +754,7 @@
         },
         {
           "name": "keyword.operator.arithmetic.alder",
-          "match": "[+\\-*/]"
+          "match": "[+\\-*/%]"
         },
         {
           "name": "keyword.operator.assignment.alder",

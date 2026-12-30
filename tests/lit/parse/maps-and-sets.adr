@@ -1,0 +1,27 @@
+# Map and set literals, `in`/`not in`, and the `{ordered}` modifier in types and calls.
+#
+# RUN: %alderc --dump-ast --stop-after=parse %s | %FileCheck %s
+
+fn main() -> void:
+    m = {"a": 1, "b": 2,}
+    e = {}
+    s = {1, 2, 3}
+    t: map{ordered}[string, list[int]] = {}
+    u = set{ordered}[int]()
+    v = map[string, int]()
+    w = {
+        "x": 1,
+        "y": 2,
+    }
+    b = k in m and k not in s
+    c = 1 < x in s
+
+# CHECK:      assign m = (map ("a" 1) ("b" 2))
+# CHECK-NEXT: assign e = (map)
+# CHECK-NEXT: assign s = (set 1 2 3)
+# CHECK-NEXT: var t: map{ordered}[string, list[int]] = (map)
+# CHECK-NEXT: assign u = (call (index (sized set ordered) int))
+# CHECK-NEXT: assign v = (call (index map string int))
+# CHECK-NEXT: assign w = (map ("x" 1) ("y" 2))
+# CHECK-NEXT: assign b = (and (in k m) (not in k s))
+# CHECK-NEXT: assign c = (compare 1 < x in s)

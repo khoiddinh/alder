@@ -1,0 +1,31 @@
+# `m.pop(k)` and `s.remove(x)` panic when the key isn't there; `s.discard(x)` doesn't.
+#
+# RUN: split-file %s %t
+# RUN: %alderc %t/pop.adr -o %t/pop
+# RUN: %exitcode %t/pop 2>&1 | %FileCheck %s --check-prefix=POP
+# RUN: %alderc %t/remove.adr -o %t/remove
+# RUN: %exitcode %t/remove 2>&1 | %FileCheck %s --check-prefix=REMOVE
+
+#--- pop.adr
+fn main() -> void:
+    m: map{ordered}[int, string] = {1: "a"}
+    print(m.pop(1))
+    print(m.pop(1))
+
+# POP:      a
+# POP-NEXT: panic: key 1 is not in the map
+# POP-NEXT:   at main ({{.*}}pop.adr:4)
+# POP-NEXT: exit code: 101
+
+#--- remove.adr
+fn main() -> void:
+    s = {1.5, 2.5}
+    s.discard(9.0)
+    s.remove(2.5)
+    print(s)
+    s.remove(2.5)
+
+# REMOVE:      {1.5}
+# REMOVE-NEXT: panic: 2.5 is not in the set
+# REMOVE-NEXT:   at main ({{.*}}remove.adr:6)
+# REMOVE-NEXT: exit code: 101

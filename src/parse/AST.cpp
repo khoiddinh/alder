@@ -12,6 +12,8 @@ const char* nodeKindName(NodeKind kind) {
     case NodeKind::BoolLiteral: return "BoolLiteral";
     case NodeKind::NoneLiteral: return "NoneLiteral";
     case NodeKind::ListLiteral: return "ListLiteral";
+    case NodeKind::MapLiteral: return "MapLiteral";
+    case NodeKind::SetLiteral: return "SetLiteral";
     case NodeKind::Name: return "Name";
     case NodeKind::Unary: return "Unary";
     case NodeKind::Binary: return "Binary";
@@ -71,12 +73,15 @@ const char* binaryOpSpelling(BinaryOp op) {
     case BinaryOp::Sub: return "-";
     case BinaryOp::Mul: return "*";
     case BinaryOp::Div: return "/";
+    case BinaryOp::Mod: return "%";
     case BinaryOp::Eq: return "==";
     case BinaryOp::Ne: return "!=";
     case BinaryOp::Lt: return "<";
     case BinaryOp::Le: return "<=";
     case BinaryOp::Gt: return ">";
     case BinaryOp::Ge: return ">=";
+    case BinaryOp::In: return "in";
+    case BinaryOp::NotIn: return "not in";
     case BinaryOp::And: return "and";
     case BinaryOp::Or: return "or";
     case BinaryOp::Shl: return "<<";

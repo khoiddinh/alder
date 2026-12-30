@@ -21,7 +21,9 @@ namespace {
 constexpr unsigned kStringChars = 2;
 constexpr unsigned kListLen = 1, kListCap = 2, kListData = 3;
 constexpr unsigned kViewList = 0, kViewStart = 1, kViewLen = 2;
-constexpr uint32_t kKindList = 2, kKindView = 3, kObjImmortal = 8;
+constexpr uint32_t kKindList = 2, kKindView = 3, kKindMap = 4, kKindSet = 5, kObjImmortal = 8;
+constexpr uint32_t kTypeOrdered = 1;
+constexpr uint32_t kKeyInt = 1, kKeyUInt = 2, kKeyFloat = 3, kKeyBool = 4, kKeyString = 5;
 
 int64_t countCodePoints(const std::string& text) {
     int64_t n = 0;
@@ -58,23 +60,43 @@ llvm::Constant* IRGen::stringLiteral(const std::string& text) {
     return stringLiterals_[text] = g;
 }
 
-llvm::Constant* IRGen::typeInfo(const Type* listType) {
-    auto it = typeInfos_.find(listType);
+llvm::Constant* IRGen::elementTypeInfo(const Type* elem) {
+    if (elem->is(TypeKind::String)) return module_->getOrInsertGlobal("alder_string_type", typeInfoTy_);
+    if (elem->is(TypeKind::List) || elem->isMapOrSet()) return typeInfo(elem);
+    if (elem->is(TypeKind::View)) return viewTypeInfo(elem); // the runtime only needs to know it holds a list
+    return llvm::ConstantPointerNull::get(builder_.getPtrTy());
+}
+
+llvm::Constant* IRGen::typeInfo(const Type* type) {
+    auto it = typeInfos_.find(type);
     if (it != typeInfos_.end()) return it->second;
-    const Type* elem = listType->elem;
+    uint32_t kind = kKindList, flags = 0, keyKind = 0, keySize = 0;
+    int64_t elemSize = 0;
     llvm::Constant* elemInfo = llvm::ConstantPointerNull::get(builder_.getPtrTy());
-    if (elem->is(TypeKind::String))
-        elemInfo = module_->getOrInsertGlobal("alder_string_type", typeInfoTy_);
-    else if (elem->is(TypeKind::List))
-        elemInfo = typeInfo(elem);
-    else if (elem->is(TypeKind::View)) // the runtime only needs to know it holds a list
-        elemInfo = viewTypeInfo(elem);
-    llvm::Constant* value = llvm::ConstantStruct::get(typeInfoTy_, {cString(listType->str()),
-                                                                    builder_.getInt32(kKindList), builder_.getInt32(0),
-                                                                    builder_.getInt64(sizeOf(lower(elem))), elemInfo});
+    if (type->isMapOrSet()) {
+        const Type* key = type->keyType();
+        kind = type->is(TypeKind::Map) ? kKindMap : kKindSet;
+        flags = type->ordered ? kTypeOrdered : 0;
+        keyKind = key->is(TypeKind::String)  ? kKeyString
+                  : key->is(TypeKind::Float) ? kKeyFloat
+                  : key->is(TypeKind::Bool)  ? kKeyBool
+                  : key->isSigned            ? kKeyInt
+                                             : kKeyUInt;
+        keySize = static_cast<uint32_t>(sizeOf(lower(key)));
+        if (type->is(TypeKind::Map)) { // a set's values take no space
+            elemSize = static_cast<int64_t>(sizeOf(lower(type->elem)));
+            elemInfo = elementTypeInfo(type->elem);
+        }
+    } else {
+        elemSize = static_cast<int64_t>(sizeOf(lower(type->elem)));
+        elemInfo = elementTypeInfo(type->elem);
+    }
+    llvm::Constant* value = llvm::ConstantStruct::get(
+        typeInfoTy_, {cString(type->str()), builder_.getInt32(kind), builder_.getInt32(flags),
+                      builder_.getInt64(elemSize), elemInfo, builder_.getInt32(keyKind), builder_.getInt32(keySize)});
     auto* g = new llvm::GlobalVariable(*module_, typeInfoTy_, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
-                                       value, "alder.type." + listType->str());
-    return typeInfos_[listType] = g;
+                                       value, "alder.type." + type->str());
+    return typeInfos_[type] = g;
 }
 
 llvm::Constant* IRGen::viewTypeInfo(const Type* viewType) {
@@ -82,7 +104,8 @@ llvm::Constant* IRGen::viewTypeInfo(const Type* viewType) {
     if (it != typeInfos_.end()) return it->second;
     llvm::Constant* value = llvm::ConstantStruct::get(
         typeInfoTy_, {cString(viewType->str()), builder_.getInt32(kKindView), builder_.getInt32(0),
-                      builder_.getInt64(sizeOf(viewTy_)), llvm::ConstantPointerNull::get(builder_.getPtrTy())});
+                      builder_.getInt64(sizeOf(viewTy_)), llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                      builder_.getInt32(0), builder_.getInt32(0)});
     auto* g = new llvm::GlobalVariable(*module_, typeInfoTy_, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
                                        value, "alder.type." + viewType->str());
     return typeInfos_[viewType] = g;
@@ -189,6 +212,7 @@ llvm::Value* IRGen::elementAddress(llvm::Value* seqValue, const Type* seqType, l
 }
 
 llvm::Value* IRGen::emitIndex(IndexExpr* index) {
+    if (index->base->type->is(TypeKind::Map)) return emitMapIndex(index);
     Expr* base = index->base;
     Expr* i = index->indices[0];
     llvm::Value* baseValue = emitExpr(base);
@@ -265,6 +289,7 @@ llvm::Value* IRGen::emitLen(llvm::Value* value, const Type* type) {
     if (type->is(TypeKind::String))
         return builder_.CreateLoad(i64, builder_.CreateStructGEP(stringTy_, value, kStringChars), "len");
     if (type->is(TypeKind::View)) return builder_.CreateExtractValue(value, kViewLen, "len");
+    if (type->isMapOrSet()) return builder_.CreateLoad(i64, builder_.CreateStructGEP(mapTy_, value, 1), "len");
     return builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, value, kListLen), "len");
 }
 

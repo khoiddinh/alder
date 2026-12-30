@@ -1,6 +1,6 @@
 // Reference counting: who owns each counted value, and when it's released.
 //
-// Strings, lists and views are counted (a view counts its list). The rules:
+// Strings, lists, views, maps and sets are counted (a view counts its list). The rules:
 //
 // - Every place that keeps a value owns one count: a variable, a list element, a global, a
 //   value being returned. Storing retains (or moves) the value; replacing releases the old one.
@@ -40,7 +40,7 @@ constexpr unsigned kHeaderFlags = 4;                 // field number in alder.he
 // ============================================================================
 
 bool IRGen::isCounted(const Type* type) {
-    return type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View);
+    return type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View) || type->isMapOrSet();
 }
 
 llvm::Function* IRGen::refCountFunction(bool retain) {
@@ -195,7 +195,7 @@ llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
     llvm::Value* result;
     if (type->is(TypeKind::String)) {
         result = emitMovable(operand, nullptr, false); // immutable: sharing it is a copy
-    } else if (type->is(TypeKind::List)) {
+    } else if (type->is(TypeKind::List) || type->isMapOrSet()) {
         auto* name = dyn_cast<NameExpr>(operand);
         if (producesOwned(operand) || (name && movable(name, false))) {
             // Nothing else may see it: hand it over unless the runtime finds it shared.
@@ -223,7 +223,8 @@ llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
 }
 
 llvm::Value* IRGen::emitFreeze(llvm::Value* value, const Type* type) {
-    if (!type->is(TypeKind::List)) return value; // strings can't change; a final view is read-only
+    if (!type->is(TypeKind::List) && !type->isMapOrSet())
+        return value; // strings can't change; a final view is read-only
     return builder_.CreateCall(runtime(Runtime::Freeze), {value}, "frozen");
 }
 
@@ -373,6 +374,17 @@ public:
         case NodeKind::Name: return use(cast<NameExpr>(e));
         case NodeKind::ListLiteral:
             for (Expr* x : cast<ListLiteralExpr>(e)->elements) expr(x);
+            return;
+        case NodeKind::MapLiteral: {
+            auto* map = cast<MapLiteralExpr>(e);
+            for (size_t i = 0; i < map->keys.size(); ++i) {
+                expr(map->keys[i]);
+                expr(map->values[i]);
+            }
+            return;
+        }
+        case NodeKind::SetLiteral:
+            for (Expr* x : cast<SetLiteralExpr>(e)->elements) expr(x);
             return;
         case NodeKind::Unary: return expr(cast<UnaryExpr>(e)->operand);
         case NodeKind::Binary: expr(cast<BinaryExpr>(e)->lhs); return expr(cast<BinaryExpr>(e)->rhs);

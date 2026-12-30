@@ -9,7 +9,8 @@ bool Type::isStruct() const { return kind == TypeKind::Class && decl && decl->ki
 bool Type::isClass() const { return kind == TypeKind::Class && decl && decl->kind == SymbolKind::Class; }
 
 bool Type::isModifiableHeap() const {
-    return kind == TypeKind::List || kind == TypeKind::View || kind == TypeKind::Interface || isClass();
+    return kind == TypeKind::List || kind == TypeKind::View || kind == TypeKind::Map || kind == TypeKind::Set ||
+           kind == TypeKind::Interface || isClass();
 }
 
 std::string Type::str() const {
@@ -24,6 +25,8 @@ std::string Type::str() const {
     case TypeKind::None: return "none";
     case TypeKind::List: return "list[" + elem->str() + "]";
     case TypeKind::View: return "view[" + elem->str() + "]";
+    case TypeKind::Map: return std::string(ordered ? "map{ordered}[" : "map[") + key->str() + ", " + elem->str() + "]";
+    case TypeKind::Set: return std::string(ordered ? "set{ordered}[" : "set[") + elem->str() + "]";
     case TypeKind::Ptr: return "ptr[" + elem->str() + "]";
     case TypeKind::Thread: return "thread[" + elem->str() + "]";
     case TypeKind::Channel: return "channel[" + elem->str() + "]";
@@ -81,6 +84,25 @@ const Type* TypeContext::wrap(TypeKind kind, const Type* elem) {
 const Type* TypeContext::optional(const Type* elem) {
     if (elem->kind == TypeKind::Optional || elem->kind == TypeKind::Error) return elem; // T?? is T?
     return wrap(TypeKind::Optional, elem);
+}
+
+const Type* TypeContext::map(const Type* key, const Type* value, bool ordered) {
+    auto k = std::make_tuple(static_cast<int>(TypeKind::Map), key, value, ordered);
+    if (auto it = keyed_.find(k); it != keyed_.end()) return it->second;
+    Type* t = create(TypeKind::Map);
+    t->key = key;
+    t->elem = value;
+    t->ordered = ordered;
+    return keyed_[k] = t;
+}
+
+const Type* TypeContext::set(const Type* elem, bool ordered) {
+    auto k = std::make_tuple(static_cast<int>(TypeKind::Set), static_cast<const Type*>(nullptr), elem, ordered);
+    if (auto it = keyed_.find(k); it != keyed_.end()) return it->second;
+    Type* t = create(TypeKind::Set);
+    t->elem = elem;
+    t->ordered = ordered;
+    return keyed_[k] = t;
 }
 
 const Type* TypeContext::named(TypeKind kind, Symbol* decl) {

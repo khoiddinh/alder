@@ -1,0 +1,15 @@
+# `first()` and `last()` of an empty ordered map or set panic.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    s: set{ordered}[int] = {4}
+    print(s.first(), s.last())
+    s.remove(4)
+    print(s.last())
+
+# CHECK:      4 4
+# CHECK-NEXT: panic: last() of an empty set
+# CHECK-NEXT:   at main ({{.*}}map-first-empty.adr:10)
+# CHECK-NEXT: exit code: 101

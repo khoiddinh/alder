@@ -110,6 +110,16 @@ private:
     const Type* synthMethodCall(CallExpr* call, MemberExpr* callee);
     const Type* synthListMethod(CallExpr* call, MemberExpr* callee, const Type* base);
     const Type* synthTypeApplicationCall(CallExpr* call, IndexExpr* callee);
+
+    // ---- maps and sets (TypeCheckerMaps.cpp) ----
+    bool checkKeyType(const Type* key, bool ordered, SourceSpan at, const std::string& what);
+    const Type* typeFromExpr(Expr* expr);
+    const Type* inferElementType(const std::vector<Expr*>& items);
+    void checkItems(const std::vector<Expr*>& items, const Type* type, const std::string& what);
+    const Type* synthMapLiteral(MapLiteralExpr* map, const Type* expected);
+    const Type* synthSetLiteral(SetLiteralExpr* set, const Type* expected);
+    void checkMembership(Expr* lhs, const Type* lt, Expr* rhs, const Type* rt, SourceSpan span);
+    const Type* synthMapMethod(CallExpr* call, MemberExpr* callee, const Type* base);
     const Type* checkArgs(CallExpr* call, const Signature& sig, const std::string& calleeName);
     const Type* comparisonResult(Expr* lhs, const Type* lt, BinaryOp op, Expr* rhs, const Type* rt, SourceSpan span);
     std::pair<const Type*, const Type*> synthOperands(Expr* lhs, Expr* rhs);

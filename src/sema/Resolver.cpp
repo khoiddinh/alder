@@ -168,7 +168,8 @@ void Resolver::declarePrelude() {
         insert(sym);
         return sym;
     };
-    for (const char* t : {"int", "uint", "float", "bool", "string", "void", "list", "view", "ptr", "thread", "channel"})
+    for (const char* t :
+         {"int", "uint", "float", "bool", "string", "void", "list", "view", "map", "set", "ptr", "thread", "channel"})
         add(SymbolKind::BuiltinType, t);
     for (const char* f : {"print", "input", "len", "range", "str", "abs", "min", "max", "pow", "sqrt", "floor", "ceil",
                           "enumerate", "panic", "gc_collect", "alloc", "free", "perftime"})
@@ -720,6 +721,17 @@ void Resolver::resolveExpr(Expr* expr) {
     case NodeKind::Name: resolveName(cast<NameExpr>(expr)); return;
     case NodeKind::ListLiteral:
         for (Expr* e : cast<ListLiteralExpr>(expr)->elements) resolveExpr(e);
+        return;
+    case NodeKind::MapLiteral: {
+        auto* map = cast<MapLiteralExpr>(expr);
+        for (size_t i = 0; i < map->keys.size(); ++i) {
+            resolveExpr(map->keys[i]);
+            resolveExpr(map->values[i]);
+        }
+        return;
+    }
+    case NodeKind::SetLiteral:
+        for (Expr* e : cast<SetLiteralExpr>(expr)->elements) resolveExpr(e);
         return;
     case NodeKind::Unary: resolveExpr(cast<UnaryExpr>(expr)->operand); return;
     case NodeKind::Binary:

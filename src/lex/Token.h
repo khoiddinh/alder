@@ -82,6 +82,7 @@ namespace alder {
     X(Minus, "minus")                           \
     X(Star, "star")                             \
     X(Slash, "slash")                           \
+    X(Percent, "percent")                       \
     X(EqualEqual, "equal_equal")                \
     X(NotEqual, "not_equal")                    \
     X(Less, "less")                             \
@@ -95,6 +96,7 @@ namespace alder {
     X(MinusAssign, "minus_assign")              \
     X(StarAssign, "star_assign")                \
     X(SlashAssign, "slash_assign")              \
+    X(PercentAssign, "percent_assign")          \
     X(ShiftLeftAssign, "shift_left_assign")     \
     X(ShiftRightAssign, "shift_right_assign")   \
     X(LogicalShiftRightAssign, "logical_shift_right_assign")

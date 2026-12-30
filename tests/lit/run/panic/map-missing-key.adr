@@ -1,0 +1,18 @@
+# Reading a key that isn't there panics, showing the key (Python raises KeyError). The same for
+# both kinds: run as written and with `{unordered}` turned into `{ordered}`.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+# RUN: sed 's/{unordered}/{ordered}/g' %s > %t.ordered.adr
+# RUN: %alderc %t.ordered.adr -o %t.ordered
+# RUN: %exitcode %t.ordered 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    ages: map{unordered}[string, int] = {"ann": 31}
+    print(ages["ann"])
+    print(ages["bo"])
+
+# CHECK:      31
+# CHECK-NEXT: panic: key 'bo' is not in the map
+# CHECK-NEXT:   at main ({{.*}}:13)
+# CHECK-NEXT: exit code: 101

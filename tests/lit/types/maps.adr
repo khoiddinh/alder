@@ -1,0 +1,86 @@
+# Maps and sets: inference, key rules, `in`, indexing, methods and loops.
+#
+# RUN: split-file %s %t
+# RUN: %alderc --dump-types %t/ok.adr 2>&1 | %FileCheck %s --check-prefix=OK
+# RUN: not %alderc --dump-types %t/errors.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=ERR
+
+#--- ok.adr
+fn main() -> void:
+    ages = {"ann": 31, "bob": 27}
+    seen = {1, 2, 3}
+    sorted_ages: map{ordered}[string, int] = {}
+    groups = map[string, list[int]]()
+    if "ann" in ages and 4 not in seen:
+        print(ages["ann"])
+    ages["cy"] = 5
+    ages["cy"] += 1
+    groups["a"] = [1]
+    groups["a"].append(2)
+    for k in ages:
+        print(k)
+    for name, age in ages.items():
+        print(name, age)
+    seen.add(9)
+    print(len(seen), len(ages), sorted_ages.first(), ages.get("x", 0))
+    lo = sorted_ages.range("a", "c")
+    both = seen.union({7})
+    print(lo, both, 1 < 2 in seen, seen == {1, 2}, "b" in "abc")
+
+# OK:      fn main() -> void
+# OK-NEXT:   2:5 ages: map[string, int]
+# OK-NEXT:   3:5 seen: set[int]
+# OK-NEXT:   4:5 sorted_ages: map{ordered}[string, int]
+# OK-NEXT:   5:5 groups: map[string, list[int]]
+# OK-NEXT:   12:9 for k: string
+# OK-NEXT:   14:9 for name: string
+# OK-NEXT:   14:15 for age: int
+# OK-NEXT:   18:5 lo: list[string]
+# OK-NEXT:   19:5 both: set[int]
+# OK-NOT:  error
+
+#--- errors.adr
+fn main() -> void:
+    bad: map[list[int], int] = {}
+    m = {}
+    s: set{ordered}[bool] = {true}
+    ages = {"a": 1}
+    print(ages[3])
+    seen = {1, 2}
+    print(seen[0])
+    print("x" in seen)
+    print(1 in 5)
+    ages.first()
+    seen.append(3)
+    final f = {"a": 1}
+    f["b"] = 2
+    for k, v in ages:
+        print(k, v)
+    l: list{ordered}[int] = []
+    t: set[int] = {}
+    print(bad, m, s, l, t)
+
+# ERR:      errors.adr:2:14: error: `list[int]` can't be a key of a map
+# ERR:        note: it can change after it's stored, and then it could never be found again
+# ERR-NOT:  errors.adr:2:32
+# ERR:      errors.adr:3:9: error: can't tell what type of map `{}` is here
+# ERR-NEXT:    3 |     m = {}
+# ERR-NEXT:      |         ^~
+# ERR-NEXT:   help: give the variable a type, like `m: map[string, int] = {}`
+# ERR:      errors.adr:4:21: error: `bool` can't be an element of an ordered set
+# ERR:        note: ordered maps and sets sort by key with `<`, which only numbers and strings have
+# ERR:      errors.adr:6:16: error: the key should be `string`, but it's `int`
+# ERR:      errors.adr:8:11: error: a set has no positions to index
+# ERR:        help: check membership with `x in s`, or loop over it with `for x in s:`
+# ERR:      errors.adr:9:11: error: the value looked for should be `int`, but it's `string`
+# ERR:      errors.adr:10:16: error: `in` needs a map, set, list or string on the right, but this is `int`
+# ERR:      errors.adr:11:10: error: `first` needs an ordered map, but this is `map[string, int]`
+# ERR-NEXT:   11 |     ages.first()
+# ERR-NEXT:      |          ^~~~~
+# ERR-NEXT:   help: declare it as `map{ordered}[...]` to keep it sorted by key
+# ERR:      errors.adr:12:10: error: `set[int]` has no method `append`
+# ERR:        help: sets use `add`
+# ERR:      errors.adr:14:5: error: `f` is final, so it can't be modified
+# ERR:      errors.adr:15:12: error: looping over a map gives its keys, so it needs one loop variable
+# ERR:        help: to get the values too, write `for k, v in ages.items():`
+# ERR:      errors.adr:17:13: error: only `map` and `set` take `{ordered}`
+# ERR:      errors.adr:18:19: error: `{}` is an empty map; write an empty set as `set[int]()`

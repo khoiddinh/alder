@@ -289,11 +289,11 @@ TEST(Lexer, BracketsDontLeakIntoIndentation) {
 
 TEST(Lexer, CompoundAssignmentOperators) {
     SourceManager sm;
-    auto r = lex(sm, "a += b -= c *= d /= e <<= f >>= g >>>= h -> i");
+    auto r = lex(sm, "a += b -= c *= d /= e %= f <<= f >>= g >>>= h -> i");
     std::vector<K> ops;
     for (const Token& t : r.tokens)
         if (t.kind != K::Identifier && t.kind != K::Newline && t.kind != K::Eof) ops.push_back(t.kind);
-    EXPECT_EQ(ops, (std::vector<K>{K::PlusAssign, K::MinusAssign, K::StarAssign, K::SlashAssign, K::ShiftLeftAssign,
-                                   K::ShiftRightAssign, K::LogicalShiftRightAssign, K::Arrow}));
+    EXPECT_EQ(ops, (std::vector<K>{K::PlusAssign, K::MinusAssign, K::StarAssign, K::SlashAssign, K::PercentAssign,
+                                   K::ShiftLeftAssign, K::ShiftRightAssign, K::LogicalShiftRightAssign, K::Arrow}));
     EXPECT_FALSE(r.hasErrors());
 }

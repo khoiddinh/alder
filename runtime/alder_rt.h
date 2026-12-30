@@ -13,18 +13,36 @@ enum {
     ALDER_KIND_STRING = 1,
     ALDER_KIND_LIST = 2,
     ALDER_KIND_VIEW = 3, // only as a list's element type: {list*, start, len}
+    ALDER_KIND_MAP = 4,
+    ALDER_KIND_SET = 5,
+};
+
+/// How a map's keys (or a set's elements) are hashed, compared and printed.
+enum {
+    ALDER_KEY_INT = 1,  // signed, key_size bytes
+    ALDER_KEY_UINT = 2, // unsigned, key_size bytes
+    ALDER_KEY_FLOAT = 3,
+    ALDER_KEY_BOOL = 4,
+    ALDER_KEY_STRING = 5, // an AlderString*, counted
+};
+
+enum {
+    ALDER_TYPE_ORDERED = 1u << 0, // maps and sets: a B-tree sorted by key, not a hash table
 };
 
 /// Describes one heap type. Every object points at its type's info. Generated code emits one
 /// for each list type it uses; strings share `alder_string_type`.
 typedef struct AlderTypeInfo {
-    const char* name;                  // as written in Alder: "list[int]"
-    uint32_t kind;                     // ALDER_KIND_*
-    uint32_t reserved;
-    int64_t elem_size;                 // lists: bytes per element
-    // Lists: the element type when elements hold a counted reference, else NULL. Such an element
-    // starts with its object pointer (a string, a list, or a view's list).
+    const char* name; // as written in Alder: "list[int]"
+    uint32_t kind;    // ALDER_KIND_*
+    uint32_t flags;   // ALDER_TYPE_*
+    int64_t elem_size; // lists: bytes per element; maps: bytes per value; sets: 0
+    // Lists: the element type when elements hold a counted reference, else NULL (maps: the same
+    // for values). Such an element starts with its object pointer (a string, a list, a map or set,
+    // or a view's list).
     const struct AlderTypeInfo* elem;
+    uint32_t key_kind; // maps and sets: ALDER_KEY_*
+    uint32_t key_size; // maps and sets: bytes per key (1 to 8)
 } AlderTypeInfo;
 
 // ---- objects ----
@@ -62,6 +80,29 @@ typedef struct AlderList {
     void* data;
 } AlderList;
 
+/// A map or set. Unordered ones are a hash table: entries in insertion order, found through an
+/// open-addressing index. Ordered ones are a B-tree. Keys and values are stored inline.
+typedef struct AlderMap {
+    AlderObject header;
+    int64_t len;
+    int64_t version; // changes when a key is added or removed: loops check it at each step
+    // Hash table
+    int64_t used;      // entries used, removed ones included
+    int64_t entry_cap; // entries allocated
+    int64_t index_cap; // index slots: a power of two, or 0 before the first insert
+    int64_t* index;    // entry numbers; -1 for an empty slot
+    char* entries;     // {hash, key, value} each; a hash of 0 marks a removed entry
+    // B-tree
+    struct AlderBNode* root;
+} AlderMap;
+
+/// A loop's position in a map or set. Generated code keeps it on the stack.
+typedef struct AlderMapIter {
+    int64_t version;
+    int64_t pos;   // hash table: the next entry to look at
+    uint64_t last; // B-tree: the key last given (its bytes), once `pos` is 1
+} AlderMapIter;
+
 /// Where a panic happened. Generated code emits one constant per call site that can panic.
 typedef struct AlderLoc {
     const char* fn;
@@ -91,6 +132,8 @@ AlderString* alder_str_new(const char* data, int64_t len);
 AlderString* alder_str_concat(const AlderString* a, const AlderString* b);
 int8_t alder_str_eq(const AlderString* a, const AlderString* b);
 int64_t alder_str_cmp(const AlderString* a, const AlderString* b);
+/// `needle in haystack`: whether `needle` occurs in `haystack` (the empty string always does).
+int8_t alder_str_contains(const AlderString* needle, const AlderString* haystack);
 AlderString* alder_str_index(const AlderString* s, int64_t index, const AlderLoc* loc);
 AlderString* alder_str_substr(const AlderString* s, int64_t start, int64_t count);
 AlderString* alder_input(const AlderString* prompt);
@@ -102,6 +145,42 @@ AlderList* alder_list_copy_range(const AlderList* list, int64_t start, int64_t c
 AlderList* alder_list_concat(const AlderList* a, const AlderList* b);
 void alder_list_extend(AlderList* dst, const AlderList* src, int64_t start, int64_t count);
 void alder_list_remove(AlderList* list, int64_t index);
+
+// ---- maps and sets (§8b) ----
+// Keys and values are passed by pointer to their inline bytes. A value passed in is owned: the
+// map takes its count. Pointers returned into a map are borrowed, and stay valid until the map
+// next changes.
+AlderMap* alder_map_new(const AlderTypeInfo* type);
+/// The value stored for `key`; panics if there is none.
+void* alder_map_get(AlderMap* m, const void* key, const AlderLoc* loc);
+/// The value stored for `key`, or NULL.
+void* alder_map_find(AlderMap* m, const void* key);
+int8_t alder_map_contains(AlderMap* m, const void* key);
+/// Store `value` (owned) for `key`, releasing any value it replaces. Sets pass NULL.
+void alder_map_set(AlderMap* m, const void* key, void* value);
+/// Remove `key`; its value moves to `value_out` (owned), or is released if that's NULL. Returns
+/// whether it was there.
+int8_t alder_map_delete(AlderMap* m, const void* key, void* value_out);
+/// `alder_map_delete`, panicking if `key` isn't there (`m.pop(k)`, `s.remove(x)`).
+void alder_map_pop(AlderMap* m, const void* key, void* value_out, const AlderLoc* loc);
+/// New lists of the keys or the values, in iteration order.
+AlderList* alder_map_keys(AlderMap* m, const AlderTypeInfo* list_type);
+AlderList* alder_map_values(AlderMap* m, const AlderTypeInfo* list_type);
+/// New sets: `a | b`, `a & b` and `a - b`, of `a`'s type.
+AlderMap* alder_set_union(AlderMap* a, AlderMap* b);
+AlderMap* alder_set_intersection(AlderMap* a, AlderMap* b);
+AlderMap* alder_set_difference(AlderMap* a, AlderMap* b);
+/// Ordered only: the smallest or largest key (panics when empty), and a new list of the keys
+/// in [lo, hi).
+void* alder_map_first(AlderMap* m, const AlderLoc* loc);
+void* alder_map_last(AlderMap* m, const AlderLoc* loc);
+AlderList* alder_map_range(AlderMap* m, const void* lo, const void* hi, const AlderTypeInfo* list_type);
+void alder_map_iter_init(AlderMap* m, AlderMapIter* it);
+/// The next key (and value, for maps) in a loop, or 0 at the end. Panics if the map changed.
+int8_t alder_map_next(AlderMap* m, AlderMapIter* it, void** key_out, void** value_out, const AlderLoc* loc);
+/// `a == b` by contents; `value_eq` compares two values (NULL for sets). `loc` is passed on to it.
+int8_t alder_map_eq(AlderMap* a, AlderMap* b, int8_t (*value_eq)(const void*, const void*, const AlderLoc*),
+                    const AlderLoc* loc);
 
 // ---- reference counting (§8) ----
 // Generated code counts plain objects inline (see IRGen::retainFunction) and calls these for
@@ -132,6 +211,10 @@ void alder_buf_f32(AlderBuf* buf, float v);
 void alder_buf_bool(AlderBuf* buf, int8_t v);
 void alder_buf_str(AlderBuf* buf, const AlderString* s);
 void alder_buf_str_repr(AlderBuf* buf, const AlderString* s);
+/// A map like Python's dict (`{'a': 1}`) or a set (`{1, 2}`, `set()`); `format_value` appends
+/// one value (NULL for sets).
+void alder_buf_map(AlderBuf* buf, AlderMap* m, void (*format_value)(AlderBuf*, const void*, const AlderLoc*),
+                   const AlderLoc* loc);
 void alder_buf_print_line(AlderBuf* buf);
 AlderString* alder_buf_to_string(AlderBuf* buf);
 

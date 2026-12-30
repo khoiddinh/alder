@@ -18,7 +18,7 @@ struct Symbol; // filled in by name resolution (§4)
 
 enum class NodeKind {
     // Type expressions
-    NamedType,    // int, list[int], int{32}, Stack[T]
+    NamedType,    // int, list[int], int{32}, Stack[T], map{ordered}[K, V]
     OptionalType, // T?
 
     // Expressions
@@ -28,6 +28,8 @@ enum class NodeKind {
     BoolLiteral,
     NoneLiteral,
     ListLiteral,
+    MapLiteral, // {k: v, ...} and {}
+    SetLiteral, // {a, b, ...}
     Name,
     Unary,
     Binary,
@@ -151,7 +153,9 @@ public:
     std::string name;
     std::vector<TypeExpr*> args; // generic / element type arguments
     Expr* size = nullptr;        // the 32 in int{32}
-    Symbol* symbol = nullptr;    // the type this name refers to
+    std::string modifier;        // `ordered` or `unordered` in map{ordered}[K, V]
+    SourceSpan modifierSpan;
+    Symbol* symbol = nullptr; // the type this name refers to
     ALDER_NODE_CLASSOF(NamedType)
 };
 
@@ -208,6 +212,23 @@ public:
     ALDER_NODE_CLASSOF(ListLiteral)
 };
 
+/// `{k: v, ...}`; `{}` is an empty map.
+class MapLiteralExpr : public Expr {
+public:
+    explicit MapLiteralExpr(SourceSpan span) : Expr(NodeKind::MapLiteral, span) {}
+    std::vector<Expr*> keys;
+    std::vector<Expr*> values;
+    ALDER_NODE_CLASSOF(MapLiteral)
+};
+
+/// `{a, b, ...}` (never empty: `{}` is a map).
+class SetLiteralExpr : public Expr {
+public:
+    explicit SetLiteralExpr(SourceSpan span) : Expr(NodeKind::SetLiteral, span) {}
+    std::vector<Expr*> elements;
+    ALDER_NODE_CLASSOF(SetLiteral)
+};
+
 class NameExpr : public Expr {
 public:
     NameExpr(SourceSpan span, std::string name) : Expr(NodeKind::Name, span), name(std::move(name)) {}
@@ -217,7 +238,7 @@ public:
 };
 
 enum class UnaryOp { Neg, Not };
-enum class BinaryOp { Add, Sub, Mul, Div, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Shl, Shr, LShr };
+enum class BinaryOp { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, In, NotIn, And, Or, Shl, Shr, LShr };
 
 const char* unaryOpSpelling(UnaryOp op);
 const char* binaryOpSpelling(BinaryOp op);
@@ -284,8 +305,9 @@ public:
 class SizedExpr : public Expr {
 public:
     SizedExpr(SourceSpan span, Expr* base, Expr* size) : Expr(NodeKind::Sized, span), base(base), size(size) {}
-    Expr* base; // a type name such as `int`
-    Expr* size;
+    Expr* base;           // a type name such as `int`
+    Expr* size;           // null when it's a modifier
+    std::string modifier; // `ordered` or `unordered`: set{ordered}[int]()
     ALDER_NODE_CLASSOF(Sized)
 };
 

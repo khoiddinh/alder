@@ -1,0 +1,110 @@
+# Maps: literals, `m[k]`, assignment and `+=`, `in`, methods, loops, nesting, copies, growth,
+# printing and `==`. Run twice: as written (hash tables) and with every `{unordered}` turned
+# into `{ordered}` (B-trees). Keys go in in ascending order, so both print the same: a hash
+# table's order isn't promised, though this one keeps insertion order.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+# RUN: sed 's/{unordered}/{ordered}/g' %s > %t.ordered.adr
+# RUN: %alderc --rc-stats %t.ordered.adr -o %t.ordered
+# RUN: %t.ordered 2>&1 | %FileCheck %s
+
+counts: map{unordered}[string, int] = {}
+final FROZEN: map{unordered}[string, list[int]] = {"a": [1, 2]}
+
+fn bump(m: map{unordered}[string, int], k: string) -> void:
+    m[k] = m.get(k, 0) + 1
+
+fn build(n: int) -> map{unordered}[int, string]:
+    m: map{unordered}[int, string] = {}
+    for i in range(n):
+        m[i] = str(i)
+    return m
+
+fn sneaky(m: map{unordered}[string, string]) -> string:
+    m["x"] = "replaced"
+    return "!"
+
+fn main() -> void:
+    ages: map{unordered}[string, int] = {"ann": 31, "bob": 27}
+    ages["cy"] = 5
+    ages["cy"] += 1
+    ages["ann"] = 32
+    print(ages, len(ages), ages["cy"], "ann" in ages, "zed" not in ages)
+    # CHECK: {'ann': 32, 'bob': 27, 'cy': 6} 3 6 true true
+    print(ages.get("bob", 0), ages.get("zed", -1), ages.keys(), ages.values())
+    # CHECK-NEXT: 27 -1 ['ann', 'bob', 'cy'] [32, 27, 6]
+    print(ages.pop("bob"), ages, len(ages))
+    # CHECK-NEXT: 27 {'ann': 32, 'cy': 6} 2
+    for k in ages:
+        print(k)
+    # CHECK-NEXT: ann
+    # CHECK-NEXT: cy
+    for name, age in ages.items():
+        print(name, age)
+    # CHECK-NEXT: ann 32
+    # CHECK-NEXT: cy 6
+    for w in ["a", "b", "a", "c", "a"]:
+        bump(counts, w)
+    print(counts, counts == {"a": 3, "b": 1, "c": 1}, counts == {"a": 3}, counts != {"a": 3, "b": 1, "c": 2})
+    # CHECK-NEXT: {'a': 3, 'b': 1, 'c': 1} true false true
+
+    # Growth and removal: 20000 keys in, every other one out.
+    big = build(20000)
+    total = 0
+    for k, v in big.items():
+        total += k + len(v)
+    for i in range(0, 20000, 2):
+        big.pop(i)
+    print(len(big), total, big[19999], 4 in big, 5 in big)
+    # CHECK-NEXT: 10000 200078890 19999 false true
+
+    # Lists and maps as values: changed in place through `m[k]`.
+    groups: map{unordered}[string, list[int]] = {}
+    groups["even"] = []
+    groups["odd"] = []
+    for i in range(6):
+        if i % 2 == 0:
+            groups["even"].append(i)
+        else:
+            groups["odd"] += [i]
+    print(groups)
+    # CHECK-NEXT: {'even': [0, 2, 4], 'odd': [1, 3, 5]}
+    nested: map{unordered}[string, map{unordered}[string, int]] = {"x": {"a": 1}}
+    nested["x"]["b"] = 2
+    inner = nested["x"]
+    inner["c"] = 3
+    deep = copy(nested)
+    deep["x"]["a"] = 100
+    print(nested, len(nested["x"]), deep["x"]["a"], FROZEN)
+    # CHECK-NEXT: {'x': {'a': 1, 'b': 2, 'c': 3}} 3 100 {'a': [1, 2]}
+
+    # `m[k] += v` looks `k` up again after evaluating `v`, which may change the map.
+    words: map{unordered}[string, string] = {"x": "a"}
+    words["x"] += sneaky(words)
+    print(words, str(words))
+    # CHECK-NEXT: {'x': 'a!'} {'x': 'a!'}
+
+    # Other key types.
+    floats: map{unordered}[float, bool] = {-0.5: false, 1.5: true}
+    small: map{unordered}[int{8}, uint{16}] = {-3: 7, 4: 65535}
+    flags: map{unordered}[int, string] = {0: "no", 1: "yes"}
+    print(floats[1.5], floats, small, small[-3], flags[1])
+    # CHECK-NEXT: true {-0.5: false, 1.5: true} {-3: 7, 4: 65535} 7 yes
+
+    empty: map{unordered}[string, int] = {}
+    print(empty, len(empty), empty == {})
+    # CHECK-NEXT: {} 0 true
+
+    # Loops can break and continue; values can change during a loop (keys can't).
+    for k in counts:
+        counts[k] = counts[k] * 10
+        if k == "b":
+            continue
+        if k == "c":
+            break
+        print("loop", k)
+    print(counts)
+    # CHECK-NEXT: loop a
+    # CHECK-NEXT: {'a': 30, 'b': 10, 'c': 10}
+    # CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

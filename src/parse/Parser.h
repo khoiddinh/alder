@@ -30,6 +30,10 @@ private:
     // ---- token access ----
     const Token& cur() const { return tokens_[pos_]; }
     const Token& peekAhead(size_t n) const;
+    /// `ordered` or `unordered`, the modifier words of `map` and `set` (not keywords).
+    static bool isModifierWord(const Token& tok) {
+        return tok.is(TokenKind::Identifier) && (tok.text == "ordered" || tok.text == "unordered");
+    }
     bool check(TokenKind kind) const { return cur().kind == kind; }
     bool accept(TokenKind kind);
     const Token& advance();
@@ -81,6 +85,7 @@ private:
     Expr* parsePrimary();
     Expr* parseBracketSuffix(Expr* base, bool isBrace);
     Expr* parseListLiteral();
+    Expr* parseBraceLiteral();
 
     std::vector<Token> tokens_;
     size_t pos_ = 0;

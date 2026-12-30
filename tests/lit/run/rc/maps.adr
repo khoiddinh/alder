@@ -1,0 +1,43 @@
+# Counting maps and sets: copies hand over a map nothing else sees and deep-copy a shared one,
+# `final` freezes in place when it can, and keys and values are released on removal,
+# replacement and free. The allocation count shows which copies happened.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+registry: map[string, list[int]] = {}
+
+fn fresh() -> map[string, list[int]]:
+    return {"a": [1], "b": [2]}
+
+fn grow(ref m: map[string, list[int]]) -> void:
+    m = {"new": [0]}
+
+fn keep(copy m: map[string, list[int]]) -> int:
+    m["mine"] = [9]
+    return len(m)
+
+fn main() -> void:
+    owned = copy(fresh())          # 1 map + 2 lists, handed over: no copy
+    shared = owned
+    deep = copy(shared)            # shared: 1 map + 2 lists copied
+    deep["a"].append(5)
+    print(owned, deep)
+    # CHECK: {'a': [1], 'b': [2]} {'a': [1, 5], 'b': [2]}
+    final frozen = fresh()         # 3 more, frozen in place
+    print(keep(owned), owned)      # a deep copy for the parameter: 3, plus [9]
+    # CHECK-NEXT: 3 {'a': [1], 'b': [2]}
+    grow(ref owned)                # 1 map + 1 list; the old map is still held by `shared`
+    print(owned, shared, frozen)
+    # CHECK-NEXT: {'new': [0]} {'a': [1], 'b': [2]} {'a': [1], 'b': [2]}
+    registry["x"] = [1, 2]         # 1 list (the registry map is the 1 global)
+    registry["x"] = [3]            # 1 list; [1, 2] is released
+    names = {"ann", "bo"}          # 1 set
+    names.remove("ann")
+    words: map[string, string] = {}
+    words["k" + "1"] = "v" + "1"   # 1 map, 2 strings
+    words["k1"] = "w"              # the old value is released
+    print(registry, names, words)
+    # CHECK-NEXT: {'x': [3]} {'bo'} {'k1': 'w'}
+
+# CHECK-NEXT: rc-stats: 22 allocated, 22 freed, 0 live

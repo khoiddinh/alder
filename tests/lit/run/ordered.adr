@@ -1,0 +1,49 @@
+# Ordered maps and sets keep their keys sorted, whatever order they go in, and offer
+# `first`, `last` and `range(lo, hi)` (the keys in [lo, hi)).
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    scores: map{ordered}[string, int] = {"cat": 3, "ann": 9, "bo": 2}
+    scores["al"] = 1
+    print(scores, scores.first(), scores.last(), scores.range("ann", "c"))
+    # CHECK: {'al': 1, 'ann': 9, 'bo': 2, 'cat': 3} al cat ['ann', 'bo']
+    for name, score in scores.items():
+        print(name, score)
+    # CHECK-NEXT: al 1
+    # CHECK-NEXT: ann 9
+    # CHECK-NEXT: bo 2
+    # CHECK-NEXT: cat 3
+
+    nums: set{ordered}[int] = {5, -3, 12, 0}
+    for i in range(1000, 0, -7):
+        nums.add(i)
+    print(nums.first(), nums.last(), len(nums), nums.range(-10, 6))
+    # CHECK-NEXT: -3 1000 147 [-3, 0, 5]
+    previous = -100
+    sorted = true
+    for x in nums:
+        if x <= previous:
+            sorted = false
+        previous = x
+    print(sorted)
+    # CHECK-NEXT: true
+
+    # Removing most keys keeps the rest in order.
+    for i in range(1000, 0, -7):
+        if i % 3 != 0:
+            nums.remove(i)
+    print(nums.range(0, 100))
+    # CHECK-NEXT: [0, 5, 6, 12, 27, 48, 69, 90]
+
+    temps: map{ordered}[float, string] = {2.5: "warm", -1.0: "cold", 0.0: "zero"}
+    sizes: set{ordered}[uint{8}] = {200, 3, 255}
+    print(temps, temps.first(), sizes, sizes.last())
+    # CHECK-NEXT: {-1.0: 'cold', 0.0: 'zero', 2.5: 'warm'} -1.0 {3, 200, 255} 255
+
+    # A literal takes its kind from where it goes.
+    s: set{ordered}[string] = {"b", "c", "a"}
+    print(s, s == {"c", "b", "a"})
+    # CHECK-NEXT: {'a', 'b', 'c'} true
+    # CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

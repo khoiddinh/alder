@@ -289,6 +289,7 @@ Token Lexer::scanToken() {
     case '+': return make(match('=') ? TokenKind::PlusAssign : TokenKind::Plus, begin);
     case '*': return make(match('=') ? TokenKind::StarAssign : TokenKind::Star, begin);
     case '/': return make(match('=') ? TokenKind::SlashAssign : TokenKind::Slash, begin);
+    case '%': return make(match('=') ? TokenKind::PercentAssign : TokenKind::Percent, begin);
     case '-':
         if (match('>')) return make(TokenKind::Arrow, begin);
         return make(match('=') ? TokenKind::MinusAssign : TokenKind::Minus, begin);

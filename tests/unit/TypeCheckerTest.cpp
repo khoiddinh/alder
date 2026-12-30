@@ -94,6 +94,18 @@ TEST(TypeTest, TypesAreInterned) {
     EXPECT_EQ(t.floatN(32)->str(), "float{32}");
 }
 
+TEST(TypeTest, MapsAndSetsAreInternedByOrdering) {
+    TypeContext t;
+    EXPECT_EQ(t.map(t.stringType(), t.intType(), false), t.map(t.stringType(), t.intType(), false));
+    EXPECT_NE(t.map(t.stringType(), t.intType(), false), t.map(t.stringType(), t.intType(), true));
+    EXPECT_NE(t.set(t.intType(), false), t.set(t.intType(), true));
+    EXPECT_NE(static_cast<const void*>(t.set(t.intType(), false)), t.list(t.intType()));
+    EXPECT_EQ(t.map(t.stringType(), t.list(t.intType()), true)->str(), "map{ordered}[string, list[int]]");
+    EXPECT_EQ(t.set(t.floatType(), false)->str(), "set[float]");
+    EXPECT_EQ(t.map(t.intType(), t.boolType(), false)->keyType(), t.intType());
+    EXPECT_EQ(t.set(t.intType(), false)->keyType(), t.intType());
+}
+
 // ---- inference ----
 
 TEST(TypeCheckerTest, InfersLocalTypes) {

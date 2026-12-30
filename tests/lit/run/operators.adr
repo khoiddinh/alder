@@ -43,3 +43,15 @@ fn main() -> void:
     m >>>= 60
     print(m)
     # CHECK-NEXT: 15
+    # `%` is Python's: the result has the divisor's sign. The same rules fold constants.
+    print(7 % 3, -7 % 3, 7 % -3, -7 % -3, 6 % -3)
+    # CHECK-NEXT: 1 2 -2 -1 0
+    print(7.5 % 2.0, -7.5 % 2.0, 7.5 % -2.0, -4.0 % 2.0, 4.0 % -2.0)
+    # CHECK-NEXT: 1.5 0.5 -0.5 0.0 -0.0
+    lowest = -9223372036854775807 - 1
+    minus_one = -1
+    r = 17
+    r %= 5
+    narrow: uint{8} = 250
+    print(lowest % minus_one, r, narrow % 7, 10 + 7 % 4 * 2)
+    # CHECK-NEXT: 0 2 5 16

@@ -6,6 +6,7 @@ fn main() -> void:
     a = 1 + 2 * 3
     a = (1 + 2) * 3
     a = a - b - c
+    a = a + b % c * d
     a = -a * b
     a = 1 + 2 << 3
     a = x << 1 < y
@@ -22,6 +23,7 @@ fn main() -> void:
 # CHECK:      assign a = (+ 1 (* 2 3))
 # CHECK-NEXT: assign a = (* (+ 1 2) 3)
 # CHECK-NEXT: assign a = (- (- a b) c)
+# CHECK-NEXT: assign a = (+ a (* (% b c) d))
 # CHECK-NEXT: assign a = (* (neg a) b)
 # CHECK-NEXT: assign a = (<< (+ 1 2) 3)
 # CHECK-NEXT: assign a = (< (<< x 1) y)

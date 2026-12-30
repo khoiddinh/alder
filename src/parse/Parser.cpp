@@ -13,6 +13,7 @@ std::optional<BinaryOp> compoundAssignOp(TokenKind kind) {
     case TokenKind::MinusAssign: return BinaryOp::Sub;
     case TokenKind::StarAssign: return BinaryOp::Mul;
     case TokenKind::SlashAssign: return BinaryOp::Div;
+    case TokenKind::PercentAssign: return BinaryOp::Mod;
     case TokenKind::ShiftLeftAssign: return BinaryOp::Shl;
     case TokenKind::ShiftRightAssign: return BinaryOp::Shr;
     case TokenKind::LogicalShiftRightAssign: return BinaryOp::LShr;
@@ -52,6 +53,7 @@ std::optional<InfixInfo> infixInfo(TokenKind kind) {
     case TokenKind::Minus: return InfixInfo{BinaryOp::Sub, kPrecAdditive};
     case TokenKind::Star: return InfixInfo{BinaryOp::Mul, kPrecMultiplicative};
     case TokenKind::Slash: return InfixInfo{BinaryOp::Div, kPrecMultiplicative};
+    case TokenKind::Percent: return InfixInfo{BinaryOp::Mod, kPrecMultiplicative};
     default: return std::nullopt;
     }
 }
@@ -765,6 +767,13 @@ TypeExpr* Parser::parseType() {
     SourceSpan start = cur().span;
     const Token& nameTok = expect(TokenKind::Identifier, "a type");
     auto* named = ctx_.make<NamedTypeExpr>(start, std::string(nameTok.text));
+    if (check(TokenKind::LBrace) && isModifierWord(peekAhead(1)) && peekAhead(2).is(TokenKind::RBrace)) {
+        advance();
+        const Token& word = advance();
+        named->modifier = std::string(word.text);
+        named->modifierSpan = word.span;
+        advance();
+    }
     if (accept(TokenKind::LBracket)) {
         while (!check(TokenKind::RBracket)) {
             named->args.push_back(parseType());
@@ -794,14 +803,25 @@ std::vector<TypeExpr*> Parser::parseTypeList() {
 // ============================================================================
 
 Expr* Parser::parseExpr(int minPrecedence) {
+    // `in` and `not in` (two tokens) are comparisons; other operators are one token.
+    auto currentInfix = [&]() -> std::optional<InfixInfo> {
+        if (check(TokenKind::KwIn)) return InfixInfo{BinaryOp::In, kPrecComparison};
+        if (check(TokenKind::KwNot) && peekAhead(1).is(TokenKind::KwIn))
+            return InfixInfo{BinaryOp::NotIn, kPrecComparison};
+        return infixInfo(cur().kind);
+    };
+    auto skipInfix = [&](const InfixInfo& info) {
+        advance();
+        if (info.op == BinaryOp::NotIn) advance();
+    };
     SourceSpan start = cur().span;
     Expr* lhs = parsePrefix();
     while (true) {
-        std::optional<InfixInfo> info = infixInfo(cur().kind);
+        std::optional<InfixInfo> info = currentInfix();
         if (!info || info->precedence <= minPrecedence) break;
-        advance();
+        skipInfix(*info);
         Expr* rhs = parseExpr(info->precedence);
-        std::optional<InfixInfo> next = infixInfo(cur().kind);
+        std::optional<InfixInfo> next = currentInfix();
         bool chained = info->precedence == kPrecComparison && next && next->precedence == kPrecComparison;
         if (!chained) {
             lhs = ctx_.make<BinaryExpr>(spanFrom(start), info->op, lhs, rhs);
@@ -812,10 +832,10 @@ Expr* Parser::parseExpr(int minPrecedence) {
         chain->operands = {lhs, rhs};
         chain->ops = {info->op};
         while (next && next->precedence == kPrecComparison) {
-            advance();
+            skipInfix(*next);
             chain->ops.push_back(next->op);
             chain->operands.push_back(parseExpr(kPrecComparison));
-            next = infixInfo(cur().kind);
+            next = currentInfix();
         }
         chain->span = spanFrom(start);
         lhs = chain;
@@ -879,6 +899,7 @@ Expr* Parser::parsePrimary() {
         return inner;
     }
     case TokenKind::LBracket: return parseListLiteral();
+    case TokenKind::LBrace: return parseBraceLiteral();
     // An Error token was already reported by the lexer: fail() abandons the statement quietly.
     default: fail("expected an expression, found " + describeCurrent());
     }
@@ -894,6 +915,36 @@ Expr* Parser::parseListLiteral() {
     expect(TokenKind::RBracket, "']' to close the list");
     list->span = spanFrom(start);
     return list;
+}
+
+Expr* Parser::parseBraceLiteral() {
+    // `{}` and `{k: v, ...}` are maps; `{a, b, ...}` is a set. The first entry decides.
+    SourceSpan start = advance().span;
+    if (accept(TokenKind::RBrace)) return ctx_.make<MapLiteralExpr>(spanFrom(start));
+    Expr* first = parseExpr();
+    if (accept(TokenKind::Colon)) {
+        auto* map = ctx_.make<MapLiteralExpr>(start);
+        map->keys.push_back(first);
+        map->values.push_back(parseExpr());
+        while (accept(TokenKind::Comma)) {
+            if (check(TokenKind::RBrace)) break;
+            map->keys.push_back(parseExpr());
+            expect(TokenKind::Colon, "':' between a key and its value");
+            map->values.push_back(parseExpr());
+        }
+        expect(TokenKind::RBrace, "'}' to close the map");
+        map->span = spanFrom(start);
+        return map;
+    }
+    auto* set = ctx_.make<SetLiteralExpr>(start);
+    set->elements.push_back(first);
+    while (accept(TokenKind::Comma)) {
+        if (check(TokenKind::RBrace)) break;
+        set->elements.push_back(parseExpr());
+    }
+    expect(TokenKind::RBrace, "'}' to close the set");
+    set->span = spanFrom(start);
+    return set;
 }
 
 Expr* Parser::parsePostfix(Expr* base) {
@@ -949,6 +1000,13 @@ Expr* Parser::parseBracketSuffix(Expr* base, bool isBrace) {
         if (check(TokenKind::Comma))
             fail("expected ':' (for a view like `xs{1:3}`) or '}' (for a size like `int{32}`)");
         expect(close, closeWhat);
+        // `set{ordered}`: a modifier word, not a name to look up.
+        auto* name = llvm::dyn_cast<NameExpr>(first);
+        if (name && (name->name == "ordered" || name->name == "unordered")) {
+            auto* sized = ctx_.make<SizedExpr>(spanFrom(start), base, nullptr);
+            sized->modifier = name->name;
+            return sized;
+        }
         return ctx_.make<SizedExpr>(spanFrom(start), base, first);
     }
     auto* index = ctx_.make<IndexExpr>(start, base);

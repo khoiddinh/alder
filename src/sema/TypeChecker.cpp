@@ -184,6 +184,31 @@ const Type* TypeChecker::typeFrom(TypeExpr* type) {
             return types_.intN(bits, n == "int");
         }
         noSize();
+        if (!named->modifier.empty() && n != "map" && n != "set")
+            diags_.error(named->modifierSpan, "only `map` and `set` take `{" + named->modifier + "}`");
+        if (n == "map" || n == "set") {
+            bool isMap = n == "map";
+            size_t wanted = isMap ? 2 : 1;
+            if (named->args.size() != wanted) {
+                diags_.error(named->span, isMap ? "`map` needs a key type and a value type, like `map[string, int]`"
+                                                : "`set` needs one type argument, like `set[int]`");
+                return types_.errorType();
+            }
+            bool ordered = named->modifier == "ordered";
+            const Type* key = typeFrom(named->args[0]);
+            const Type* value = isMap ? typeFrom(named->args[1]) : key;
+            for (size_t k = 0; k < wanted; ++k) {
+                const Type* t = k == 0 ? key : value;
+                if (t->is(TypeKind::Void)) {
+                    diags_.error(named->args[k]->span, "`void` can't be stored in a " + n);
+                    return types_.errorType();
+                }
+            }
+            if (key->isError() || value->isError()) return types_.errorType();
+            if (!checkKeyType(key, ordered, named->args[0]->span, isMap ? "a key" : "an element"))
+                return types_.errorType();
+            return isMap ? types_.map(key, value, ordered) : types_.set(key, ordered);
+        }
         if (n == "bool" || n == "string" || n == "void") {
             noArgs();
             if (n == "bool") return types_.boolType();
@@ -366,7 +391,7 @@ void TypeChecker::checkCondition(Expr* cond, const char* what) {
     const Type* t = synth(cond);
     if (t->isError() || t->is(TypeKind::Bool)) return;
     auto d = diags_.error(cond->span, std::string(what) + " must be a `bool`, but this is " + quoted(t));
-    if (t->is(TypeKind::List) || t->is(TypeKind::View) || t->is(TypeKind::String))
+    if (t->is(TypeKind::List) || t->is(TypeKind::View) || t->is(TypeKind::String) || t->isMapOrSet())
         d.help("there's no implicit truthiness; to test for empty, write `len(x) > 0`");
     else if (t->isNumeric())
         d.help("there's no implicit truthiness; write a comparison like `x != 0`");
@@ -638,6 +663,9 @@ void TypeChecker::checkFor(ForStmt* loop) {
     auto* callee = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
     bool isEnumerate =
         callee && callee->symbol && callee->symbol->kind == SymbolKind::BuiltinFunction && callee->name == "enumerate";
+    // `m.items()` gives (key, value) pairs.
+    auto* method = call ? dyn_cast<MemberExpr>(call->callee) : nullptr;
+    bool isItems = method && method->member == "items";
 
     const Type* t;
     {
@@ -647,9 +675,17 @@ void TypeChecker::checkFor(ForStmt* loop) {
 
     const Type* elem = types_.errorType();
     Expr* source = loop->iterable;
+    isItems = isItems && t->is(TypeKind::Map);
     if (isEnumerate) {
         source = call->args.empty() ? nullptr : call->args[0].value;
         elem = t; // synthBuiltinCall returns the element type for enumerate
+    } else if (isItems) {
+        source = method->base;
+        elem = t->elem;
+    } else if (t->is(TypeKind::Map)) {
+        elem = t->key;
+    } else if (t->is(TypeKind::Set)) {
+        elem = t->elem;
     } else if (t->is(TypeKind::List) || t->is(TypeKind::View) || t->is(TypeKind::Channel)) {
         elem = t->elem;
     } else if (t->is(TypeKind::String)) {
@@ -667,12 +703,20 @@ void TypeChecker::checkFor(ForStmt* loop) {
     std::vector<const Type*> bindingTypes;
     if (isEnumerate)
         bindingTypes = {types_.intType(), elem};
+    else if (isItems)
+        bindingTypes = {t->key, elem};
     else
         bindingTypes = {elem};
 
     if (loop->bindings.size() != bindingTypes.size() && !t->isError()) {
         if (isEnumerate)
             diags_.error(loop->span, "`enumerate` gives two values; write `for i, x in enumerate(...)`");
+        else if (isItems)
+            diags_.error(loop->span, "`items()` gives two values; write `for k, v in m.items():`");
+        else if (t->is(TypeKind::Map))
+            diags_.error(loop->bindings[1].nameSpan, "looping over a map gives its keys, so it needs one loop variable")
+                .help("to get the values too, write `for k, v in " + std::string(sources_.text(loop->iterable->span)) +
+                      ".items():`");
         else
             diags_
                 .error(loop->bindings[1].nameSpan, "this loop gives one value per step, so it needs one loop variable")
@@ -703,7 +747,8 @@ void TypeChecker::checkFor(ForStmt* loop) {
         }
         if (b.symbol) {
             b.symbol->type = bt;
-            bool isElement = !isEnumerate || k == 1;
+            // A map's keys can never be modified in place (they're numbers and strings), only its values.
+            bool isElement = isItems ? k == 1 : (!isEnumerate || k == 1);
             b.symbol->readOnly = isElement && sourceReadOnly && (bt->isModifiableHeap() || b.isRef);
         }
     }
