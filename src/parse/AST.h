@@ -2,6 +2,7 @@
 
 #include "basic/SourceManager.h"
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -242,6 +243,9 @@ enum class BinaryOp { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, In, NotIn
 
 const char* unaryOpSpelling(UnaryOp op);
 const char* binaryOpSpelling(BinaryOp op);
+/// The method a class defines to support the operator (`__add__`, `__lt__`; `!=` uses
+/// `__eq__`), or null.
+const char* binaryOpDunder(BinaryOp op);
 
 class UnaryExpr : public Expr {
 public:
@@ -352,6 +356,10 @@ public:
     explicit ErrorExpr(SourceSpan span) : Expr(NodeKind::ErrorExpr, span) {}
     ALDER_NODE_CLASSOF(ErrorExpr)
 };
+
+/// Call `visit` on each direct subexpression of `expr`, in evaluation order (type arguments
+/// and sizes, which aren't evaluated, are skipped).
+void forEachChild(Expr* expr, const std::function<void(Expr*)>& visit);
 
 // ============================================================================
 // Patterns (match cases)

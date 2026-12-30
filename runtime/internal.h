@@ -37,6 +37,8 @@ static inline void rt_release(AlderObject* obj) {
 /// list, map or set; strings are immutable and shared).
 static inline int rt_holds_modifiable(const AlderTypeInfo* elem) { return elem && elem->kind != ALDER_KIND_STRING; }
 
+static inline int rt_is_object(const AlderObject* obj) { return obj->type->kind == ALDER_KIND_CLASS; }
+
 // ---- deep copy, uniqueness and freezing, for every kind of object ----
 
 typedef struct CopyMemo CopyMemo;
@@ -51,6 +53,13 @@ void rt_map_free_contents(AlderMap* m);
 AlderObject* rt_map_deep_copy(AlderMap* m, CopyMemo* memo, int nested);
 int rt_map_deeply_unique(const AlderMap* m);
 void rt_map_freeze(AlderMap* m);
+
+// ---- class instances (object.c) ----
+
+void rt_object_free_fields(AlderObject* obj);
+AlderObject* rt_object_deep_copy(AlderObject* obj, CopyMemo* memo);
+int rt_object_deeply_unique(const AlderObject* obj);
+void rt_object_freeze(AlderObject* obj);
 
 // ---- formatting ----
 

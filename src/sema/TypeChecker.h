@@ -74,6 +74,11 @@ private:
     const Type* fieldType(Symbol* field);
     void checkGlobal(Stmt* stmt);
     void checkClass(ClassDecl* cls);
+    // ---- class rules (TypeCheckerClasses.cpp) ----
+    /// Overrides, interface conformance and field defaults, then `checkInitializer`.
+    void checkClassRules(ClassDecl* cls);
+    /// `__init__` sets every field (and calls the base `__init__`) before using `self`.
+    void checkInitializer(ClassDecl* cls, FuncDecl* init);
     void checkFunction(FuncDecl* fn, Symbol* ownerType);
     bool isGenericContext(FuncDecl* fn, Symbol* ownerType) const;
 

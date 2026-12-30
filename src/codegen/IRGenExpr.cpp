@@ -55,6 +55,7 @@ llvm::Value* IRGen::emitRaw(Expr* expr) {
     case NodeKind::Binary: return emitBinary(cast<BinaryExpr>(expr));
     case NodeKind::CompareChain: return emitCompareChain(cast<CompareChainExpr>(expr));
     case NodeKind::Call: return emitCall(cast<CallExpr>(expr));
+    case NodeKind::Member: return emitMember(cast<MemberExpr>(expr));
     default: llvm_unreachable("expression rejected by checkSupported");
     }
 }
@@ -105,6 +106,7 @@ llvm::Constant* IRGen::emitConstant(const ConstValue& value, const Type* type) {
 llvm::Value* IRGen::emitUnary(UnaryExpr* un) {
     llvm::Value* operand = emitExpr(un->operand);
     if (un->op == UnaryOp::Not) return builder_.CreateNot(operand, "not");
+    if (hasDunders(un->operand->type)) return emitDunderCall(operand, un->operand->type, "__neg__", {});
     if (un->type->is(TypeKind::Float)) return builder_.CreateFNeg(operand, "neg");
     return builder_.CreateNeg(operand, "neg"); // wraps on overflow until §17
 }
@@ -125,11 +127,13 @@ llvm::Value* IRGen::emitBinary(BinaryExpr* bin) {
     llvm::Value* lhs = emitExpr(bin->lhs);
     llvm::Value* rhs = emitExpr(bin->rhs);
     const Type* type = bin->lhs->type;
+    if (hasDunders(type)) return emitDunderCall(lhs, type, binaryOpDunder(bin->op), {rhs}, {bin->rhs->type});
     if (type->is(TypeKind::String) || type->is(TypeKind::List)) return emitConcat(lhs, rhs, type);
     return emitArithmetic(bin->op, lhs, rhs, type, bin->span);
 }
 
 llvm::Value* IRGen::emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
+    if (hasDunders(type)) return emitDunderCall(lhs, type, binaryOpDunder(op), {rhs}); // `v += w`
     if (op == BinaryOp::Shl || op == BinaryOp::Shr || op == BinaryOp::LShr) return emitShift(op, lhs, rhs, type, at);
     if (type->is(TypeKind::Float)) {
         switch (op) {
@@ -241,6 +245,14 @@ llvm::Value* IRGen::emitLogical(BinaryExpr* bin) {
 
 llvm::Value* IRGen::emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
     using P = llvm::CmpInst::Predicate;
+    if (type->is(TypeKind::Class) || type->is(TypeKind::Interface)) {
+        // The class's dunder (`__lt__`, `__eq__`, …); `!=` is `not ==`, and `==` without
+        // `__eq__` is identity, as in Python.
+        if (type->is(TypeKind::Class) && op != BinaryOp::Eq && op != BinaryOp::Ne)
+            return emitDunderCall(lhs, type, binaryOpDunder(op), {rhs});
+        llvm::Value* equal = emitEquals(lhs, rhs, type, location(at));
+        return op == BinaryOp::Ne ? builder_.CreateNot(equal, "ne") : equal;
+    }
     if (type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View) || type->isMapOrSet()) {
         // Strings, lists, views, maps and sets: `==`/`!=` by contents; strings also order (by
         // code point).
@@ -341,7 +353,10 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
     if (isa<SizedExpr>(call->callee)) // int{32}(x) and friends
         return emitConversion(emitExpr(call->args[0].value), call->args[0].value->type, call->type);
     if (auto* member = dyn_cast<MemberExpr>(call->callee)) { // xs.append(v), xs.pop(), xs.pop(i)
-        if (member->base->type->isMapOrSet()) return emitMapMethod(call, member);
+        const Type* base = member->base->type;
+        if (member->staticMember || !base || base->is(TypeKind::Class) || base->is(TypeKind::Interface))
+            return emitMethodCall(call, member);
+        if (base->isMapOrSet()) return emitMapMethod(call, member);
         if (member->member == "append") {
             llvm::Value* list = emitExpr(member->base);
             emitAppend(list, emitOwned(call->args[0].value, member->base->type->elem), member->base->type);
@@ -359,24 +374,31 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
     if (sym->kind == SymbolKind::BuiltinFunction) return emitBuiltinCall(call, sym->name);
     if (sym->kind == SymbolKind::BuiltinType) // int(x), float(x)
         return emitConversion(emitExpr(call->args[0].value), call->args[0].value->type, call->type);
+    if (sym->kind == SymbolKind::Class) return emitConstruct(call, sym);
     return emitUserCall(call, cast<FuncDecl>(sym->decl));
 }
 
 llvm::Value* IRGen::emitUserCall(CallExpr* call, FuncDecl* fn) {
-    const Signature& sig = checker_.signature(fn);
+    return emitCallWith(call, checker_.signature(fn), functions_.at(fn), nullptr, "");
+}
 
-    // A `ref` element (`f(ref xs[i])`) is passed by write-back: the element is copied into a
-    // temporary, the callee gets the temporary's address, and the value is stored back after
-    // the call (checking the index again, since the callee may have shrunk the list).
+llvm::Value* IRGen::emitCallWith(CallExpr* call, const Signature& sig, llvm::FunctionCallee callee, llvm::Value* self,
+                                 const char* name) {
+    // A `ref` element (`f(ref xs[i])`) or field (`f(ref p.x)`) is passed by write-back: its value
+    // is copied into a temporary, the callee gets the temporary's address, and the value is
+    // stored back after the call (for an element, checking the index again, since the callee
+    // may have shrunk the list).
     struct WriteBack {
         llvm::Value* temp;
         llvm::Value* base;
-        llvm::Value* index;
-        IndexExpr* expr;
+        llvm::Value* index; // null for a field
+        Expr* expr;
+        const Type* type;
     };
     std::vector<WriteBack> writeBacks;
 
     std::vector<llvm::Value*> args;
+    if (self) args.push_back(self);
     for (size_t k = 0; k < call->args.size(); ++k) {
         Expr* arg = call->args[k].value;
         const Type* paramType = sig.params[k];
@@ -391,8 +413,20 @@ llvm::Value* IRGen::emitUserCall(CallExpr* call, FuncDecl* fn) {
                 llvm::Value* element = builder_.CreateLoad(lower(seqType->elem), address);
                 if (isCounted(seqType->elem)) emitRetain(element, seqType->elem); // the temporary's count
                 builder_.CreateStore(element, temp);
-                writeBacks.push_back({temp, base, i, index});
+                writeBacks.push_back({temp, base, i, index, seqType->elem});
                 args.push_back(temp);
+            } else if (auto* member = dyn_cast<MemberExpr>(arg); member && !member->staticMember) {
+                llvm::Value* obj = emitExpr(member->base);
+                const ClassLayout& layout = layoutOf(member->base->type->decl);
+                const Symbol* field = member->base->type->decl->findMember(member->member);
+                llvm::Value* temp = createSlot(lower(paramType), "ref.temp");
+                llvm::Value* value = builder_.CreateLoad(lower(paramType), fieldAddress(obj, layout, field));
+                if (isCounted(paramType)) emitRetain(value, paramType);
+                builder_.CreateStore(value, temp);
+                writeBacks.push_back({temp, obj, nullptr, member, paramType});
+                args.push_back(temp);
+            } else if (auto* member = dyn_cast<MemberExpr>(arg)) {
+                args.push_back(slotFor(member->staticMember)); // a static field is a global
             } else {
                 args.push_back(slotFor(cast<NameExpr>(arg)->symbol)); // the variable's own storage
             }
@@ -405,13 +439,20 @@ llvm::Value* IRGen::emitUserCall(CallExpr* call, FuncDecl* fn) {
         case ParamMode::Final: args.push_back(emitExprAs(arg, paramType)); break;
         }
     }
-    llvm::CallInst* result = builder_.CreateCall(functions_.at(fn), args);
+    llvm::CallInst* result = builder_.CreateCall(callee, args);
+    if (!result->getType()->isVoidTy()) result->setName(name);
     for (WriteBack& w : writeBacks) {
-        const Type* seqType = w.expr->base->type;
-        llvm::Value* address = elementAddress(w.base, seqType, w.index, w.expr->indices[0]->type, w.expr->span);
-        storeValue(builder_.CreateLoad(lower(seqType->elem), w.temp), address, seqType->elem);
+        llvm::Value* address;
+        if (auto* index = dyn_cast<IndexExpr>(w.expr)) {
+            address = elementAddress(w.base, index->base->type, w.index, index->indices[0]->type, index->span);
+        } else {
+            auto* member = cast<MemberExpr>(w.expr);
+            const Symbol* cls = member->base->type->decl;
+            address = fieldAddress(w.base, layoutOf(cls), cls->findMember(member->member));
+        }
+        storeValue(builder_.CreateLoad(lower(w.type), w.temp), address, w.type);
     }
-    return sig.ret->is(TypeKind::Void) ? nullptr : result;
+    return result->getType()->isVoidTy() ? nullptr : result;
 }
 
 llvm::Value* IRGen::emitBuiltinCall(CallExpr* call, const std::string& name) {

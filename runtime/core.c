@@ -106,7 +106,9 @@ static void retain_elements(const AlderList* list, int64_t start, int64_t count)
 
 void alder_free(AlderObject* obj) {
     ++alder_thread.frees;
-    if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET) {
+    if (rt_is_object(obj)) {
+        rt_object_free_fields(obj);
+    } else if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET) {
         rt_map_free_contents((AlderMap*)obj);
     } else if (obj->type->kind == ALDER_KIND_LIST) {
         AlderList* list = (AlderList*)obj;
@@ -170,6 +172,7 @@ AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
         retain(seen);
         return seen;
     }
+    if (rt_is_object(obj)) return rt_object_deep_copy(obj, memo);
     if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET)
         return rt_map_deep_copy((AlderMap*)obj, memo, nested);
     AlderList* list = (AlderList*)obj;
@@ -205,6 +208,7 @@ AlderObject* alder_deep_copy(AlderObject* obj) {
 int rt_deeply_unique(const AlderObject* obj) {
     if (obj->type->kind == ALDER_KIND_STRING) return 1;
     if (obj->rc != 1 || (obj->flags & (RT_SLOW_FLAGS | ALDER_OBJ_FROZEN))) return 0;
+    if (rt_is_object(obj)) return rt_object_deeply_unique(obj);
     if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET)
         return rt_map_deeply_unique((const AlderMap*)obj);
     const AlderList* list = (const AlderList*)obj;
@@ -223,7 +227,12 @@ AlderObject* alder_take_or_copy(AlderObject* obj) {
 
 void rt_freeze(AlderObject* obj) {
     if (obj->type->kind == ALDER_KIND_STRING) return; // already unmodifiable
+    if (obj->flags & ALDER_OBJ_FROZEN) return;        // done already (objects can form cycles)
     obj->flags |= ALDER_OBJ_FROZEN;
+    if (rt_is_object(obj)) {
+        rt_object_freeze(obj);
+        return;
+    }
     if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET) {
         rt_map_freeze((AlderMap*)obj);
         return;

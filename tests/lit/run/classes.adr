@@ -1,0 +1,77 @@
+# Classes: fields with defaults, `__init__` and `super().__init__`, static fields and
+# methods, overriding (every method is virtual), `super().m()`, a list of base class values,
+# fields passed as `ref`, and the default `print` of an object.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+class Animal:
+    name: string
+    legs: int = 4
+    tags: list[string] = []
+    static count: int = 0
+
+    fn __init__(self, name: string) -> void:
+        self.name = name
+        Animal.count += 1
+
+    fn speak(self) -> string:
+        return self.name + " makes a sound"
+
+    fn describe(self) -> string:
+        return self.speak() + " on " + str(self.legs) + " legs"
+
+    static fn make_default() -> Animal:
+        return Animal("nobody")
+
+class Dog(Animal):
+    tricks: int = 0
+    fn __init__(self, name: string) -> void:
+        super().__init__(name)
+        self.tags.append("dog")
+
+    fn speak(self) -> string:
+        return self.name + " barks"
+
+class Bird(Animal):
+    fn __init__(self, name: string) -> void:
+        super().__init__(name)
+        self.legs = 2
+
+    fn speak(self) -> string:
+        return super().speak() + " and sings"
+
+fn introduce(a: Animal) -> void:
+    print(a.describe())
+
+fn bump(ref n: int) -> void:
+    n += 10
+
+fn main() -> void:
+    a = Animal("generic")
+    d = Dog("rex")
+    b = Bird("tweety")
+    introduce(a)
+    introduce(d)
+    introduce(b)
+    zoo: list[Animal] = [a, d, b, Animal.make_default()]
+    for x in zoo:
+        print(x.speak())
+    d.tricks += 2
+    bump(ref d.tricks)
+    bump(ref Animal.count)
+    print(d.tricks, Animal.count, d.tags, a.tags, len(zoo))
+    print(d)
+    d.name = "max"
+    print(zoo[1].name)
+
+# CHECK:      generic makes a sound on 4 legs
+# CHECK-NEXT: rex barks on 4 legs
+# CHECK-NEXT: tweety makes a sound and sings on 2 legs
+# CHECK-NEXT: generic makes a sound
+# CHECK-NEXT: rex barks
+# CHECK-NEXT: tweety makes a sound and sings
+# CHECK-NEXT: nobody makes a sound
+# CHECK-NEXT: 12 14 ['dog'] [] 4
+# CHECK-NEXT: <Dog object>
+# CHECK-NEXT: max

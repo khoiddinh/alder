@@ -64,6 +64,8 @@ llvm::Constant* IRGen::elementTypeInfo(const Type* elem) {
     if (elem->is(TypeKind::String)) return module_->getOrInsertGlobal("alder_string_type", typeInfoTy_);
     if (elem->is(TypeKind::List) || elem->isMapOrSet()) return typeInfo(elem);
     if (elem->is(TypeKind::View)) return viewTypeInfo(elem); // the runtime only needs to know it holds a list
+    if (elem->is(TypeKind::Class) && !elem->isStruct()) return layoutOf(elem->decl).info;
+    if (elem->is(TypeKind::Interface)) return interfaceTypeInfo(elem);
     return llvm::ConstantPointerNull::get(builder_.getPtrTy());
 }
 
@@ -217,6 +219,7 @@ llvm::Value* IRGen::emitIndex(IndexExpr* index) {
     Expr* i = index->indices[0];
     llvm::Value* baseValue = emitExpr(base);
     llvm::Value* indexValue = emitExpr(i);
+    if (hasDunders(base->type)) return emitDunderCall(baseValue, base->type, "__getitem__", {indexValue}, {i->type});
     if (base->type->is(TypeKind::String))
         return builder_.CreateCall(runtime(Runtime::StrIndex),
                                    {baseValue, toIndex(indexValue, i->type), location(index->span)}, "char");
@@ -290,6 +293,7 @@ llvm::Value* IRGen::emitLen(llvm::Value* value, const Type* type) {
         return builder_.CreateLoad(i64, builder_.CreateStructGEP(stringTy_, value, kStringChars), "len");
     if (type->is(TypeKind::View)) return builder_.CreateExtractValue(value, kViewLen, "len");
     if (type->isMapOrSet()) return builder_.CreateLoad(i64, builder_.CreateStructGEP(mapTy_, value, 1), "len");
+    if (hasDunders(type)) return emitDunderCall(value, type, "__len__", {});
     return builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, value, kListLen), "len");
 }
 

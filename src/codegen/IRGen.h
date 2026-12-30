@@ -40,12 +40,14 @@ struct IRGenOptions {
 /// element access is generated inline for each element type; the runtime only allocates,
 /// grows and copies.
 ///
-/// Strings, lists and views are reference counted (see IRGenRefCount.cpp for the rules).
+/// Strings, lists, views, maps, sets and objects are reference counted (see IRGenRefCount.cpp
+/// for the rules).
 ///
 /// The code is split by topic: IRGen.cpp (support check, declarations, statements),
 /// IRGenExpr.cpp (scalar expressions and calls), IRGenHeap.cpp (strings, lists, views, loops
-/// over them), IRGenMaps.cpp (maps and sets), IRGenFormat.cpp (`print`, `str`, equality of
-/// lists), IRGenRefCount.cpp (ownership, cleanup and copying).
+/// over them), IRGenMaps.cpp (maps and sets), IRGenClasses.cpp (objects, methods, interfaces),
+/// IRGenFormat.cpp (`print`, `str`, equality), IRGenRefCount.cpp (ownership, cleanup and
+/// copying).
 class IRGen {
 public:
     using Options = IRGenOptions;
@@ -71,6 +73,20 @@ private:
         llvm::BasicBlock* breakTo;
         llvm::BasicBlock* continueTo;
         size_t scopeDepth; // scopes from this index on end when leaving the loop's body
+    };
+
+    /// A class's object layout, vtable and generated functions (IRGenClasses.cpp).
+    struct ClassLayout {
+        const Symbol* sym = nullptr;
+        llvm::StructType* type = nullptr;                       // {header, base fields…, own fields…}
+        std::vector<const Symbol*> fields;                      // instance fields, base class first
+        std::unordered_map<const Symbol*, unsigned> fieldIndex; // field -> struct element
+        std::vector<FuncDecl*> vtable;                          // slot -> this class's implementation
+        std::unordered_map<std::string, unsigned> slots;        // method name -> slot
+        std::vector<const Symbol*> subclasses;                  // direct ones
+        llvm::GlobalVariable* info = nullptr;                   // AlderClassInfo, then the vtable
+        llvm::Function* ctor = nullptr;                         // alder.C.new
+        FuncDecl* init = nullptr;                               // the `__init__` it runs, if any
     };
 
     /// A counted value (string, list or view) and its type.
@@ -104,6 +120,7 @@ private:
         std::vector<Counted>* temps = nullptr; // the current full expression's temporaries
         Lifetimes lifetimes;
         std::unordered_set<const Symbol*> owned; // variables whose slot holds a count of its own
+        Symbol* self = nullptr;                  // in a method: its `self` parameter
     };
 
     /// The temporaries of one full expression: counted values made while evaluating it, which
@@ -188,6 +205,8 @@ private:
         StrAppend,
         PerfNow,
         PerfRecord,
+        ObjectNew,
+        BufObject,
     };
 
     // ---- support check (before any IR is made) ----
@@ -264,9 +283,51 @@ private:
     llvm::Value* emitShift(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitCall(CallExpr* call);
     llvm::Value* emitUserCall(CallExpr* call, FuncDecl* fn);
+    /// Pass `call`'s arguments as `sig` says (after `self`, for a method) and call `callee`.
+    /// Returns null for a void call.
+    llvm::Value* emitCallWith(CallExpr* call, const Signature& sig, llvm::FunctionCallee callee, llvm::Value* self,
+                              const char* name);
     llvm::Value* emitBuiltinCall(CallExpr* call, const std::string& name);
     llvm::Value* emitMinMax(CallExpr* call, bool isMin);
     llvm::Value* emitConversion(llvm::Value* value, const Type* from, const Type* to);
+
+    // ---- classes and interfaces (IRGenClasses.cpp) ----
+    ClassLayout& layoutOf(const Symbol* cls);
+    /// Layouts, methods, static fields, type infos and constructors of every class.
+    void declareClasses(ModuleNode* module);
+    void emitClassInfo(ClassLayout& layout);
+    void declareConstructor(ClassDecl* cls);
+    void emitConstructor(ClassDecl* cls);
+    /// Static field defaults, run with the global initialisers.
+    void emitStaticFieldInits(ModuleNode* module);
+    std::vector<Symbol*> countedStaticFields(ModuleNode* module);
+    llvm::Value* fieldAddress(llvm::Value* obj, const ClassLayout& layout, const Symbol* field);
+    /// The storage of `obj.f` or `C.static_f`.
+    llvm::Value* memberAddress(MemberExpr* member);
+    /// `obj.f`, with a count of its own.
+    llvm::Value* emitMember(MemberExpr* member);
+    /// Whether a subclass of `cls` (at any depth) overrides the method `name`.
+    bool overriddenBelow(const Symbol* cls, const std::string& name);
+    /// The function to call for `fn` on `obj`, whose static class is `cls`: `fn` itself, or a
+    /// vtable lookup when subclasses override it.
+    llvm::Value* methodTarget(llvm::Value* obj, const Symbol* cls, FuncDecl* fn);
+    llvm::Value* emitConstruct(CallExpr* call, Symbol* cls);
+    llvm::Value* emitMethodCall(CallExpr* call, MemberExpr* member);
+    llvm::FunctionType* functionType(const Signature& sig, bool method);
+    /// Call the dunder `name` on `self` (of class `type`) with values already computed; null
+    /// if the class doesn't define it.
+    llvm::Value* emitDunderCall(llvm::Value* self, const Type* type, const char* name,
+                                const std::vector<llvm::Value*>& args, const std::vector<const Type*>& argTypes = {});
+    /// Whether values of this type are objects whose methods implement operators.
+    static bool hasDunders(const Type* type) {
+        return (type->is(TypeKind::Class) && !type->isStruct()) || type->is(TypeKind::Interface);
+    }
+    llvm::Constant* itable(const Symbol* cls, const Symbol* iface);
+    llvm::Function* virtualThunk(const Symbol* cls, FuncDecl* fn);
+    llvm::Value* toInterface(llvm::Value* obj, const Symbol* cls, const Symbol* iface);
+    /// The implicit conversions of a value stored as `to`: a class to an interface it implements.
+    llvm::Value* convert(llvm::Value* value, const Type* from, const Type* to);
+    llvm::Constant* interfaceTypeInfo(const Type* iface);
 
     // ---- strings, lists and views (IRGenHeap.cpp) ----
     llvm::Constant* stringLiteral(const std::string& text);
@@ -408,8 +469,12 @@ private:
     llvm::StructType* bufTy_ = nullptr;
     llvm::StructType* locTy_ = nullptr;
     llvm::StructType* typeInfoTy_ = nullptr;
-    llvm::StructType* mapTy_ = nullptr;     // only the fields generated code reads (`len`)
-    llvm::StructType* mapIterTy_ = nullptr; // AlderMapIter
+    llvm::StructType* mapTy_ = nullptr;       // only the fields generated code reads (`len`)
+    llvm::StructType* mapIterTy_ = nullptr;   // AlderMapIter
+    llvm::StructType* classInfoTy_ = nullptr; // AlderClassInfo (its vtable follows)
+    llvm::StructType* interfaceTy_ = nullptr; // an interface value: {object, itable}
+    std::unordered_map<const Symbol*, ClassLayout> classes_;
+    std::unordered_map<std::string, llvm::Constant*> itables_;
 
     std::unordered_map<const FuncDecl*, llvm::Function*> functions_;
     std::unordered_map<const Symbol*, llvm::Value*> slots_; // variables' storage addresses

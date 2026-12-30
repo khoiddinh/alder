@@ -1,0 +1,72 @@
+# Operators on objects call their dunder methods: arithmetic (and `+=`, which makes a new
+# object), unary `-`, `==`/`!=` through `__eq__`, ordering, `__str__` in `print`, `str`
+# and lists, `__getitem__`/`__setitem__` (with `[i] += v`), `__len__`, and `__copy__`.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+class Vec:
+    x: float
+    y: float
+    fn __init__(self, x: float, y: float) -> void:
+        self.x = x
+        self.y = y
+    fn __add__(final self, o: Vec) -> Vec:
+        return Vec(self.x + o.x, self.y + o.y)
+    fn __sub__(final self, o: Vec) -> Vec:
+        return Vec(self.x - o.x, self.y - o.y)
+    fn __mul__(final self, k: float) -> Vec:
+        return Vec(self.x * k, self.y * k)
+    fn __neg__(final self) -> Vec:
+        return Vec(-self.x, -self.y)
+    fn __eq__(final self, o: Vec) -> bool:
+        return self.x == o.x and self.y == o.y
+    fn __lt__(final self, o: Vec) -> bool:
+        return self.x * self.x + self.y * self.y < o.x * o.x + o.y * o.y
+    fn __str__(final self) -> string:
+        return "(" + str(self.x) + ", " + str(self.y) + ")"
+
+class Grid:
+    cells: list[int] = []
+    width: int
+    static made: int = 0
+    fn __init__(self, width: int, height: int) -> void:
+        self.width = width
+        for _ in range(width * height):
+            self.cells.append(0)
+        Grid.made += 1
+    fn __getitem__(final self, i: int) -> int:
+        return self.cells[i]
+    fn __setitem__(self, i: int, v: int) -> void:
+        self.cells[i] = v
+    fn __len__(final self) -> int:
+        return len(self.cells)
+    fn __copy__(final self) -> Grid:
+        g = Grid(self.width, len(self.cells) / self.width)
+        for i in range(len(self.cells)):
+            g[i] = self.cells[i] + 100
+        return g
+
+fn main() -> void:
+    a = Vec(1.0, 2.0)
+    b = Vec(3.0, 4.0)
+    print(a + b, a - b, a * 2.0, -a)
+    print(a == Vec(1.0, 2.0), a != b, a < b, b < a, a + b == Vec(4.0, 6.0))
+    c = a
+    c += b
+    print(c, a, str(a + b + a))
+    vs = [a, b, a + b]
+    print(vs, vs == [a, b, Vec(4.0, 6.0)])
+    g = Grid(3, 2)
+    g[4] = 7
+    g[1] += 5
+    print(len(g), g[4], g[1], g.cells)
+    h = copy(g)
+    print(h.cells, g.cells, Grid.made)
+
+# CHECK:      (4.0, 6.0) (-2.0, -2.0) (2.0, 4.0) (-1.0, -2.0)
+# CHECK-NEXT: true true true false true
+# CHECK-NEXT: (4.0, 6.0) (1.0, 2.0) (5.0, 8.0)
+# CHECK-NEXT: [(1.0, 2.0), (3.0, 4.0), (4.0, 6.0)] true
+# CHECK-NEXT: 6 7 5 [0, 5, 0, 0, 7, 0]
+# CHECK-NEXT: [100, 105, 100, 100, 107, 100] [0, 5, 0, 0, 7, 0] 2

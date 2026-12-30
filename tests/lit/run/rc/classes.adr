@@ -1,0 +1,66 @@
+# Counting objects: fields are released with their object, a static field and a global object
+# at exit, copies share what the original shares, and `final` freezes a copy. (Cycles leak
+# until the cycle collector, §15, so there are none here.)
+#
+# RUN: %alderc --no-perftime --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+interface Visitor:
+    fn visit(self, n: int) -> int
+
+class Counter{Visitor}:
+    total: int = 0
+    names: list[string] = []
+    friends: list[Counter] = []
+    static shared: Counter = Counter()
+
+    fn visit(self, n: int) -> int:
+        self.total += n
+        return self.total
+
+    fn me(self) -> Counter:
+        return self
+
+    @perftime
+    fn deep(self, n: int) -> int:
+        if n == 0:
+            return 0
+        return 1 + self.deep(n - 1)
+
+class Loud(Counter):
+    fn visit(self, n: int) -> int:
+        return super().visit(n * 10)
+
+g = Counter()
+
+fn pick(loud: bool) -> Visitor:
+    if loud:
+        return Loud()
+    return Counter()
+
+fn main() -> void:
+    g.visit(5)
+    Counter.shared.visit(1)
+    v = pick(true)
+    print(v.visit(2), pick(false).visit(3), g.total, Counter.shared.total)
+    c = Counter()
+    c.names = ["a"]
+    c.names = c.names + ["b"]
+    c.names.append("c")
+    print(c.me() == c)
+    print(c.names, len(c.friends), c.deep(50))
+    a = Counter()
+    b = Counter()
+    a.friends.append(b)
+    d = copy(a)
+    print(len(d.friends), d.friends[0] == b, a.friends[0] == b)
+    final e = copy(a)
+    print(e.friends[0].total, len(e.friends[0].friends))
+    c.friends = []
+
+# CHECK:      20 3 5 1
+# CHECK-NEXT: true
+# CHECK-NEXT: ['a', 'b', 'c'] 0 50
+# CHECK-NEXT: 1 false true
+# CHECK-NEXT: 0 0
+# CHECK-NEXT: rc-stats: 37 allocated, 37 freed, 0 live

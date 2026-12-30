@@ -1,0 +1,389 @@
+// Class rules checked at the class (§10): overrides, interface conformance, field defaults, and
+// that `__init__` sets every field before using `self`.
+#include "sema/TypeChecker.h"
+
+#include <llvm/Support/Casting.h>
+
+#include <algorithm>
+#include <iterator>
+#include <set>
+
+using llvm::cast;
+using llvm::dyn_cast;
+using llvm::dyn_cast_or_null;
+using llvm::isa;
+
+namespace alder {
+
+namespace {
+
+std::string quoted(const std::string& s) { return "`" + s + "`"; }
+
+/// `fn speak(self, loud: bool) -> string`, for messages.
+std::string describe(const FuncDecl* fn, const Signature& sig) {
+    std::string out = "fn " + fn->name + "(";
+    bool first = true;
+    size_t i = 0;
+    for (const Param& p : fn->params) {
+        if (!first) out += ", ";
+        first = false;
+        if (p.mode != ParamMode::Default) out += std::string(paramModeSpelling(p.mode)) + " ";
+        if (p.isSelf) {
+            out += "self";
+            continue;
+        }
+        out += p.name + ": " + (i < sig.params.size() ? sig.params[i]->str() : "?");
+        ++i;
+    }
+    out += ")";
+    if (!sig.ret->is(TypeKind::Void)) out += " -> " + sig.ret->str();
+    return out;
+}
+
+/// Same parameter types and modes, and the same return type.
+bool sameShape(const Signature& a, const Signature& b) {
+    return a.params == b.params && a.modes == b.modes && a.ret == b.ret;
+}
+
+bool hasError(const Signature& sig) {
+    if (sig.ret->isError()) return true;
+    return std::any_of(sig.params.begin(), sig.params.end(), [](const Type* t) { return t->isError(); });
+}
+
+} // namespace
+
+void TypeChecker::checkClassRules(ClassDecl* cls) {
+    Symbol* sym = cls->symbol;
+    if (!sym || !cls->typeParams.empty()) return; // generic classes come with §14
+    Symbol* base = sym->base;
+    std::string kind = cls->isStruct ? "struct" : "class";
+
+    // Fields: no clash with a base member; static ones need a default, and so does every field
+    // of a class without its own `__init__`, since nothing else could set it.
+    FuncDecl* init = nullptr;
+    for (FuncDecl* m : cls->methods)
+        if (m->name == "__init__" && !m->isStatic) init = m;
+    for (FieldDecl* f : cls->fields) {
+        if (!f->symbol) continue;
+        if (base) {
+            if (Symbol* inherited = base->findMember(f->name)) {
+                diags_
+                    .error(f->nameSpan, quoted(f->name) + " is already " +
+                                            (inherited->kind == SymbolKind::Field ? "a field" : "a method") + " of " +
+                                            quoted(inherited->owner->name))
+                    .note(inherited->span, "declared here");
+                continue;
+            }
+        }
+        if (f->init) continue;
+        if (f->isStatic) {
+            diags_.error(f->nameSpan, "static field " + quoted(f->name) + " needs a default value")
+                .help("static fields are set once, before `main`: `static " + f->name + ": ... = ...`");
+        } else if (!init && !cls->isStruct) {
+            diags_
+                .error(f->nameSpan, quoted(f->name) + " needs a default value, since " + quoted(cls->name) +
+                                        " has no `__init__` to set it")
+                .help("give it a default (`" + f->name + ": ... = ...`), or add an `__init__` that sets it");
+        }
+    }
+
+    // Overrides: a method with a base method's name replaces it, so it must be callable the
+    // same way. (`__init__` isn't inherited that way: each class has its own.)
+    for (FuncDecl* m : cls->methods) {
+        if (!base || !m->symbol || m->name == "__init__") continue;
+        Symbol* inherited = base->findMember(m->name);
+        if (!inherited) continue;
+        if (inherited->kind == SymbolKind::Field) {
+            diags_
+                .error(m->nameSpan, quoted(m->name) + " is a field of " + quoted(inherited->owner->name) +
+                                        ", so it can't also be a method")
+                .note(inherited->span, "declared here");
+            continue;
+        }
+        auto* baseFn = dyn_cast_or_null<FuncDecl>(inherited->decl);
+        if (!baseFn) continue;
+        if (m->isStatic || baseFn->isStatic) {
+            diags_
+                .error(m->nameSpan, quoted(m->name) + " is a" + (baseFn->isStatic ? " static" : "n instance") +
+                                        " method in " + quoted(inherited->owner->name) + ", so it can't be " +
+                                        (m->isStatic ? "static" : "an instance method") + " here")
+                .note(baseFn->nameSpan, "declared here");
+            continue;
+        }
+        const Signature& mine = signature(m);
+        const Signature& theirs = signature(baseFn);
+        if (hasError(mine) || hasError(theirs)) continue;
+        if (!sameShape(mine, theirs) || mine.selfMode != theirs.selfMode)
+            diags_
+                .error(m->nameSpan, quoted(m->name) + " overrides the method in " + quoted(inherited->owner->name) +
+                                        ", so it must have the same signature")
+                .note(baseFn->nameSpan, "the base method is `" + describe(baseFn, theirs) + "`")
+                .help("this one is `" + describe(m, mine) + "`; give it another name if it's a different method");
+    }
+
+    // Interfaces: every method, with the interface's signature, here or in a base class.
+    for (size_t k = 0; k < sym->interfaces.size(); ++k) {
+        Symbol* iface = sym->interfaces[k];
+        auto* idecl = dyn_cast_or_null<InterfaceDecl>(iface->decl);
+        if (!idecl || !idecl->typeParams.empty()) continue;
+        SourceSpan at = k < cls->interfaces.size() ? cls->interfaces[k]->span : cls->nameSpan;
+        for (FuncDecl* req : idecl->methods) {
+            const Signature& wanted = signature(req);
+            Symbol* found = sym->findMember(req->name);
+            auto* fn = found ? dyn_cast_or_null<FuncDecl>(found->decl) : nullptr;
+            if (!fn || found->kind != SymbolKind::Method || fn->isStatic) {
+                auto d = diags_.error(at, quoted(cls->name) + " doesn't implement " + quoted(req->name) + " from " +
+                                              quoted(iface->name));
+                d.note(req->nameSpan, "required as `" + describe(req, wanted) + "`");
+                if (found) d.note(found->span, "this " + quoted(req->name) + " isn't an instance method");
+                continue;
+            }
+            const Signature& have = signature(fn);
+            if (hasError(have) || hasError(wanted)) continue;
+            // A `final self` in the interface promises callers the object won't change.
+            bool selfOk = wanted.selfMode != ParamMode::Final || have.selfMode == ParamMode::Final;
+            if (!sameShape(have, wanted) || !selfOk)
+                diags_.error(fn->nameSpan, quoted(req->name) + " doesn't match its signature in " + quoted(iface->name))
+                    .note(req->nameSpan, "the interface wants `" + describe(req, wanted) + "`")
+                    .help("this one is `" + describe(fn, have) + "`");
+        }
+    }
+
+    if (init && init->body && init->symbol) checkInitializer(cls, init);
+    (void)kind;
+}
+
+// ============================================================================
+// `__init__`: every field set before `self` is used
+// ============================================================================
+
+namespace {
+
+/// What's known to be done at one point of `__init__`.
+struct InitState {
+    std::set<const Symbol*> assigned; // own fields set on every path here
+    bool superCalled = false;
+    bool unreachable = false; // after return, raise, break or continue
+
+    /// Where two paths join: what's done on both.
+    static InitState join(const InitState& a, const InitState& b) {
+        if (a.unreachable) return b;
+        if (b.unreachable) return a;
+        InitState out;
+        std::set_intersection(a.assigned.begin(), a.assigned.end(), b.assigned.begin(), b.assigned.end(),
+                              std::inserter(out.assigned, out.assigned.begin()));
+        out.superCalled = a.superCalled && b.superCalled;
+        return out;
+    }
+};
+
+} // namespace
+
+void TypeChecker::checkInitializer(ClassDecl* cls, FuncDecl* init) {
+    Symbol* sym = cls->symbol;
+    const Symbol* self = nullptr;
+    for (const Param& p : init->params)
+        if (p.isSelf) self = p.symbol;
+    if (!self) return;
+
+    std::vector<const Symbol*> required; // own fields without a default
+    for (FieldDecl* f : cls->fields)
+        if (f->symbol && !f->isStatic && !f->init) required.push_back(f->symbol);
+    Symbol* baseInit = sym->base ? sym->base->findMember("__init__") : nullptr;
+    bool needsSuper = baseInit && baseInit->kind == SymbolKind::Method;
+    bool reported = false; // one "used too early" error is enough
+
+    auto missing = [&](const InitState& s) {
+        std::vector<std::string> out;
+        if (needsSuper && !s.superCalled) out.push_back("`super().__init__(...)` isn't called");
+        for (const Symbol* f : required)
+            if (!s.assigned.count(f)) out.push_back(quoted("self." + f->name) + " isn't set");
+        return out;
+    };
+    auto complete = [&](const InitState& s) { return missing(s).empty(); };
+    auto isSelf = [&](const Expr* e) {
+        auto* name = dyn_cast<NameExpr>(e);
+        return name && name->symbol == self;
+    };
+    auto isSuperInit = [&](const CallExpr* call) {
+        auto* m = dyn_cast<MemberExpr>(call->callee);
+        auto* inner = m ? dyn_cast<CallExpr>(m->base) : nullptr;
+        auto* name = inner ? dyn_cast<NameExpr>(inner->callee) : nullptr;
+        return name && name->name == "super" && m->member == "__init__";
+    };
+    auto tooEarly = [&](SourceSpan at, const std::string& what, const InitState& s) {
+        if (reported) return;
+        reported = true;
+        auto d = diags_.error(at, what + " before all of `self`'s fields are set");
+        for (const std::string& m : missing(s)) d.note(m + " yet");
+        d.help("set every field first: until then, `self` may only be assigned to (`self.x = ...`)");
+    };
+
+    // Reading an expression: `self.f` needs `f` set; any other use of `self` needs everything.
+    std::function<void(Expr*, InitState&)> use = [&](Expr* e, InitState& s) {
+        if (!e || s.unreachable) return;
+        if (auto* call = dyn_cast<CallExpr>(e)) {
+            if (isSuperInit(call)) {
+                for (CallArg& a : call->args) use(a.value, s);
+                s.superCalled = true;
+                return;
+            }
+            auto* m = dyn_cast<MemberExpr>(call->callee);
+            auto* inner = m ? dyn_cast<CallExpr>(m->base) : nullptr;
+            auto* superName = inner ? dyn_cast<NameExpr>(inner->callee) : nullptr;
+            if ((m && isSelf(m->base)) || (superName && superName->name == "super")) {
+                if (!complete(s)) tooEarly(call->callee->span, "a method is called on `self`", s);
+                for (CallArg& a : call->args) use(a.value, s);
+                return;
+            }
+        }
+        if (auto* m = dyn_cast<MemberExpr>(e); m && isSelf(m->base)) {
+            Symbol* field = sym->findMember(m->member);
+            if (!field || field->kind != SymbolKind::Field) return; // reported elsewhere
+            if (field->owner == sym) {
+                bool isRequired = std::find(required.begin(), required.end(), field) != required.end();
+                if (isRequired && !s.assigned.count(field) && !reported) {
+                    reported = true;
+                    diags_.error(m->span, quoted("self." + m->member) + " is read before it's set")
+                        .help("assign it first, or give the field a default value");
+                }
+            } else if (needsSuper && !s.superCalled && !reported) {
+                reported = true;
+                diags_.error(m->span, quoted("self." + m->member) + " is used before `super().__init__(...)`")
+                    .note(quoted(m->member) + " belongs to " + quoted(field->owner->name) +
+                          ", whose `__init__` sets it")
+                    .help("call `super().__init__(...)` first");
+            }
+            return;
+        }
+        if (isSelf(e)) {
+            if (!complete(s)) tooEarly(e->span, "`self` is used", s);
+            return;
+        }
+        forEachChild(e, [&](Expr* child) { use(child, s); });
+    };
+
+    std::function<void(BlockStmt*, InitState&)> block;
+    std::function<void(Stmt*, InitState&)> stmt = [&](Stmt* st, InitState& s) {
+        if (s.unreachable) return;
+        switch (st->kind()) {
+        case NodeKind::ExprStmt: use(cast<ExprStmt>(st)->expr, s); return;
+        case NodeKind::VarDeclStmt: use(cast<VarDeclStmt>(st)->init, s); return;
+        case NodeKind::AssignStmt: {
+            auto* a = cast<AssignStmt>(st);
+            use(a->value, s);
+            auto* m = dyn_cast<MemberExpr>(a->target);
+            if (m && isSelf(m->base)) {
+                Symbol* field = sym->findMember(m->member);
+                if (a->op)
+                    use(a->target, s); // `self.x += 1` reads it
+                else if (field && field->owner != sym && field->kind == SymbolKind::Field && needsSuper &&
+                         !s.superCalled)
+                    use(a->target, s); // a base field before the base `__init__` ran
+                if (field && field->owner == sym) s.assigned.insert(field);
+                return;
+            }
+            use(a->target, s);
+            return;
+        }
+        case NodeKind::IfStmt: {
+            auto* i = cast<IfStmt>(st);
+            InitState out;
+            out.unreachable = true;
+            InitState rest = s;
+            for (CondBlock& b : i->branches) {
+                use(b.cond, rest);
+                InitState branch = rest;
+                block(b.body, branch);
+                out = InitState::join(out, branch);
+            }
+            if (i->elseBody) block(i->elseBody, rest);
+            s = InitState::join(out, rest);
+            return;
+        }
+        case NodeKind::WhileStmt: {
+            auto* w = cast<WhileStmt>(st);
+            use(w->cond, s);
+            InitState body = s; // may run no times: nothing it sets counts afterwards
+            block(w->body, body);
+            return;
+        }
+        case NodeKind::ForStmt: {
+            auto* f = cast<ForStmt>(st);
+            use(f->iterable, s);
+            InitState body = s;
+            block(f->body, body);
+            return;
+        }
+        case NodeKind::MatchStmt: {
+            auto* m = cast<MatchStmt>(st);
+            use(m->subject, s);
+            InitState out;
+            out.unreachable = true;
+            for (MatchCase& c : m->cases) {
+                InitState branch = s;
+                block(c.body, branch);
+                out = InitState::join(out, branch);
+            }
+            s = exhaustiveMatches_.count(m) ? out : InitState::join(out, s);
+            return;
+        }
+        case NodeKind::ReturnStmt:
+            if (!complete(s) && !reported) {
+                reported = true;
+                auto d = diags_.error(st->span, "`__init__` returns before all of `self`'s fields are set");
+                for (const std::string& m : missing(s)) d.note(m + " on this path");
+            }
+            s.unreachable = true;
+            return;
+        case NodeKind::RaiseStmt:
+            use(cast<RaiseStmt>(st)->value, s);
+            s.unreachable = true;
+            return;
+        case NodeKind::BreakStmt:
+        case NodeKind::ContinueStmt: s.unreachable = true; return;
+        case NodeKind::AssertStmt:
+            use(cast<AssertStmt>(st)->cond, s);
+            use(cast<AssertStmt>(st)->message, s);
+            return;
+        case NodeKind::TryStmt: {
+            auto* t = cast<TryStmt>(st);
+            InitState body = s;
+            block(t->body, body);
+            InitState out = body;
+            for (ExceptClause& e : t->excepts) {
+                InitState handler = s; // the error may come before anything in the body ran
+                block(e.body, handler);
+                out = InitState::join(out, handler);
+            }
+            s = out;
+            if (t->finallyBody) block(t->finallyBody, s);
+            return;
+        }
+        case NodeKind::WithStmt: {
+            auto* w = cast<WithStmt>(st);
+            for (WithItem& item : w->items) use(item.value, s);
+            block(w->body, s);
+            return;
+        }
+        case NodeKind::RegionStmt: block(cast<RegionStmt>(st)->body, s); return;
+        case NodeKind::UnsafeStmt: block(cast<UnsafeStmt>(st)->body, s); return;
+        case NodeKind::Block: block(cast<BlockStmt>(st), s); return;
+        default: return;
+        }
+    };
+    block = [&](BlockStmt* b, InitState& s) {
+        if (!b) return;
+        for (Stmt* st : b->stmts) stmt(st, s);
+    };
+
+    InitState state;
+    block(init->body, state);
+    if (!state.unreachable && !complete(state) && !reported) {
+        auto d = diags_.error(init->nameSpan, "`__init__` doesn't set every field of " + quoted(cls->name));
+        for (const std::string& m : missing(state)) d.note(m + " on every path");
+        d.help("assign each field in `__init__`, or give it a default value in the class");
+    }
+}
+
+} // namespace alder

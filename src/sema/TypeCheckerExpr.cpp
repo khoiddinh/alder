@@ -54,22 +54,7 @@ const char* opSpelling(BinaryOp op) {
     return "?";
 }
 
-const char* dunderName(BinaryOp op) {
-    switch (op) {
-    case BinaryOp::Add: return "__add__";
-    case BinaryOp::Sub: return "__sub__";
-    case BinaryOp::Mul: return "__mul__";
-    case BinaryOp::Div: return "__div__";
-    case BinaryOp::Mod: return "__mod__";
-    case BinaryOp::Eq:
-    case BinaryOp::Ne: return "__eq__";
-    case BinaryOp::Lt: return "__lt__";
-    case BinaryOp::Le: return "__le__";
-    case BinaryOp::Gt: return "__gt__";
-    case BinaryOp::Ge: return "__ge__";
-    default: return nullptr;
-    }
-}
+const char* dunderName(BinaryOp op) { return binaryOpDunder(op); }
 
 std::string int128Str(__int128 v) {
     if (v == 0) return "0";
@@ -970,6 +955,7 @@ const Type* TypeChecker::comparisonResult(Expr* lhs, const Type* lt, BinaryOp op
         }
         if (equality && (assignable(rt, lt) || assignable(lt, rt))) return boolT; // identity
     }
+    if (equality && lt->is(TypeKind::Interface) && lt == rt) return boolT; // identity of the objects
     if (lt == rt) {
         if (lt->isNumeric() || lt->is(TypeKind::String)) return boolT;
         if (equality && (lt->is(TypeKind::Bool) || lt->isStruct() || lt->is(TypeKind::List) || lt->is(TypeKind::View) ||

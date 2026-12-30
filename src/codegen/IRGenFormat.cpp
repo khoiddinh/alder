@@ -67,6 +67,11 @@ void IRGen::emitFormat(llvm::Value* buf, llvm::Value* value, const Type* type, b
         builder_.CreateCall(runtime(Runtime::BufMap), {buf, value, formatValue, loc});
         return;
     }
+    case TypeKind::Class:
+    case TypeKind::Interface: // the object's own class decides: its `__str__`, or `<Name object>`
+        if (type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
+        builder_.CreateCall(runtime(Runtime::BufObject), {buf, value});
+        return;
     default: llvm_unreachable("type rejected by checkSupported");
     }
 }
@@ -135,6 +140,11 @@ llvm::Value* IRGen::emitEquals(llvm::Value* lhs, llvm::Value* rhs, const Type* t
         llvm::Value* eq = builder_.CreateCall(runtime(Runtime::MapEq), {lhs, rhs, valueEq, loc});
         return builder_.CreateICmpNE(eq, builder_.getInt8(0), "eq");
     }
+    case TypeKind::Class:
+        if (llvm::Value* eq = emitDunderCall(lhs, type, "__eq__", {rhs})) return eq;
+        return builder_.CreateICmpEQ(lhs, rhs, "same"); // identity, as in Python
+    case TypeKind::Interface:
+        return builder_.CreateICmpEQ(builder_.CreateExtractValue(lhs, 0), builder_.CreateExtractValue(rhs, 0), "same");
     default: llvm_unreachable("type rejected by checkSupported");
     }
 }

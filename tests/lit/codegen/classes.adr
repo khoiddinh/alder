@@ -1,0 +1,55 @@
+# Method calls are direct unless a subclass of the receiver's static type overrides the
+# method; then they load the implementation from the vtable that follows the class info.
+# Interface values carry an itable; a class converts to an interface by pairing the object
+# with its itable.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
+
+interface Named:
+    fn name(self) -> string
+
+class Animal{Named}:
+    fn name(self) -> string:
+        return "animal"
+    fn legs(self) -> int:
+        return 4
+
+class Dog(Animal):
+    fn name(self) -> string:
+        return "dog"
+
+fn show(a: Animal, n: Named, d: Dog) -> void:
+    print(a.legs(), a.name(), n.name(), d.name())
+
+fn main() -> void:
+    d = Dog()
+    show(d, d, d)
+
+# CHECK:      @alder.class_info.Animal = private constant { %alder.class_info, [2 x ptr] } { %alder.class_info { %alder.typeinfo { ptr @{{.*}}, i32 6, i32 0, i64 40, ptr null, i32 0, i32 0 }, i64 0, ptr null, ptr null, ptr null }, [2 x ptr] [ptr @alder.Animal.name, ptr @alder.Animal.legs] }
+# CHECK:      @alder.class_info.Dog = {{.*}} [2 x ptr] [ptr @alder.Dog.name, ptr @alder.Animal.legs] }
+# CHECK:      @alder.itable.Dog.Named = private constant [1 x ptr] [ptr @alder.Dog.name]
+
+# CHECK:      define internal void @alder.show(ptr %a, %alder.interface %n, ptr %d) {
+# `legs` is never overridden: a direct call.
+# CHECK:        call i64 @alder.Animal.legs(ptr
+# `Dog` overrides `name`: through the vtable.
+# CHECK:        %class_info = load ptr, ptr
+# CHECK-NEXT:   %vtable.slot = getelementptr inbounds { %alder.class_info, [0 x ptr] }, ptr %class_info, i32 0, i32 1, i32 0
+# CHECK-NEXT:   %name.impl = load ptr, ptr %vtable.slot
+# CHECK-NEXT:   call ptr %name.impl(ptr
+# Through the interface: the itable.
+# CHECK:        %itable = extractvalue %alder.interface %{{.*}}, 1
+# CHECK:        call ptr %name.impl{{[0-9]+}}(ptr %obj)
+# Nothing overrides `Dog.name`.
+# CHECK:        call ptr @alder.Dog.name(ptr
+
+# CHECK:      define internal void @alder.main() {
+# CHECK:        %new = call ptr @alder.Dog.new()
+# CHECK:        insertvalue %alder.interface %{{.*}}, ptr @alder.itable.Dog.Named, 1
+
+# The constructor allocates with the class info, then runs `__init__` if there is one.
+# CHECK:      define internal ptr @alder.Dog.new() {
+# CHECK:        %obj = call ptr @alder_object_new(ptr @alder.class_info.Dog)
+# CHECK-NEXT:   ret ptr %obj

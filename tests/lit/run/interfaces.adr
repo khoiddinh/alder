@@ -1,0 +1,91 @@
+# Interfaces: a class implements them (directly or through its base), and an interface value
+# calls the object's own methods; lists, maps, fields and return values hold them; `copy`
+# copies the object; `==` is identity; `print` uses the object's `__str__`.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+interface Shape:
+    fn area(final self) -> float
+    fn name(self) -> string
+
+interface Printable:
+    fn __str__(self) -> string
+
+class Circle{Shape, Printable}:
+    r: float
+    fn __init__(self, r: float) -> void:
+        self.r = r
+    fn area(final self) -> float:
+        return 3.0 * self.r * self.r
+    fn name(self) -> string:
+        return "circle"
+    fn __str__(self) -> string:
+        return "Circle(" + str(self.r) + ")"
+
+class Rect{Shape}:
+    w: float
+    h: float
+    fn __init__(self, w: float, h: float) -> void:
+        self.w = w
+        self.h = h
+    fn area(final self) -> float:
+        return self.w * self.h
+    fn name(self) -> string:
+        return "rect"
+
+class Square(Rect):
+    fn __init__(self, s: float) -> void:
+        super().__init__(s, s)
+    fn name(self) -> string:
+        return "square"
+
+class Holder:
+    shape: Shape
+    shapes: list[Shape] = []
+    fn __init__(self, s: Shape) -> void:
+        self.shape = s
+
+fn total(shapes: list[Shape]) -> float:
+    t = 0.0
+    for s in shapes:
+        t += s.area()
+    return t
+
+fn biggest(a: Shape, b: Shape) -> Shape:
+    if a.area() > b.area():
+        return a
+    return b
+
+fn main() -> void:
+    sq: Rect = Square(2.0)
+    shapes: list[Shape] = [Circle(1.0), Rect(2.0, 3.0), sq]
+    print(total(shapes))
+    for s in shapes:
+        print(s.name(), s.area(), s)
+    b = biggest(shapes[0], shapes[2])
+    print(b.name())
+    h = Holder(sq)
+    h.shapes.append(Circle(2.0))
+    h.shapes.append(h.shape)
+    print(h.shape.name(), len(h.shapes), h.shapes[1] == h.shape, h.shapes[0] == h.shape)
+    p: Printable = Circle(5.0)
+    print(p, str(p))
+    c = copy(h)
+    c.shape = Circle(9.0)
+    print(h.shape.name(), c.shape.name(), c.shapes[1].name())
+    final f = Rect(1.0, 1.0)
+    print(f.area())
+    m: map[string, Shape] = {"a": Circle(1.0), "b": sq}
+    print(m["b"].name(), m)
+
+# CHECK:      13.0
+# CHECK-NEXT: circle 3.0 Circle(1.0)
+# CHECK-NEXT: rect 6.0 <Rect object>
+# CHECK-NEXT: square 4.0 <Square object>
+# CHECK-NEXT: square
+# CHECK-NEXT: square 2 true false
+# CHECK-NEXT: Circle(5.0) Circle(5.0)
+# CHECK-NEXT: square circle square
+# CHECK-NEXT: 1.0
+# CHECK-NEXT: square {'a': Circle(1.0), 'b': <Square object>}

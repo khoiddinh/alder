@@ -3,10 +3,10 @@
 #
 # RUN: not %alderc %s -o %t 2>&1 | %FileCheck %s
 
-class Point:
+struct Point:
     x: int
-# CHECK: unsupported.adr:[[@LINE-2]]:7: error: classes can't be compiled yet
-# CHECK: note: code generation for this is planned in §10 of plan.md
+# CHECK: unsupported.adr:[[@LINE-2]]:8: error: structs can't be compiled yet
+# CHECK: note: code generation for this is planned in §13 of plan.md
 
 fn first(xs: list[int?]) -> void:
     pass

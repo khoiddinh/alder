@@ -192,21 +192,31 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
   - *Note:* `run/perftime/table.adr` (rows, call counts including recursion, timing through `break`/`continue`/`return`, the shape of each time), `run/perftime/panic.adr` (the table after a panic), `codegen/perftime.adr` (the wrapper's IR; `--no-perftime` leaves no clock calls), `run/rc/string-append.adr` (in-place `+=` and the cases that must copy).
 
 ## §10. Classes & interfaces
-- [ ] Sema: hierarchy, inherited members, override signature checks, interface conformance checks
-- [ ] Definite assignment of fields in `__init__`; defaults; `super()` calls
-- [ ] `static` fields (globals) and `static fn`
-- [ ] Implicit upcasts to base class and interfaces
-- [ ] Layout `{hdr, base fields…, own fields…}`; vtables; devirtualization when possible
-- [ ] Interface values as fat pointers `{obj*, itable*}`; per-(class, interface) itables
-- [ ] Dunders: `__init__`, `__copy__`, `__str__`, `__eq__` (default identity), comparisons, arithmetic, `__getitem__`/`__setitem__`, `__len__`
-- [ ] Tests: errors (missing interface method, bad override, unassigned field, unknown member, `super` without base); run tests (virtual + interface dispatch, `__str__` in print, operator dunders, `__eq__`, static counters, `list[Shape]`); `--rc-stats` balanced
-- [ ] `bench/binary_trees` (Alder, C++, Python): allocate and walk complete trees, as in the Benchmarks Game; add it to `bench/RESULTS.md`
+- [x] Sema: hierarchy, inherited members, override signature checks, interface conformance checks
+  - *Note:* the hierarchy, members, upcasts and construction were checked from §5; §10 adds `src/sema/TypeCheckerClasses.cpp`. An override must have the base method's exact signature, `self` mode included (no covariant return types yet), and can't turn a method static or the other way round. A field can't reuse a base member's name. An interface method is found in the class or a base, with the interface's signature; if the interface says `final self`, the class's method must too, since callers rely on it. Errors point at the class (`Circle{Shape}` lists the missing method, with a note at the interface).
+- [x] Definite assignment of fields in `__init__`; defaults; `super()` calls
+  - *Note:* a flow-sensitive walk of `__init__` (branches meet; a loop body may not run; an exhaustive `match` counts every case; `return` must come after everything is set). Until every own field without a default is set, and `super().__init__(...)` is called if a base class has an `__init__`, `self` may only be assigned to: reading an unset field, calling a method, or passing `self` anywhere is an error (one per `__init__`, listing what's missing). A class without its own `__init__` needs a default for each field (it's built by the inherited `__init__`, or takes no arguments); a static field always needs one. Defaults are evaluated for each new object, so `xs: list[int] = []` isn't shared, unlike Python's class attributes. `forEachChild` (AST.h) visits an expression's children.
+- [x] `static` fields (globals) and `static fn`
+  - *Note:* a static field is a global (`alder.static.C.f`), set before the other globals and released at exit; `ref C.f` passes the global. A static method is a plain function `alder.C.m`.
+- [x] Implicit upcasts to base class and interfaces
+  - *Note:* to a base class: nothing to do (same pointer). To an interface: `convert` (IRGenClasses.cpp) pairs the object with its itable wherever a value is stored or passed as the interface type (`emitExprAs`, `emitOwned`, `emitMovable`, `copy`).
+- [x] Layout `{hdr, base fields…, own fields…}`; vtables; devirtualization when possible
+  - *Note:* `runtime/object.c` and `src/codegen/IRGenClasses.cpp`. The type info is an `AlderClassInfo` (kind 6: size, the offsets of fields holding references, `__copy__` and `__str__` hooks), followed by the vtable (base methods first; an override reuses its base's slot). A call loads from the vtable only when a subclass of the receiver's static type overrides the method; otherwise it's direct, which the optimiser can inline. `alder.C.new(args)` allocates (fields zeroed), evaluates every default (base fields too), and runs the nearest `__init__`. Field reads retain counted values, like list elements, since the object could drop them during the statement; `obj.f = v` evaluates `v` first, as Python does; `ref obj.f` is passed by write-back like an element. Free, deep copy (memoised before the fields, so cycles and sharing survive), uniqueness and freezing (stops at frozen objects) walk the reference offsets. Cycles leak until §15. Methods are `alder.C.m` with `self` first, borrowed. Panics inside one report `at C.m`.
+- [x] Interface values as fat pointers `{obj*, itable*}`; per-(class, interface) itables
+  - *Note:* `{object, itable}`, retained and released through the object. An itable lists the class's implementation of each interface method in the interface's order; for a method some subclass overrides, the entry is `alder.C.m.virtual`, which dispatches through the vtable. A list of interface values records an `ALDER_KIND_INTERFACE` type info (the object's own type info does the rest). `copy` copies the object and keeps the itable. `==` on interface values is identity.
+- [x] Dunders: `__init__`, `__copy__`, `__str__`, `__eq__` (default identity), comparisons, arithmetic, `__getitem__`/`__setitem__`, `__len__`
+  - *Note:* arithmetic (`+ - * / %`, and `op=`, which makes a new object as Python does without `__iadd__`), unary `__neg__`, comparisons (`!=` is `not __eq__`; `==` without `__eq__` is identity), `__getitem__`/`__setitem__` (with `x[i] op= v`), `__len__`, through `emitDunderCall`, which dispatches like any method (and through the itable on interface values). `__str__` and `__copy__` live in the class info, so `print`, `str`, lists and maps use the object's own class's `__str__` (`<Name object>` without one), and copies made inside containers use `__copy__` too. A class with `__copy__` is always copied through it, never handed over. The operator-to-dunder table moved to AST.h (`binaryOpDunder`).
+- [x] Tests: errors (missing interface method, bad override, unassigned field, unknown member, `super` without base); run tests (virtual + interface dispatch, `__str__` in print, operator dunders, `__eq__`, static counters, `list[Shape]`); `--rc-stats` balanced
+  - *Note:* `types/classes.adr` (every rule above), `run/classes.adr`, `run/interfaces.adr`, `run/dunders.adr`, `run/rc/classes.adr` (copies, `final`, statics and globals: 37 allocated, 37 freed), `run/panic/method.adr`, `codegen/classes.adr` (class info, vtable, itable, direct and dispatched calls). All pass under ASan; the hand-checked programs also give the same output at -O2. `codegen/unsupported.adr` now uses a struct.
+- [x] `bench/binary_trees` (Alder, C++, Python): allocate and walk complete trees, as in the Benchmarks Game; add it to `bench/RESULTS.md`
+  - *Note:* Alder / C++ 1.85×, Python / Alder 7×. Until optionals (§11) the Alder version uses an interface with `Leaf` and `Branch` classes (C++ and Python test for null children); worth rewriting with `Node?` children in §11.
 
 ## §11. Optionals & `match` on optionals
 - [ ] `T?` types: nullable pointer for heap `T`, `{i1, T}` for scalars; `none`
 - [ ] Direct use of `T?` is an error pointing to `match`
 - [ ] `match` with `case none` / `case name`; exhaustiveness
 - [ ] Tests: errors (using `T?` as `T`, non-exhaustive); run tests (linked list, recursive length, `int?`); `--rc-stats` balanced
+- [ ] Rewrite `bench/binary_trees.adr` with `Node?` children, like the C++ and Python versions (it uses `Leaf`/`Branch` classes until then), and note the change in `bench/RESULTS.md`
 
 ## §12. Errors
 - [ ] Std-side `Error` base class (`message`, `__str__`) defined in the temporary prelude, plus `ValueError`, `IOError` (moves to std in §19)

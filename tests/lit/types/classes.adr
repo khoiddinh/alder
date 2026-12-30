@@ -1,0 +1,103 @@
+# Class rules checked at the class: overrides keep the base signature, interfaces are
+# implemented in full, fields are set (by `__init__` or a default) before `self` is used, and
+# a subclass's `__init__` calls the base one first.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+interface Shape:
+    fn area(final self) -> float
+    fn describe(self) -> string
+
+fn register(a: Animal) -> void:
+    pass
+
+class Animal:
+    name: string
+    static count: int
+    fn __init__(self, name: string) -> void:
+        self.name = name
+    fn speak(self) -> string:
+        return self.name
+# CHECK: classes.adr:[[@LINE-5]]:12: error: static field `count` needs a default value
+
+class Dog(Animal):
+    tag: int
+    fn __init__(self, name: string) -> void:
+        self.tag = 1
+    fn speak(self, loud: bool) -> string:
+        return "woof"
+# CHECK: classes.adr:[[@LINE-4]]:8: error: `__init__` doesn't set every field of `Dog`
+# CHECK-NEXT:  25 |
+# CHECK-NEXT:     |
+# CHECK-NEXT: note: `super().__init__(...)` isn't called on every path
+# CHECK: classes.adr:[[@LINE-6]]:8: error: `speak` overrides the method in `Animal`, so it must have the same signature
+# CHECK: classes.adr:[[@LINE-15]]:8: note: the base method is `fn speak(self) -> string`
+# CHECK: help: this one is `fn speak(self, loud: bool) -> string`; give it another name if it's a different method
+
+class Cat(Animal):
+    lives: int
+    fn __init__(self, name: string, wild: bool) -> void:
+        self.name = "early"
+        super().__init__(name)
+# CHECK: classes.adr:[[@LINE-2]]:9: error: `self.name` is used before `super().__init__(...)`
+# CHECK: note: `name` belongs to `Animal`, whose `__init__` sets it
+        self.lives = 9
+
+class Lion(Animal):
+    lives: int
+    fn __init__(self, name: string, wild: bool) -> void:
+        super().__init__(name)
+        if wild:
+            self.lives = 9
+            return
+        register(self)
+        self.lives = 1
+# CHECK: classes.adr:[[@LINE-2]]:18: error: `self` is used before all of `self`'s fields are set
+# CHECK: note: `self.lives` isn't set yet
+
+class Tiger(Animal):
+    lives: int
+    fn __init__(self, name: string, wild: bool) -> void:
+        super().__init__(name)
+        if wild:
+            return
+        self.lives = 1
+# CHECK: classes.adr:[[@LINE-2]]:13: error: `__init__` returns before all of `self`'s fields are set
+# CHECK: note: `self.lives` isn't set on this path
+
+class Bad:
+    x: int
+    fn __init__(self) -> void:
+        print(self.x)
+        self.x = 1
+# CHECK: classes.adr:[[@LINE-2]]:15: error: `self.x` is read before it's set
+
+class Ok(Animal):
+    lives: int
+    spots: list[int] = []
+    fn __init__(self, name: string, wild: bool) -> void:
+        super().__init__(name)
+        if wild:
+            self.lives = 9
+        else:
+            self.lives = 7
+        self.spots.append(self.lives)
+        register(self)
+
+class Circle{Shape}:
+    r: float
+    fn area(self) -> float:
+        return 3.0 * self.r
+# CHECK: classes.adr:[[@LINE-4]]:14: error: `Circle` doesn't implement `describe` from `Shape`
+# CHECK: classes.adr:[[@LINE-83]]:8: note: required as `fn describe(self) -> string`
+# CHECK: classes.adr:[[@LINE-5]]:5: error: `r` needs a default value, since `Circle` has no `__init__` to set it
+# CHECK: classes.adr:[[@LINE-5]]:8: error: `area` doesn't match its signature in `Shape`
+# CHECK: classes.adr:[[@LINE-87]]:8: note: the interface wants `fn area(final self) -> float`
+
+class Again(Animal):
+    name: string = "dup"
+    fn __init__(self) -> void:
+        super().__init__("x")
+# CHECK: classes.adr:[[@LINE-3]]:5: error: `name` is already a field of `Animal`
+
+# CHECK-NOT: : error:

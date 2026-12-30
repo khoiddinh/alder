@@ -1,6 +1,7 @@
 // Reference counting: who owns each counted value, and when it's released.
 //
-// Strings, lists, views, maps and sets are counted (a view counts its list). The rules:
+// Strings, lists, views, maps, sets, objects and interface values are counted (a view counts
+// its list, an interface value its object). The rules:
 //
 // - Every place that keeps a value owns one count: a variable, a list element, a global, a
 //   value being returned. Storing retains (or moves) the value; replacing releases the old one.
@@ -40,7 +41,8 @@ constexpr unsigned kHeaderFlags = 4;                 // field number in alder.he
 // ============================================================================
 
 bool IRGen::isCounted(const Type* type) {
-    return type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View) || type->isMapOrSet();
+    return type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View) || type->isMapOrSet() ||
+           (type->is(TypeKind::Class) && !type->isStruct()) || type->is(TypeKind::Interface);
 }
 
 llvm::Function* IRGen::refCountFunction(bool retain) {
@@ -101,12 +103,12 @@ llvm::Function* IRGen::refCountFunction(bool retain) {
 }
 
 void IRGen::emitRetain(llvm::Value* value, const Type* type) {
-    if (type->is(TypeKind::View)) value = builder_.CreateExtractValue(value, 0);
+    if (type->is(TypeKind::View) || type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
     builder_.CreateCall(refCountFunction(true), {value});
 }
 
 void IRGen::emitRelease(llvm::Value* value, const Type* type) {
-    if (type->is(TypeKind::View)) value = builder_.CreateExtractValue(value, 0);
+    if (type->is(TypeKind::View) || type->is(TypeKind::Interface)) value = builder_.CreateExtractValue(value, 0);
     builder_.CreateCall(refCountFunction(false), {value});
 }
 
@@ -158,6 +160,10 @@ llvm::Value* IRGen::emitExprAs(Expr* expr, const Type* target) {
         value = listToView(value);
         type = target;
     }
+    if (target && target->is(TypeKind::Interface) && type->is(TypeKind::Class)) {
+        value = convert(value, type, target);
+        type = target;
+    }
     if (!isCounted(type)) return value;
     if (producesOwned(expr)) {
         addTemp(value, type);
@@ -176,7 +182,7 @@ llvm::Value* IRGen::emitOwned(Expr* expr, const Type* as) {
         type = as;
     }
     if (isCounted(type) && !producesOwned(expr)) emitRetain(value, type);
-    return value;
+    return convert(value, type, as);
 }
 
 llvm::Value* IRGen::emitMovable(Expr* expr, const Type* as, bool returning) {
@@ -187,7 +193,7 @@ llvm::Value* IRGen::emitMovable(Expr* expr, const Type* as, bool returning) {
     llvm::Value* value = builder_.CreateLoad(type, slot, name->name);
     builder_.CreateStore(llvm::Constant::getNullValue(type), slot); // moved out
     if (as && as->is(TypeKind::View) && expr->type->is(TypeKind::List)) value = listToView(value);
-    return value;
+    return convert(value, expr->type, as);
 }
 
 llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
@@ -195,7 +201,12 @@ llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
     llvm::Value* result;
     if (type->is(TypeKind::String)) {
         result = emitMovable(operand, nullptr, false); // immutable: sharing it is a copy
-    } else if (type->is(TypeKind::List) || type->isMapOrSet()) {
+    } else if (type->is(TypeKind::Interface)) {        // copy the object; the itable stays right for it
+        llvm::Value* pair = emitExpr(operand);
+        llvm::Value* obj =
+            builder_.CreateCall(runtime(Runtime::DeepCopy), {builder_.CreateExtractValue(pair, 0)}, "copy");
+        result = builder_.CreateInsertValue(pair, obj, 0);
+    } else if (type->is(TypeKind::List) || type->isMapOrSet() || type->is(TypeKind::Class)) {
         auto* name = dyn_cast<NameExpr>(operand);
         if (producesOwned(operand) || (name && movable(name, false))) {
             // Nothing else may see it: hand it over unless the runtime finds it shared.
@@ -218,12 +229,16 @@ llvm::Value* IRGen::emitCopyOf(Expr* operand, const Type* as) {
             emitRelease(list, type);
         }
     }
-    if (as && as->is(TypeKind::View) && !type->is(TypeKind::String)) result = listToView(result);
-    return result;
+    if (as && as->is(TypeKind::View) && type->is(TypeKind::List)) result = listToView(result);
+    return convert(result, type, as);
 }
 
 llvm::Value* IRGen::emitFreeze(llvm::Value* value, const Type* type) {
-    if (!type->is(TypeKind::List) && !type->isMapOrSet())
+    if (type->is(TypeKind::Interface)) {
+        llvm::Value* obj = builder_.CreateCall(runtime(Runtime::Freeze), {builder_.CreateExtractValue(value, 0)});
+        return builder_.CreateInsertValue(value, obj, 0, "frozen");
+    }
+    if (!type->is(TypeKind::List) && !type->isMapOrSet() && !type->is(TypeKind::Class))
         return value; // strings can't change; a final view is read-only
     return builder_.CreateCall(runtime(Runtime::Freeze), {value}, "frozen");
 }

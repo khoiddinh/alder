@@ -325,6 +325,7 @@ void TypeChecker::checkClass(ClassDecl* cls) {
         if (f->init && !generic) checkExpr(f->init, t, "the default value of " + quoted(f->name));
     }
     for (FuncDecl* m : cls->methods) checkFunction(m, sym);
+    checkClassRules(cls);
 }
 
 void TypeChecker::checkFunction(FuncDecl* fn, Symbol* ownerType) {

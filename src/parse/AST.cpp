@@ -101,4 +101,72 @@ const char* paramModeSpelling(ParamMode mode) {
     return "";
 }
 
+const char* binaryOpDunder(BinaryOp op) {
+    switch (op) {
+    case BinaryOp::Add: return "__add__";
+    case BinaryOp::Sub: return "__sub__";
+    case BinaryOp::Mul: return "__mul__";
+    case BinaryOp::Div: return "__div__";
+    case BinaryOp::Mod: return "__mod__";
+    case BinaryOp::Eq:
+    case BinaryOp::Ne: return "__eq__";
+    case BinaryOp::Lt: return "__lt__";
+    case BinaryOp::Le: return "__le__";
+    case BinaryOp::Gt: return "__gt__";
+    case BinaryOp::Ge: return "__ge__";
+    default: return nullptr;
+    }
+}
+
+void forEachChild(Expr* expr, const std::function<void(Expr*)>& visit) {
+    switch (expr->kind()) {
+    case NodeKind::ListLiteral:
+        for (Expr* e : static_cast<ListLiteralExpr*>(expr)->elements) visit(e);
+        return;
+    case NodeKind::MapLiteral: {
+        auto* map = static_cast<MapLiteralExpr*>(expr);
+        for (size_t i = 0; i < map->keys.size(); ++i) {
+            visit(map->keys[i]);
+            visit(map->values[i]);
+        }
+        return;
+    }
+    case NodeKind::SetLiteral:
+        for (Expr* e : static_cast<SetLiteralExpr*>(expr)->elements) visit(e);
+        return;
+    case NodeKind::Unary: visit(static_cast<UnaryExpr*>(expr)->operand); return;
+    case NodeKind::Binary:
+        visit(static_cast<BinaryExpr*>(expr)->lhs);
+        visit(static_cast<BinaryExpr*>(expr)->rhs);
+        return;
+    case NodeKind::CompareChain:
+        for (Expr* e : static_cast<CompareChainExpr*>(expr)->operands) visit(e);
+        return;
+    case NodeKind::Call: {
+        auto* call = static_cast<CallExpr*>(expr);
+        visit(call->callee);
+        for (CallArg& a : call->args) visit(a.value);
+        return;
+    }
+    case NodeKind::Index: {
+        auto* index = static_cast<IndexExpr*>(expr);
+        visit(index->base);
+        for (Expr* e : index->indices) visit(e);
+        return;
+    }
+    case NodeKind::Slice: {
+        auto* slice = static_cast<SliceExpr*>(expr);
+        visit(slice->base);
+        if (slice->start) visit(slice->start);
+        if (slice->stop) visit(slice->stop);
+        return;
+    }
+    case NodeKind::Member: visit(static_cast<MemberExpr*>(expr)->base); return;
+    case NodeKind::Try: visit(static_cast<TryExpr*>(expr)->operand); return;
+    case NodeKind::Copy: visit(static_cast<CopyExpr*>(expr)->operand); return;
+    case NodeKind::Spawn: visit(static_cast<SpawnExpr*>(expr)->call); return;
+    default: return; // literals, names, sizes, errors
+    }
+}
+
 } // namespace alder

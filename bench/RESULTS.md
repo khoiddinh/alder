@@ -4,7 +4,7 @@ Each benchmark is written three times: `name.adr`, `name.cpp` and `name.py`. `ma
 
 The target (Alder.md, "Benchmarks") is within about 1.5× of C++ and 50–100× faster than Python.
 
-Binary trees needs classes and joins in §10. The threaded counter joins in §22.
+The threaded counter joins in §22.
 
 ## Baseline: end of §9
 
@@ -39,3 +39,4 @@ Re-run at the end of each section. Add a row when a number moves by more than ab
 | after | benchmark | Alder / C++ | note |
 |---|---|--:|---|
 | §9 | all | see above | baseline |
+| §10 | binary_trees | 1.85× | added (Alder 537 ms, C++ 290 ms, Python 3727 ms: 7× slower than Alder). Until optionals (§11), the Alder version is an interface with `Leaf` and `Branch` classes, so each `check` is an interface call; the C++ and Python versions test for null children. Every node is a separate allocation and free in all three; not profiled further yet. The other benchmarks are unchanged. |

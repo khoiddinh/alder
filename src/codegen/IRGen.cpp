@@ -25,6 +25,13 @@ struct Planned {
     const char* section;
 };
 
+/// A class based on the builtin `Error` (§12).
+bool isErrorClass(const Symbol* cls) {
+    for (const Symbol* s = cls; s; s = s->base)
+        if (s->isBuiltin && s->name == "Error") return true;
+    return false;
+}
+
 std::optional<Planned> plannedFor(const Type* type) {
     switch (type->kind) {
     case TypeKind::Int:
@@ -38,8 +45,11 @@ std::optional<Planned> plannedFor(const Type* type) {
     case TypeKind::Map: return plannedFor(type->key) ? plannedFor(type->key) : plannedFor(type->elem);
     case TypeKind::None:
     case TypeKind::Optional: return Planned{"optionals", "§11"};
-    case TypeKind::Class: return type->isStruct() ? Planned{"structs", "§13"} : Planned{"classes", "§10"};
-    case TypeKind::Interface: return Planned{"interfaces", "§10"};
+    case TypeKind::Class:
+        if (type->isStruct()) return Planned{"structs", "§13"};
+        if (isErrorClass(type->decl)) return Planned{"errors (`raise`, `try`)", "§12"};
+        return std::nullopt;
+    case TypeKind::Interface: return std::nullopt;
     case TypeKind::Thread:
     case TypeKind::Channel: return Planned{"threads", "§22"};
     case TypeKind::Ptr: return Planned{"raw pointers", "§18"};
@@ -93,10 +103,21 @@ bool IRGen::checkSupported(ModuleNode* module) {
             if (fn->name == "main") userMain = fn;
             ok &= supportedFunction(fn);
         } else if (auto* cls = dyn_cast<ClassDecl>(item)) {
-            ok &= cls->isStruct ? unsupported(cls->nameSpan, "structs", "§13")
-                                : unsupported(cls->nameSpan, "classes", "§10");
+            if (cls->isStruct) {
+                ok &= unsupported(cls->nameSpan, "structs", "§13");
+            } else if (!cls->typeParams.empty()) {
+                ok &= unsupported(cls->nameSpan, "generic classes", "§14");
+            } else if (isErrorClass(cls->symbol)) {
+                ok &= unsupported(cls->nameSpan, "errors (`raise`, `try`)", "§12");
+            } else {
+                for (FieldDecl* f : cls->fields) {
+                    ok &= supportedType(f->symbol->type, f->nameSpan);
+                    if (f->init) ok &= supportedExpr(f->init);
+                }
+                for (FuncDecl* m : cls->methods) ok &= supportedFunction(m);
+            }
         } else if (auto* iface = dyn_cast<InterfaceDecl>(item)) {
-            ok &= unsupported(iface->nameSpan, "interfaces", "§10");
+            if (!iface->typeParams.empty()) ok &= unsupported(iface->nameSpan, "generic interfaces", "§14");
         } else if (auto* decl = dyn_cast<VarDeclStmt>(item)) {
             if (decl->storage == Storage::Const) {
                 ok &= supportedType(decl->symbol->type, decl->nameSpan); // emitted as a constant where used
@@ -315,9 +336,8 @@ bool IRGen::supportedExpr(Expr* expr) {
     }
     case NodeKind::Member: {
         auto* m = cast<MemberExpr>(expr);
-        if (m->staticMember) return unsupported(expr->span, "classes", "§10");
-        if (!supportedExpr(m->base)) return false;
-        return unsupported(expr->span, "fields", "§10");
+        if (m->staticMember) return supportedType(expr->type, expr->span);
+        return supportedExpr(m->base) && supportedType(expr->type, expr->span);
     }
     case NodeKind::Try: return unsupported(expr->span, "errors (`raise`, `try`)", "§12");
     case NodeKind::Copy: return supportedExpr(cast<CopyExpr>(expr)->operand);
@@ -366,12 +386,19 @@ bool IRGen::supportedCall(CallExpr* call) {
     };
     if (isa<SizedExpr>(call->callee)) return args() && supportedType(call->type, call->span); // int{32}(x)
     if (auto* member = dyn_cast<MemberExpr>(call->callee)) {
-        if (member->staticMember) return unsupported(call->callee->span, "classes", "§10");
+        if (member->staticMember) return args() && supportedType(call->type, call->span);
+        if (auto* inner = dyn_cast<CallExpr>(member->base)) { // super().m(...)
+            auto* name = dyn_cast<NameExpr>(inner->callee);
+            if (name && name->symbol && name->symbol->kind == SymbolKind::BuiltinValue)
+                return args() && supportedType(call->type, call->span);
+        }
         if (!supportedExpr(member->base)) return false;
-        if (member->base->type->is(TypeKind::List) && (member->member == "append" || member->member == "pop"))
-            return args();
-        if (member->base->type->isMapOrSet()) return args() && supportedType(call->type, call->span);
-        return unsupported(call->callee->span, "methods", "§10");
+        const Type* base = member->base->type;
+        if (base->is(TypeKind::List) && (member->member == "append" || member->member == "pop")) return args();
+        if (base->isMapOrSet()) return args() && supportedType(call->type, call->span);
+        if (base->is(TypeKind::Class) || base->is(TypeKind::Interface))
+            return args() && supportedType(call->type, call->span);
+        return unsupported(call->callee->span, "methods on " + base->str(), "§19");
     }
     if (auto* index = dyn_cast<IndexExpr>(call->callee)) {
         auto* name = dyn_cast<NameExpr>(index->base);
@@ -382,20 +409,14 @@ bool IRGen::supportedCall(CallExpr* call) {
     auto* callee = cast<NameExpr>(call->callee);
     Symbol* sym = callee->symbol;
     switch (sym->kind) {
-    case SymbolKind::Function: {
-        bool ok = true;
-        for (CallArg& a : call->args)
-            if (a.isRef && isa<MemberExpr>(a.value))
-                ok &= unsupported(a.value->span, "passing a field as `ref`", "§10");
-        return args() && ok;
-    }
-    case SymbolKind::Class: return unsupported(call->span, "classes", "§10");
+    case SymbolKind::Function: return args();
+    case SymbolKind::Class: return args() && supportedType(call->type, call->span);
     case SymbolKind::Struct: return unsupported(call->span, "structs", "§13");
     case SymbolKind::BuiltinType:
         if (!call->args.empty() && call->args[0].value->type->is(TypeKind::String))
             return unsupported(call->span, "converting strings to numbers (it can raise `ValueError`)", "§12");
         return args() && supportedType(call->type, call->span);
-    case SymbolKind::BuiltinValue: return unsupported(call->span, "classes", "§10"); // super()
+    case SymbolKind::BuiltinValue: return true; // super(), only as `super().m(...)`
     case SymbolKind::BuiltinFunction: break;
     default: return false; // reported by the type checker
     }
@@ -426,9 +447,13 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* module, std::unique_pt
             declareGlobal(assign->declared);
         }
     }
+    declareClasses(module);
     emitGlobalInitializer(module);
-    for (Node* item : module->items)
+    for (Node* item : module->items) {
         if (auto* fn = dyn_cast<FuncDecl>(item)) emitFunction(fn);
+        if (auto* cls = dyn_cast<ClassDecl>(item); cls && !cls->isStruct)
+            for (FuncDecl* m : cls->methods) emitFunction(m);
+    }
     llvm::Function* dropGlobals = emitDropGlobals(module);
     emitEntryPoint(userMain, dropGlobals);
     return std::move(module_);
@@ -448,6 +473,8 @@ void IRGen::declareRuntimeTypes() {
     typeInfoTy_ = llvm::StructType::create(context_, {ptr, i32, i32, i64, ptr, i32, i32}, "alder.typeinfo");
     mapTy_ = llvm::StructType::create(context_, {headerTy_, i64, i64}, "alder.map"); // the rest is the runtime's
     mapIterTy_ = llvm::StructType::create(context_, {i64, i64, i64}, "alder.map_iter");
+    classInfoTy_ = llvm::StructType::create(context_, {typeInfoTy_, i64, ptr, ptr, ptr}, "alder.class_info");
+    interfaceTy_ = llvm::StructType::create(context_, {ptr, ptr}, "alder.interface");
 }
 
 llvm::Type* IRGen::lower(const Type* type) {
@@ -459,22 +486,26 @@ llvm::Type* IRGen::lower(const Type* type) {
     case TypeKind::String:
     case TypeKind::List:
     case TypeKind::Map:
-    case TypeKind::Set: return builder_.getPtrTy();
+    case TypeKind::Set:
+    case TypeKind::Class: return builder_.getPtrTy();
     case TypeKind::View: return viewTy_;
+    case TypeKind::Interface: return interfaceTy_;
     default: llvm_unreachable("type rejected by checkSupported");
     }
 }
 
 void IRGen::declareFunction(FuncDecl* fn) {
     const Signature& sig = checker_.signature(fn);
-    std::vector<llvm::Type*> params;
-    for (size_t i = 0; i < sig.params.size(); ++i)
-        params.push_back(sig.modes[i] == ParamMode::Ref ? builder_.getPtrTy() : lower(sig.params[i]));
-    auto* type = llvm::FunctionType::get(lower(sig.ret), params, /*isVarArg=*/false);
+    const Symbol* owner = fn->symbol ? fn->symbol->owner : nullptr;
+    bool method = owner && !fn->isStatic;
     // Internal linkage: only the C `main` wrapper is visible outside the module, and the
-    // `alder.` prefix keeps user names from clashing with the runtime and libc.
-    auto* f = llvm::Function::Create(type, llvm::Function::InternalLinkage, "alder." + fn->name, module_.get());
-    for (size_t i = 0; i < sig.names.size(); ++i) f->getArg(i)->setName(sig.names[i]);
+    // `alder.` prefix keeps user names from clashing with the runtime and libc. Methods are
+    // `alder.Class.method`, with `self` first.
+    std::string name = "alder." + (owner ? owner->name + "." : std::string()) + fn->name;
+    auto* f = llvm::Function::Create(functionType(sig, method), llvm::Function::InternalLinkage, name, module_.get());
+    unsigned first = method ? 1 : 0;
+    if (method) f->getArg(0)->setName("self");
+    for (size_t i = 0; i < sig.names.size(); ++i) f->getArg(first + i)->setName(sig.names[i]);
     functions_[fn] = f;
 }
 
@@ -492,13 +523,18 @@ void IRGen::emitGlobalInitializer(ModuleNode* module) {
         else if (auto* assign = dyn_cast<AssignStmt>(item))
             globals.emplace_back(assign->declared, assign->value);
     }
-    if (globals.empty()) return;
+    bool statics = std::any_of(module->items.begin(), module->items.end(), [](Node* item) {
+        auto* cls = dyn_cast<ClassDecl>(item);
+        return cls && std::any_of(cls->fields.begin(), cls->fields.end(), [](FieldDecl* f) { return f->isStatic; });
+    });
+    if (globals.empty() && !statics) return;
 
     globalInit_ = llvm::Function::Create(llvm::FunctionType::get(builder_.getVoidTy(), false),
                                          llvm::Function::InternalLinkage, "alder.init_globals", module_.get());
     FunctionState state{globalInit_, "the global variables", nullptr};
     llvm::SaveAndRestore current(fn_, &state);
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", globalInit_));
+    emitStaticFieldInits(module); // static fields first: like constants, they don't depend on globals
     // In file order: a global's initializer may only use globals above it.
     for (auto [sym, init] : globals) {
         FullExpr full(*this);
@@ -519,6 +555,8 @@ llvm::Function* IRGen::emitDropGlobals(ModuleNode* module) {
             sym = assign->declared;
         if (sym && isCounted(sym->type)) counted.push_back(sym);
     }
+    std::vector<Symbol*> statics = countedStaticFields(module);
+    counted.insert(counted.begin(), statics.begin(), statics.end()); // released last
     if (counted.empty()) return nullptr;
     auto* f = llvm::Function::Create(llvm::FunctionType::get(builder_.getVoidTy(), false),
                                      llvm::Function::InternalLinkage, "alder.drop_globals", module_.get());
@@ -543,15 +581,24 @@ void IRGen::emitFunction(FuncDecl* fn) {
         f = body;
     }
     const Signature& sig = checker_.signature(fn);
-    FunctionState state{f, fn->name, sig.ret};
+    const Symbol* owner = fn->symbol ? fn->symbol->owner : nullptr;
+    FunctionState state{f, owner ? owner->name + "." + fn->name : fn->name, sig.ret};
     state.lifetimes = analyzeLifetimes(fn);
     llvm::SaveAndRestore current(fn_, &state);
 
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
     pushScope(); // the parameters the function owns
     size_t i = 0;
+    unsigned argNo = 0;
     for (const Param& p : fn->params) {
-        llvm::Argument* arg = f->getArg(i);
+        llvm::Argument* arg = f->getArg(argNo++);
+        if (p.isSelf) { // borrowed from the caller, and never reassigned
+            llvm::AllocaInst* slot = createSlot(arg->getType(), "self.addr");
+            builder_.CreateStore(arg, slot);
+            slots_[p.symbol] = slot;
+            state.self = p.symbol;
+            continue;
+        }
         ParamMode mode = sig.modes[i++];
         if (mode == ParamMode::Ref) {
             slots_[p.symbol] = arg; // already the address of the caller's variable
@@ -670,6 +717,21 @@ void IRGen::emitAssign(AssignStmt* assign) {
         Expr* i = index->indices[0];
         llvm::Value* baseValue = emitExpr(base);
         llvm::Value* indexValue = emitExpr(i);
+        if (hasDunders(base->type)) { // `obj[i] = v` calls `__setitem__`; `obj[i] += v` gets first
+            llvm::Value* value = emitExpr(assign->value);
+            const Type* valueType = assign->value->type;
+            if (assign->op) {
+                const Type* elem = index->type; // what `__getitem__` returns
+                llvm::Value* current = emitDunderCall(baseValue, base->type, "__getitem__", {indexValue}, {i->type});
+                if (isCounted(elem)) addTemp(current, elem);
+                value = elem->is(TypeKind::String) ? emitConcat(current, value, elem)
+                                                   : emitArithmetic(*assign->op, current, value, elem, assign->span);
+                valueType = elem;
+                if (isCounted(elem)) addTemp(value, elem);
+            }
+            emitDunderCall(baseValue, base->type, "__setitem__", {indexValue, value}, {i->type, valueType});
+            return;
+        }
         // For plain assignment the value is evaluated before the bounds check, as in Python.
         if (!assign->op) {
             llvm::Value* value = emitOwned(assign->value, base->type->elem);
@@ -679,6 +741,14 @@ void IRGen::emitAssign(AssignStmt* assign) {
         }
         address = elementAddress(baseValue, base->type, indexValue, i->type, index->span);
         type = base->type->elem;
+    } else if (auto* member = dyn_cast<MemberExpr>(assign->target)) {
+        type = member->type;
+        if (!assign->op) { // the value first, then the object, as in Python
+            llvm::Value* value = emitOwned(assign->value, type);
+            storeValue(value, memberAddress(member), type);
+            return;
+        }
+        address = memberAddress(member);
     } else {
         Symbol* sym = assign->declares ? assign->declared : cast<NameExpr>(assign->target)->symbol;
         type = sym->type;
@@ -1194,6 +1264,8 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::BufMap: return declare("alder_buf_map", voidTy, {ptr, ptr, ptr, ptr});
     case Runtime::PerfNow: return declare("alder_perf_now", i64, {});
     case Runtime::PerfRecord: return declare("alder_perf_record", voidTy, {ptr, i64});
+    case Runtime::ObjectNew: return declare("alder_object_new", ptr, {ptr});
+    case Runtime::BufObject: return declare("alder_buf_object", voidTy, {ptr, ptr});
     }
     llvm_unreachable("unknown runtime function");
 }

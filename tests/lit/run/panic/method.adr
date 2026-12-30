@@ -1,0 +1,20 @@
+# A panic inside a method names it as `Class.method`.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+class Stack:
+    items: list[int] = []
+    fn pop(self) -> int:
+        return self.items.pop()
+
+fn main() -> void:
+    s = Stack()
+    s.items.append(1)
+    print(s.pop())
+    print(s.pop())
+
+# CHECK:      1
+# CHECK-NEXT: panic: pop from an empty list
+# CHECK-NEXT:   at Stack.pop ({{.*}}method.adr:9)
+# CHECK-NEXT: exit code: 101

@@ -15,6 +15,8 @@ enum {
     ALDER_KIND_VIEW = 3, // only as a list's element type: {list*, start, len}
     ALDER_KIND_MAP = 4,
     ALDER_KIND_SET = 5,
+    ALDER_KIND_CLASS = 6,     // a class instance; its type info is an AlderClassInfo
+    ALDER_KIND_INTERFACE = 7, // only as an element type: {object*, itable*}, the object's own type says the rest
 };
 
 /// How a map's keys (or a set's elements) are hashed, compared and printed.
@@ -46,6 +48,19 @@ typedef struct AlderTypeInfo {
 } AlderTypeInfo;
 
 // ---- objects ----
+
+struct AlderObject;
+struct AlderString;
+
+/// The type info of a class (ALDER_KIND_CLASS). Generated code emits one per class, followed
+/// by the class's vtable: the address of each instance method, base class methods first.
+typedef struct AlderClassInfo {
+    AlderTypeInfo base;          // `elem_size` is the object's size, header included
+    int64_t ref_count;           // fields holding a counted reference (an interface field's object counts)
+    const int64_t* ref_offsets;  // their byte offsets in the object
+    struct AlderObject* (*copy)(struct AlderObject*);  // `__copy__`, or NULL for the default deep copy
+    struct AlderString* (*str)(struct AlderObject*);   // `__str__`, or NULL to print `<Name object>`
+} AlderClassInfo;
 
 enum {
     ALDER_OBJ_ARENA = 1u << 0,    // allocated in a region (§20)
@@ -230,6 +245,11 @@ AlderObject* alder_freeze(AlderObject* obj);
 /// `--rc-stats`: print the allocation and free counts to stderr.
 void alder_rc_stats(void);
 
+// ---- classes (§10) ----
+
+/// A new instance of a class (`type` is its AlderClassInfo), fields zeroed, count 1.
+AlderObject* alder_object_new(const AlderTypeInfo* type);
+
 // ---- formatting (print and str) ----
 void alder_buf_init(AlderBuf* buf);
 void alder_buf_lit(AlderBuf* buf, const char* s, int64_t len);
@@ -239,6 +259,8 @@ void alder_buf_f64(AlderBuf* buf, double v);
 void alder_buf_f32(AlderBuf* buf, float v);
 void alder_buf_bool(AlderBuf* buf, int8_t v);
 void alder_buf_str(AlderBuf* buf, const AlderString* s);
+/// A class instance as `print` shows it: its class's `__str__`, or `<Name object>`.
+void alder_buf_object(AlderBuf* buf, AlderObject* obj);
 void alder_buf_str_repr(AlderBuf* buf, const AlderString* s);
 /// A map like Python's dict (`{'a': 1}`) or a set (`{1, 2}`, `set()`); `format_value` appends
 /// one value (NULL for sets).

@@ -41,7 +41,7 @@ Each feature below comes with a short **Design note** explaining why it works th
 
 ## Compiling
 
-*(available now for programs using numbers, bools, strings, lists, views, maps, sets, functions, `ref` parameters, globals and control flow, §6–8b; the rest as marked)*
+*(available now for programs using numbers, bools, strings, lists, views, maps, sets, classes, interfaces, functions, `ref` parameters, globals and control flow, §6–10; the rest as marked)*
 
 ```
 alderc <source.adr>                 # compile to a binary named after the source file
@@ -732,7 +732,7 @@ for name in scores.range("a", "b"):      # a new list of the keys from "a" up to
 
 ## Classes
 
-*(planned, §10)*
+*(available now, §10; generic classes §14, error classes §12)*
 
 Classes are modelled on Python, with two differences: fields are declared with types, and there is single inheritance plus interfaces.
 
@@ -761,8 +761,11 @@ fn main() -> int:
 ```
 
 - `self` is written explicitly as the first parameter of every instance method, as in Python.
-- Every field must be **definitely assigned** by the end of `__init__` unless it has a default. Reading a field before it is set is a compile error.
-- `static` marks class-level fields and methods. Use them through the class name: `Animal.count`, `Animal.make_default()`.
+- Every field must be **definitely assigned** by the end of `__init__` unless it has a default, on every path (an early `return` too). Until then `self` may only be assigned to: reading a field before it's set, calling a method on `self` or passing `self` somewhere is a compile error, so no code ever sees a half-built object.
+- A class without an `__init__` needs a default for every field, and is created with no arguments (or with its base class's `__init__` arguments). Defaults are evaluated for **each new object**, so `items: list[int] = []` gives every object its own list (unlike a Python class attribute).
+- `static` marks class-level fields and methods. Use them through the class name: `Animal.count`, `Animal.make_default()`. A static field needs a default; it's set before `main` runs.
+- `print(x)` uses `__str__`, or shows `<Animal object>` without one.
+- Objects are reference counted like lists. Objects that refer to each other in a cycle aren't freed until the cycle collector arrives *(planned, §15)*.
 
 ### Inheritance
 
@@ -772,7 +775,7 @@ class Dog(Animal):                  # (Base): at most one base class
         super().__init__(name)
         self.legs = 4
 
-    fn speak(self) -> string:       # override: must match the base signature
+    fn speak(self) -> string:       # override: exactly the base signature, `self` mode included
         return self.name + " barks"
 
 fn introduce(a: Animal) -> void:
@@ -783,6 +786,9 @@ fn main() -> int:
     return 0
 ```
 
+- If the base class has an `__init__`, a subclass's `__init__` must call `super().__init__(...)` before using the base class's fields. `super().method(...)` calls the base class's version of any method.
+- Every method can be overridden, but a call only looks the method up at run time when some subclass actually overrides it: the compiler sees the whole program, so most calls are direct and can be inlined.
+
 ### Dunder methods
 
 Define these to plug your class into the language:
@@ -791,12 +797,13 @@ Define these to plug your class into the language:
 |---|---|
 | `__init__(self, …)` | `ClassName(…)` |
 | `__str__(self) -> string` | `print(x)`, `str(x)` |
-| `__eq__(self, other: ClassName) -> bool` | `==`, `!=` (default: identity, as in Python) |
+| `__eq__(self, other: ClassName) -> bool` | `==`, and `!=` as its negation (default: identity, as in Python) |
 | `__lt__`, `__le__`, `__gt__`, `__ge__` | `<`, `<=`, `>`, `>=` |
-| `__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__` | `+`, `-`, `*`, `/`, `%` |
+| `__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__` | `+`, `-`, `*`, `/`, `%`, and `+=` and friends, which make a new object |
+| `__neg__(self)` | unary `-` |
 | `__getitem__(self, i)`, `__setitem__(self, i, v)` | `x[i]`, `x[i] = v` |
 | `__len__(self) -> int` | `len(x)` |
-| `__copy__(final self) -> ClassName` | `copy(x)` and `copy` parameters (default: deep copy of every field) |
+| `__copy__(final self) -> ClassName` | `copy(x)` and `copy` parameters, also for objects inside copied lists and maps (default: deep copy of every field, keeping shared objects shared) |
 
 ```python
 class Vec:
@@ -819,7 +826,7 @@ print(Vec(1.0, 2.0) + Vec(3.0, 4.0))     # (4.0, 6.0)
 
 ## Interfaces
 
-*(planned, §10)*
+*(available now, §10)*
 
 An interface is a set of method signatures. A class lists the interfaces it implements in **curly braces**, after its optional base class:
 
@@ -857,6 +864,8 @@ fn main() -> int:
 
 - **Conformance is explicit and checked at the class definition.** If `Circle{Shape}` is missing `describe`, or has the wrong signature, the error points at the class, not at some distant call.
 - Interfaces contain signatures only, no bodies and no fields.
+- A method the interface declares with `final self` must be `final self` in the class too, since callers holding a `final` value rely on it.
+- `==` on two interface values compares identity. `print` shows the object as its own class would.
 - The full header is `class Name[T](Base){I1, I2}:`: generic parameters in `[]` (see [Generics](#generics)), the base class in `()`, interfaces in `{}`. Every part is optional, but they always come in that order: `class A:`, `class A(Base):`, `class A{I}:`, `class A(Base){I1, I2}:`, `class Stack[T]{Printable}:`.
 
 > **Design note.** `[…]` for "generic over", `(…)` for "is a" (extends) and `{…}` for "can do" (implements) keeps the three ideas visually distinct, and `[T]` matches Python 3.12's generic syntax. Under the hood, an interface value is a pair (object, method table), so calling through an interface is a single indirect call with no lookup.

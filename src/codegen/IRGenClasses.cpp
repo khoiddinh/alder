@@ -1,0 +1,380 @@
+// Classes and interfaces (§10): object layout, type info and vtables, construction, fields,
+// method calls with dynamic dispatch, and interface values.
+//
+// An object is `{header, base fields…, own fields…}`, so a subclass's layout starts with its
+// base's and an upcast costs nothing. Its type info (an `AlderClassInfo`, runtime/alder_rt.h)
+// is followed by the class's vtable: one slot per instance method, base methods first, an
+// override reusing its base's slot. The whole program is visible, so a call only goes through
+// the vtable when some subclass of the receiver's static type overrides the method; all other
+// calls are direct (and can be inlined).
+//
+// An interface value is `{object, itable}`: the itable lists the class's implementation of each
+// interface method, in the interface's order, so a call through an interface is one indirect
+// call. An entry for a method that subclasses override is a small function that dispatches
+// through the vtable, since the object may belong to a subclass.
+#include "codegen/IRGen.h"
+
+#include <llvm/IR/Constants.h>
+#include <llvm/Support/Casting.h>
+#include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/SaveAndRestore.h>
+
+using llvm::cast;
+using llvm::dyn_cast;
+using llvm::dyn_cast_or_null;
+using llvm::isa;
+
+namespace alder {
+
+namespace {
+
+constexpr uint32_t kKindClass = 6, kKindInterface = 7; // ALDER_KIND_* in runtime/alder_rt.h
+constexpr unsigned kHeaderType = 3;                    // field number in alder.header
+
+} // namespace
+
+// ============================================================================
+// Layout and declarations
+// ============================================================================
+
+IRGen::ClassLayout& IRGen::layoutOf(const Symbol* cls) {
+    auto it = classes_.find(cls);
+    if (it != classes_.end()) return it->second;
+    ClassLayout layout;
+    layout.sym = cls;
+    std::vector<llvm::Type*> members{headerTy_};
+    if (cls->base) {
+        const ClassLayout& base = layoutOf(cls->base);
+        layout.fields = base.fields;
+        layout.fieldIndex = base.fieldIndex;
+        layout.vtable = base.vtable;
+        layout.slots = base.slots;
+        for (const Symbol* f : base.fields) members.push_back(lower(f->type));
+    }
+    for (Symbol* m : cls->memberOrder) {
+        if (m->kind == SymbolKind::Field && !m->isStatic) {
+            layout.fieldIndex[m] = static_cast<unsigned>(members.size());
+            layout.fields.push_back(m);
+            members.push_back(lower(m->type));
+        } else if (m->kind == SymbolKind::Method && !m->isStatic && m->name != "__init__") {
+            auto* fn = cast<FuncDecl>(m->decl);
+            auto slot = layout.slots.find(m->name);
+            if (slot != layout.slots.end()) {
+                layout.vtable[slot->second] = fn; // an override takes its base's slot
+            } else {
+                layout.slots[m->name] = static_cast<unsigned>(layout.vtable.size());
+                layout.vtable.push_back(fn);
+            }
+        }
+    }
+    layout.type = llvm::StructType::create(context_, members, "alder.class." + cls->name);
+    if (cls->base) classes_.at(cls->base).subclasses.push_back(cls);
+    return classes_[cls] = std::move(layout);
+}
+
+void IRGen::declareClasses(ModuleNode* module) {
+    std::vector<ClassDecl*> decls;
+    for (Node* item : module->items)
+        if (auto* cls = dyn_cast<ClassDecl>(item); cls && !cls->isStruct) decls.push_back(cls);
+    for (ClassDecl* cls : decls) layoutOf(cls->symbol);
+    for (ClassDecl* cls : decls) {
+        for (FuncDecl* m : cls->methods) declareFunction(m);
+        for (FieldDecl* f : cls->fields)
+            if (f->isStatic) { // a global, set before `main` with the other globals
+                llvm::Type* type = lower(f->symbol->type);
+                slots_[f->symbol] = new llvm::GlobalVariable(
+                    *module_, type, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
+                    llvm::Constant::getNullValue(type), "alder.static." + cls->name + "." + f->name);
+            }
+    }
+    for (ClassDecl* cls : decls) emitClassInfo(layoutOf(cls->symbol));
+    for (ClassDecl* cls : decls) declareConstructor(cls);
+    for (ClassDecl* cls : decls) emitConstructor(cls); // after all are declared: a default may create another class
+}
+
+void IRGen::emitClassInfo(ClassLayout& layout) {
+    const Symbol* cls = layout.sym;
+    llvm::Type* ptr = builder_.getPtrTy();
+    const llvm::DataLayout& dl = module_->getDataLayout();
+    const llvm::StructLayout* sl = dl.getStructLayout(layout.type);
+
+    // The fields that hold a counted reference, for freeing, copying and freezing.
+    std::vector<llvm::Constant*> offsets;
+    for (const Symbol* f : layout.fields)
+        if (isCounted(f->type)) offsets.push_back(builder_.getInt64(sl->getElementOffset(layout.fieldIndex.at(f))));
+    llvm::Constant* offsetArray = llvm::ConstantPointerNull::get(ptr);
+    if (!offsets.empty()) {
+        auto* arrayType = llvm::ArrayType::get(builder_.getInt64Ty(), offsets.size());
+        offsetArray =
+            new llvm::GlobalVariable(*module_, arrayType, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+                                     llvm::ConstantArray::get(arrayType, offsets), "alder.refs." + cls->name);
+    }
+    auto hook = [&](const char* name) -> llvm::Constant* {
+        Symbol* m = cls->findMember(name);
+        auto* fn = m && m->kind == SymbolKind::Method ? dyn_cast_or_null<FuncDecl>(m->decl) : nullptr;
+        if (!fn) return llvm::ConstantPointerNull::get(builder_.getPtrTy());
+        return functions_.at(fn);
+    };
+    llvm::Constant* base = llvm::ConstantStruct::get(
+        typeInfoTy_, {cString(cls->name), builder_.getInt32(kKindClass), builder_.getInt32(0),
+                      builder_.getInt64(static_cast<int64_t>(dl.getTypeAllocSize(layout.type))),
+                      llvm::ConstantPointerNull::get(ptr), builder_.getInt32(0), builder_.getInt32(0)});
+    llvm::Constant* info =
+        llvm::ConstantStruct::get(classInfoTy_, {base, builder_.getInt64(static_cast<int64_t>(offsets.size())),
+                                                 offsetArray, hook("__copy__"), hook("__str__")});
+    std::vector<llvm::Constant*> slots;
+    for (FuncDecl* fn : layout.vtable) slots.push_back(functions_.at(fn));
+    auto* vtableType = llvm::ArrayType::get(ptr, slots.size());
+    auto* type = llvm::StructType::get(context_, {classInfoTy_, vtableType});
+    layout.info =
+        new llvm::GlobalVariable(*module_, type, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+                                 llvm::ConstantStruct::get(type, {info, llvm::ConstantArray::get(vtableType, slots)}),
+                                 "alder.class_info." + cls->name);
+}
+
+void IRGen::declareConstructor(ClassDecl* cls) {
+    ClassLayout& layout = layoutOf(cls->symbol);
+    Symbol* initSym = cls->symbol->findMember("__init__");
+    FuncDecl* init = initSym && initSym->kind == SymbolKind::Method ? cast<FuncDecl>(initSym->decl) : nullptr;
+    std::vector<llvm::Type*> params;
+    if (init) {
+        llvm::Function* initFn = functions_.at(init);
+        for (unsigned a = 1; a < initFn->arg_size(); ++a) params.push_back(initFn->getArg(a)->getType());
+    }
+    auto* f = llvm::Function::Create(llvm::FunctionType::get(builder_.getPtrTy(), params, false),
+                                     llvm::Function::InternalLinkage, "alder." + cls->name + ".new", module_.get());
+    layout.ctor = f;
+    layout.init = init;
+}
+
+void IRGen::emitConstructor(ClassDecl* cls) {
+    // `alder.C.new(args…)`: allocate, set every field's default (base class fields too), then
+    // run `__init__` (the class's own, or the nearest base's) with the same arguments.
+    ClassLayout& layout = layoutOf(cls->symbol);
+    llvm::Function* f = layout.ctor;
+    FuncDecl* init = layout.init;
+    llvm::IRBuilderBase::InsertPointGuard keep(builder_);
+    FunctionState state{f, cls->name, nullptr};
+    llvm::SaveAndRestore current(fn_, &state);
+    builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
+    llvm::Value* obj = builder_.CreateCall(runtime(Runtime::ObjectNew), {layout.info}, "obj");
+    for (const Symbol* field : layout.fields) {
+        auto* decl = dyn_cast_or_null<FieldDecl>(field->decl);
+        if (!decl || !decl->init) continue;
+        FullExpr full(*this);
+        llvm::Value* value = emitOwned(decl->init, field->type); // evaluated for each new object
+        builder_.CreateStore(value, fieldAddress(obj, layout, field));
+    }
+    if (init) {
+        std::vector<llvm::Value*> args{obj};
+        for (llvm::Argument& a : f->args()) args.push_back(&a);
+        builder_.CreateCall(functions_.at(init), args);
+    }
+    builder_.CreateRet(obj);
+}
+
+void IRGen::emitStaticFieldInits(ModuleNode* module) {
+    for (Node* item : module->items) {
+        auto* cls = dyn_cast<ClassDecl>(item);
+        if (!cls || cls->isStruct) continue;
+        for (FieldDecl* f : cls->fields) {
+            if (!f->isStatic || !f->init) continue;
+            FullExpr full(*this);
+            builder_.CreateStore(emitOwned(f->init, f->symbol->type), slotFor(f->symbol));
+        }
+    }
+}
+
+std::vector<Symbol*> IRGen::countedStaticFields(ModuleNode* module) {
+    std::vector<Symbol*> out;
+    for (Node* item : module->items)
+        if (auto* cls = dyn_cast<ClassDecl>(item); cls && !cls->isStruct)
+            for (FieldDecl* f : cls->fields)
+                if (f->isStatic && isCounted(f->symbol->type)) out.push_back(f->symbol);
+    return out;
+}
+
+// ============================================================================
+// Fields
+// ============================================================================
+
+llvm::Value* IRGen::fieldAddress(llvm::Value* obj, const ClassLayout& layout, const Symbol* field) {
+    return builder_.CreateStructGEP(layout.type, obj, layout.fieldIndex.at(field), field->name + ".addr");
+}
+
+llvm::Value* IRGen::memberAddress(MemberExpr* member) {
+    if (Symbol* s = member->staticMember) return slotFor(s);
+    const Type* base = member->base->type;
+    const ClassLayout& layout = layoutOf(base->decl);
+    Symbol* field = base->decl->findMember(member->member);
+    return fieldAddress(emitExpr(member->base), layout, field);
+}
+
+llvm::Value* IRGen::emitMember(MemberExpr* member) {
+    // Owned, like a list element: the object could lose the field's value during the statement.
+    llvm::Value* value = builder_.CreateLoad(lower(member->type), memberAddress(member), member->member);
+    if (isCounted(member->type)) emitRetain(value, member->type);
+    return value;
+}
+
+// ============================================================================
+// Calls
+// ============================================================================
+
+bool IRGen::overriddenBelow(const Symbol* cls, const std::string& name) {
+    for (const Symbol* sub : layoutOf(cls).subclasses) {
+        auto own = sub->members.find(name);
+        if (own != sub->members.end() && own->second->kind == SymbolKind::Method) return true;
+        if (overriddenBelow(sub, name)) return true;
+    }
+    return false;
+}
+
+llvm::Value* IRGen::methodTarget(llvm::Value* obj, const Symbol* cls, FuncDecl* fn) {
+    if (!overriddenBelow(cls, fn->name)) return functions_.at(fn);
+    // obj->type is the class info, and the vtable follows it.
+    llvm::Value* info =
+        builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(headerTy_, obj, kHeaderType), "class_info");
+    auto* withVtable = llvm::StructType::get(context_, {classInfoTy_, llvm::ArrayType::get(builder_.getPtrTy(), 0)});
+    unsigned slot = layoutOf(cls).slots.at(fn->name);
+    llvm::Value* entry = builder_.CreateInBoundsGEP(
+        withVtable, info, {builder_.getInt32(0), builder_.getInt32(1), builder_.getInt32(slot)}, "vtable.slot");
+    return builder_.CreateLoad(builder_.getPtrTy(), entry, fn->name + ".impl");
+}
+
+llvm::Value* IRGen::emitConstruct(CallExpr* call, Symbol* cls) {
+    const ClassLayout& layout = layoutOf(cls);
+    if (!layout.init) return builder_.CreateCall(layout.ctor, {}, "new");
+    return emitCallWith(call, checker_.signature(layout.init), layout.ctor, nullptr, "new");
+}
+
+llvm::Value* IRGen::emitMethodCall(CallExpr* call, MemberExpr* member) {
+    if (Symbol* m = member->staticMember) { // `Class.static_method(...)`
+        auto* fn = cast<FuncDecl>(m->decl);
+        return emitCallWith(call, checker_.signature(fn), functions_.at(fn), nullptr, "call");
+    }
+    // `super().m(...)`: the base class's method, called directly on `self`.
+    if (auto* inner = dyn_cast<CallExpr>(member->base)) {
+        auto* name = dyn_cast<NameExpr>(inner->callee);
+        if (name && name->symbol && name->symbol->kind == SymbolKind::BuiltinValue && name->name == "super") {
+            const Symbol* base = member->base->type->decl;
+            auto* fn = cast<FuncDecl>(base->findMember(member->member)->decl);
+            llvm::Value* self = builder_.CreateLoad(builder_.getPtrTy(), slotFor(fn_->self), "self");
+            return emitCallWith(call, checker_.signature(fn), functions_.at(fn), self, "call");
+        }
+    }
+    const Type* base = member->base->type;
+    llvm::Value* receiver = emitExpr(member->base);
+    if (base->is(TypeKind::Interface)) {
+        auto* idecl = cast<InterfaceDecl>(base->decl->decl);
+        unsigned index = 0;
+        while (idecl->methods[index]->name != member->member) ++index;
+        FuncDecl* fn = idecl->methods[index];
+        llvm::Value* obj = builder_.CreateExtractValue(receiver, 0, "obj");
+        llvm::Value* itable = builder_.CreateExtractValue(receiver, 1, "itable");
+        llvm::Value* entry = builder_.CreateConstInBoundsGEP1_32(builder_.getPtrTy(), itable, index);
+        llvm::Value* target = builder_.CreateLoad(builder_.getPtrTy(), entry, member->member + ".impl");
+        const Signature& sig = checker_.signature(fn);
+        return emitCallWith(call, sig, llvm::FunctionCallee(functionType(sig, true), target), obj, "call");
+    }
+    auto* fn = cast<FuncDecl>(base->decl->findMember(member->member)->decl);
+    const Signature& sig = checker_.signature(fn);
+    llvm::FunctionCallee target(functionType(sig, true), methodTarget(receiver, base->decl, fn));
+    return emitCallWith(call, sig, target, receiver, "call");
+}
+
+llvm::Value* IRGen::emitDunderCall(llvm::Value* self, const Type* type, const char* name,
+                                   const std::vector<llvm::Value*>& args, const std::vector<const Type*>& argTypes) {
+    Symbol* m = type->decl->findMember(name);
+    auto* fn = m && m->kind == SymbolKind::Method ? dyn_cast_or_null<FuncDecl>(m->decl) : nullptr;
+    if (!fn) return nullptr;
+    const Signature& sig = checker_.signature(fn);
+    llvm::Value* target;
+    if (type->is(TypeKind::Interface)) { // through the itable, on the object
+        auto* idecl = cast<InterfaceDecl>(type->decl->decl);
+        unsigned index = 0;
+        while (idecl->methods[index] != fn) ++index;
+        llvm::Value* itable = builder_.CreateExtractValue(self, 1, "itable");
+        target = builder_.CreateLoad(builder_.getPtrTy(),
+                                     builder_.CreateConstInBoundsGEP1_32(builder_.getPtrTy(), itable, index));
+        self = builder_.CreateExtractValue(self, 0, "obj");
+    } else {
+        target = methodTarget(self, type->decl, fn);
+    }
+    std::vector<llvm::Value*> all{self};
+    for (size_t i = 0; i < args.size(); ++i)
+        all.push_back(i < argTypes.size() && i < sig.params.size() ? convert(args[i], argTypes[i], sig.params[i])
+                                                                   : args[i]);
+    llvm::CallInst* result = builder_.CreateCall(llvm::FunctionCallee(functionType(sig, true), target), all);
+    if (!result->getType()->isVoidTy()) result->setName(name);
+    return result;
+}
+
+llvm::FunctionType* IRGen::functionType(const Signature& sig, bool method) {
+    std::vector<llvm::Type*> params;
+    if (method) params.push_back(builder_.getPtrTy());
+    for (size_t i = 0; i < sig.params.size(); ++i)
+        params.push_back(sig.modes[i] == ParamMode::Ref ? builder_.getPtrTy() : lower(sig.params[i]));
+    return llvm::FunctionType::get(lower(sig.ret), params, /*isVarArg=*/false);
+}
+
+// ============================================================================
+// Interfaces
+// ============================================================================
+
+llvm::Constant* IRGen::itable(const Symbol* cls, const Symbol* iface) {
+    std::string key = cls->name + "." + iface->name;
+    auto it = itables_.find(key);
+    if (it != itables_.end()) return it->second;
+    std::vector<llvm::Constant*> entries;
+    for (FuncDecl* req : cast<InterfaceDecl>(iface->decl)->methods) {
+        auto* fn = cast<FuncDecl>(cls->findMember(req->name)->decl);
+        entries.push_back(overriddenBelow(cls, fn->name) ? virtualThunk(cls, fn) : functions_.at(fn));
+    }
+    auto* type = llvm::ArrayType::get(builder_.getPtrTy(), entries.size());
+    auto* g = new llvm::GlobalVariable(*module_, type, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+                                       llvm::ConstantArray::get(type, entries), "alder.itable." + key);
+    return itables_[key] = g;
+}
+
+llvm::Function* IRGen::virtualThunk(const Symbol* cls, FuncDecl* fn) {
+    // For an itable: call `fn` through the object's vtable, passing the arguments along.
+    std::string name = "alder." + cls->name + "." + fn->name + ".virtual";
+    if (llvm::Function* f = module_->getFunction(name)) return f;
+    llvm::FunctionType* type = functions_.at(fn)->getFunctionType();
+    return helperFunction(name, type, [&](llvm::Function* f) {
+        std::vector<llvm::Value*> args;
+        for (llvm::Argument& a : f->args()) args.push_back(&a);
+        llvm::Value* target = methodTarget(f->getArg(0), cls, fn);
+        llvm::CallInst* result = builder_.CreateCall(type, target, args);
+        if (type->getReturnType()->isVoidTy())
+            builder_.CreateRetVoid();
+        else
+            builder_.CreateRet(result);
+    });
+}
+
+llvm::Value* IRGen::toInterface(llvm::Value* obj, const Symbol* cls, const Symbol* iface) {
+    llvm::Value* pair = llvm::UndefValue::get(interfaceTy_);
+    pair = builder_.CreateInsertValue(pair, obj, 0);
+    return builder_.CreateInsertValue(pair, itable(cls, iface), 1, "as." + iface->name);
+}
+
+llvm::Value* IRGen::convert(llvm::Value* value, const Type* from, const Type* to) {
+    if (to && to->is(TypeKind::Interface) && from->is(TypeKind::Class)) return toInterface(value, from->decl, to->decl);
+    return value;
+}
+
+llvm::Constant* IRGen::interfaceTypeInfo(const Type* iface) {
+    auto it = typeInfos_.find(iface);
+    if (it != typeInfos_.end()) return it->second;
+    llvm::Constant* value = llvm::ConstantStruct::get(
+        typeInfoTy_, {cString(iface->str()), builder_.getInt32(kKindInterface), builder_.getInt32(0),
+                      builder_.getInt64(sizeOf(interfaceTy_)), llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                      builder_.getInt32(0), builder_.getInt32(0)});
+    auto* g = new llvm::GlobalVariable(*module_, typeInfoTy_, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+                                       value, "alder.type." + iface->str());
+    return typeInfos_[iface] = g;
+}
+
+} // namespace alder

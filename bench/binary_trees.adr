@@ -1,0 +1,39 @@
+# Binary trees: allocate and walk many complete binary trees (the Benchmarks Game program).
+# Until optionals (§11) a node can't have empty children, so the tree is an interface with
+# two classes: a leaf (a node without children) and a branch.
+const MAX_DEPTH = 16
+const MIN_DEPTH = 4
+
+interface Tree:
+    fn check(final self) -> int
+
+class Leaf{Tree}:
+    fn check(final self) -> int:
+        return 1
+
+class Branch{Tree}:
+    left: Tree
+    right: Tree
+
+    fn __init__(self, left: Tree, right: Tree) -> void:
+        self.left = left
+        self.right = right
+
+    fn check(final self) -> int:
+        return 1 + self.left.check() + self.right.check()
+
+fn make(depth: int) -> Tree:
+    if depth == 0:
+        return Leaf()
+    return Branch(make(depth - 1), make(depth - 1))
+
+fn main() -> void:
+    print("stretch", MAX_DEPTH + 1, make(MAX_DEPTH + 1).check())
+    long_lived = make(MAX_DEPTH)
+    for depth in range(MIN_DEPTH, MAX_DEPTH + 1, 2):
+        iterations = 1 << (MAX_DEPTH - depth + MIN_DEPTH)
+        total = 0
+        for _ in range(iterations):
+            total += make(depth).check()
+        print(iterations, depth, total)
+    print("long lived", MAX_DEPTH, long_lived.check())
