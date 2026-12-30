@@ -120,6 +120,8 @@ Messages are part of the language's user interface:
 - `///` doc comments on classes and on public or non-obvious functions: what it's for and any rule it enforces, not a restatement of the code.
 - Explain *why* in ordinary comments; the code says *what*.
 - Point at the plan for unfinished work: `// generic bodies are checked in §14`.
+- Keep comments CONCISE and to the point -> no reason for huge block comments unless its necessary for the readability of the code
+- avoid block comments, instead for headers use the prettier comment style `/// **` for major file level headers, `// *` for subheaders, `//` for regular comments
 
 ## Tests
 
