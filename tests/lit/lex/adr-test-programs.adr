@@ -1,0 +1,26 @@
+# Both example programs in adr-test/ must lex cleanly.
+#
+# RUN: %alderc --dump-tokens %S/../../../adr-test/test.adr 2>&1 | %FileCheck %s --check-prefix=TEST --implicit-check-not=error
+# RUN: %alderc --dump-tokens %S/../../../adr-test/sort.adr 2>&1 | %FileCheck %s --check-prefix=SORT --implicit-check-not=error
+
+# TEST:      1:1 kw_const 'const'
+# TEST-NEXT: 1:7 identifier 'EXIT'
+# TEST-NEXT: 1:12 assign '='
+# TEST-NEXT: 1:14 int_literal '0'
+# TEST-NEXT: 1:15 newline
+# TEST-NEXT: 3:1 kw_fn 'fn'
+# TEST:      29:2 dedent
+# TEST-NEXT: 29:2 identifier 'print'
+# TEST:      30:2 kw_return 'return'
+# TEST-NEXT: 30:9 identifier 'EXIT'
+# TEST-NEXT: 30:13 newline
+# TEST-NEXT: 31:1 dedent
+# TEST-NEXT: 31:1 eof
+
+# SORT:      1:1 kw_fn 'fn'
+# SORT-NEXT: 1:4 identifier 'merge'
+# SORT:      36:2 kw_return 'return'
+# SORT-NEXT: int_literal '0'
+# SORT-NEXT: newline
+# SORT-NEXT: dedent
+# SORT-NEXT: eof

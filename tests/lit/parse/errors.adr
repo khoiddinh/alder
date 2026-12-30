@@ -1,0 +1,38 @@
+# Parser error messages.
+#
+# RUN: not %alderc --dump-ast %s 2>&1 >/dev/null | %FileCheck %s
+
+fn no_arrow():
+    pass
+
+print("at top level")
+
+class Many(A, B):
+    pass
+
+struct S(Base):
+    x: int
+
+fn f(final x: int) -> void:
+    if x
+        pass
+    try:
+        pass
+    match x:
+        case 1 + 2:
+            pass
+
+interface I:
+    fn m(self) -> int:
+        return 1
+
+# CHECK: error: expected '->' and a return type, found ':' (write `-> void` if the function returns nothing)
+# CHECK: error: only declarations can appear at the top level of a file
+# CHECK-NEXT:  8 | print("at top level")
+# CHECK-NEXT:    | ^~~~~~~~~~~~~~~~~~~~
+# CHECK-NEXT: help: put statements inside a function, such as `fn main() -> int:`
+# CHECK: error: a class can have only one base class; list interfaces in `{...}` after it
+# CHECK: error: structs can't inherit from a base class
+# CHECK: error: write the modifier after the colon, like `x: final Type`
+# CHECK: error: interface methods have no body
+# CHECK: 6 errors generated.

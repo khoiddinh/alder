@@ -1,0 +1,38 @@
+# Blank lines, comment-only lines and bracketed continuation lines don't change indentation;
+# leaving several blocks at once emits one DEDENT per block.
+#
+# RUN: %alderc --dump-tokens %s | %FileCheck %s
+
+fn f() -> void:
+    if a:
+
+        # comment at another indent
+            # and another
+        b = [1,
+    2]
+    c
+d
+
+# CHECK:      6:15 colon ':'
+# CHECK-NEXT: 6:16 newline
+# CHECK-NEXT: 7:1 indent
+# CHECK-NEXT: 7:5 kw_if 'if'
+# CHECK-NEXT: 7:8 identifier 'a'
+# CHECK-NEXT: 7:9 colon ':'
+# CHECK-NEXT: 7:10 newline
+# CHECK-NEXT: 11:1 indent
+# CHECK-NEXT: 11:9 identifier 'b'
+# CHECK-NEXT: 11:11 assign '='
+# CHECK-NEXT: 11:13 l_bracket '['
+# CHECK-NEXT: 11:14 int_literal '1'
+# CHECK-NEXT: 11:15 comma ','
+# CHECK-NEXT: 12:5 int_literal '2'
+# CHECK-NEXT: 12:6 r_bracket ']'
+# CHECK-NEXT: 12:7 newline
+# CHECK-NEXT: 13:5 dedent
+# CHECK-NEXT: 13:5 identifier 'c'
+# CHECK-NEXT: 13:6 newline
+# CHECK-NEXT: 14:1 dedent
+# CHECK-NEXT: 14:1 identifier 'd'
+# CHECK-NEXT: 14:2 newline
+# CHECK-NEXT: {{[0-9]+}}:1 eof

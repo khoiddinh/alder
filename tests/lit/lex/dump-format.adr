@@ -1,0 +1,42 @@
+# RUN: %alderc --dump-tokens %s | %FileCheck %s
+
+fn area(r: float{32}) -> float:
+    return 3.14 * r * r   # trailing comment
+x = nums{1:} >>> 2 != "a\tb"
+
+# CHECK:      3:1 kw_fn 'fn'
+# CHECK-NEXT: 3:4 identifier 'area'
+# CHECK-NEXT: 3:8 l_paren '('
+# CHECK-NEXT: 3:9 identifier 'r'
+# CHECK-NEXT: 3:10 colon ':'
+# CHECK-NEXT: 3:12 identifier 'float'
+# CHECK-NEXT: 3:17 l_brace '{'
+# CHECK-NEXT: 3:18 int_literal '32'
+# CHECK-NEXT: 3:20 r_brace '}'
+# CHECK-NEXT: 3:21 r_paren ')'
+# CHECK-NEXT: 3:23 arrow '->'
+# CHECK-NEXT: 3:26 identifier 'float'
+# CHECK-NEXT: 3:31 colon ':'
+# CHECK-NEXT: 3:32 newline
+# CHECK-NEXT: 4:1 indent
+# CHECK-NEXT: 4:5 kw_return 'return'
+# CHECK-NEXT: 4:12 float_literal '3.14'
+# CHECK-NEXT: 4:17 star '*'
+# CHECK-NEXT: 4:19 identifier 'r'
+# CHECK-NEXT: 4:21 star '*'
+# CHECK-NEXT: 4:23 identifier 'r'
+# CHECK-NEXT: 4:45 newline
+# CHECK-NEXT: 5:1 dedent
+# CHECK-NEXT: 5:1 identifier 'x'
+# CHECK-NEXT: 5:3 assign '='
+# CHECK-NEXT: 5:5 identifier 'nums'
+# CHECK-NEXT: 5:9 l_brace '{'
+# CHECK-NEXT: 5:10 int_literal '1'
+# CHECK-NEXT: 5:11 colon ':'
+# CHECK-NEXT: 5:12 r_brace '}'
+# CHECK-NEXT: 5:14 logical_shift_right '>>>'
+# CHECK-NEXT: 5:18 int_literal '2'
+# CHECK-NEXT: 5:20 not_equal '!='
+# CHECK-NEXT: 5:23 string_literal '"a\tb"'
+# CHECK-NEXT: 5:29 newline
+# CHECK-NEXT: {{[0-9]+}}:1 eof

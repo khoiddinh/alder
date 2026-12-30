@@ -1,0 +1,30 @@
+# Operator precedence and associativity.
+#
+# RUN: %alderc --dump-ast %s | %FileCheck %s
+
+fn main() -> void:
+    a = 1 + 2 * 3
+    a = (1 + 2) * 3
+    a = a - b - c
+    a = -a * b
+    a = 1 + 2 << 3
+    a = x << 1 < y
+    a = a or b and c
+    a = not a == b
+    a = not a and b
+    a = x.f(1)[2].g
+    a = try f() + 1
+    a = -x{1:}[0]
+
+# CHECK:      assign a = (+ 1 (* 2 3))
+# CHECK-NEXT: assign a = (* (+ 1 2) 3)
+# CHECK-NEXT: assign a = (- (- a b) c)
+# CHECK-NEXT: assign a = (* (neg a) b)
+# CHECK-NEXT: assign a = (<< (+ 1 2) 3)
+# CHECK-NEXT: assign a = (< (<< x 1) y)
+# CHECK-NEXT: assign a = (or a (and b c))
+# CHECK-NEXT: assign a = (not (== a b))
+# CHECK-NEXT: assign a = (and (not a) b)
+# CHECK-NEXT: assign a = (. (index (call (. x f) 1) 2) g)
+# CHECK-NEXT: assign a = (try (+ (call f) 1))
+# CHECK-NEXT: assign a = (neg (index (view x 1 _) 0))

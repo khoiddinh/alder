@@ -1,0 +1,24 @@
+# The example programs parse cleanly.
+#
+# RUN: %alderc --dump-ast %S/../../../adr-test/sort.adr 2>&1 | %FileCheck %s --check-prefix=SORT --implicit-check-not=error
+# RUN: %alderc --dump-ast %S/../../../adr-test/test.adr 2>&1 | %FileCheck %s --check-prefix=TEST --implicit-check-not=error
+
+# SORT:      fn merge(l1: list[int], l2: list[int]) -> list[int]
+# SORT:        while (and (< i (call len l1)) (< j (call len l2)))
+# SORT:      fn sort(l: list[int]) -> list[int]
+# SORT:        var l1: list[int] = (call sort (slice l _ mid))
+# SORT:        var l2: list[int] = (call sort (slice l mid _))
+# SORT:      fn main() -> int
+# SORT-NEXT:   var test: list[int] = (list 1 45 3 4 6 8 10 2 (neg 1) (neg 5) (neg 5))
+
+# TEST:      const EXIT = 0
+# TEST-NEXT: fn factorial(n: int) -> int
+# TEST:        for x: int in nums
+# TEST-NEXT:     assign total = (+ total x)
+# TEST:        if (> f s)
+# TEST-NEXT:     assign msg = "factorial wins"
+# TEST-NEXT:   elif (== f s)
+# TEST-NEXT:     assign msg = "tie"
+# TEST-NEXT:   else
+# TEST-NEXT:     assign msg = "sum wins"
+# TEST:        return EXIT

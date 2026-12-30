@@ -1,0 +1,10 @@
+# RUN: not %alderc --dump-tokens %s 2>&1 >/dev/null | %FileCheck %s
+
+if a:
+    b
+if c:
+	d
+
+# CHECK: mixed-indent.adr:6:1: error: this line indents with tabs, but earlier lines in this file use spaces
+# CHECK: help: indent with only tabs or only spaces
+# CHECK: 1 error generated.

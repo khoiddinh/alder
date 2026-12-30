@@ -1,0 +1,102 @@
+# Golden AST dump covering every construct the parser knows; the expected
+# output, indentation included, is constructs.ast.
+#
+# RUN: %alderc --dump-ast %s > %t
+# RUN: diff %S/constructs.ast %t
+
+const LIMIT = 100
+counter = 0
+final NAMES: list[string] = ["a", "b"]
+
+@inline
+@fastmath
+fn max[T: Comparable](a: T, b: T) -> T:
+    if a > b: return a
+    return b
+
+extern fn strlen(s: ptr[uint{8}]) -> int
+
+unsafe fn poke(p: ptr[int]) -> void:
+    p[0] = 1
+
+fn modes(xs: final list[int], ys: copy list[int], n: ref int) -> void:
+    n = n + len(xs) + len(ys)
+
+fn parse_port(text: string) -> int raises ValueError, PortError:
+    port = try int(text)
+    if port < 0 or port > 65535:
+        raise PortError("bad port")
+    return port
+
+interface Shape:
+    fn area(final self) -> float
+    fn name(final self) -> string
+
+class Stack[T]:
+    items: list[T]
+    static made: int = 0
+    fn push(self, x: T) -> void:
+        self.items.append(x)
+    static fn count() -> int:
+        return Stack.made
+
+class Dog(Animal){Shape, Printable}:
+    fn speak(self) -> string:
+        return super().speak() + "!"
+
+struct Point{Equatable}:
+    x: float
+    y: float
+    fn scale(ref self, k: float) -> void:
+        self.x = self.x * k
+
+class Empty: pass
+
+fn main() -> int raises Error:
+    x = 1 + 2 * 3 - -4
+    y = not a == b and c or d
+    z = (1 << 2) >> 1 >>> 3
+    v = xs{1:3}
+    w = xs{:mid}
+    s = xs[2:]
+    n = int{32}(x)
+    m = Pair[int, string](1, "a")
+    p: Point? = none
+    modes(xs, copy(ys), ref n)
+    for ref q in pts:
+        q.x = 0.0
+    for (i, v) in enumerate(xs):
+        continue
+    while true:
+        break
+    match p:
+        case none:
+            pass
+        case pt:
+            print(pt)
+    match n:
+        case 1:
+            pass
+        case -1:
+            pass
+        case _:
+            pass
+    try:
+        port = parse_port("80")
+    except PortError, ValueError as e:
+        print(e.message)
+    finally:
+        print("done")
+    r = try? parse_port("x")
+    assert n > 0, "positive"
+    region:
+        tmp = [1, 2, 3]
+    unsafe:
+        with buf = alloc[int](10):
+            defer free(buf)
+    with threads:
+        t = spawn work(xs)
+        spawn daemon heartbeat()
+    with a, b:
+        a.append(b.pop())
+    return 0

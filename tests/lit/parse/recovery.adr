@@ -1,0 +1,35 @@
+# Three independent syntax errors give exactly three diagnostics, and the
+# declarations around them still parse.
+#
+# RUN: not %alderc --dump-ast %s > %t.out 2> %t.err
+# RUN: %FileCheck %s --check-prefix=ERR < %t.err
+# RUN: %FileCheck %s --check-prefix=AST < %t.out
+
+fn a() -> int:
+    x = (1 + 2
+    return x
+
+fn b(n) -> int:
+    return n
+
+fn c() -> bool:
+    ok = 1 < 2 < 3
+    return true
+
+fn d() -> int:
+    return 0
+
+# ERR:      recovery.adr:9:9: error: '(' was never closed
+# ERR-NEXT:    9 |     x = (1 + 2
+# ERR-NEXT:      |         ^
+# ERR-NEXT:   help: add a matching ')'
+# ERR-NEXT: recovery.adr:12:7: error: parameter `n` needs a type, like `n: int`
+# ERR:      recovery.adr:16:16: error: comparisons can't be chained; combine them with `and`, like `a < b and b < c`
+# ERR:      3 errors generated.
+
+# AST:      fn a() -> int
+# AST-NEXT:   return x
+# AST-NEXT: fn c() -> bool
+# AST-NEXT:   return true
+# AST-NEXT: fn d() -> int
+# AST-NEXT:   return 0

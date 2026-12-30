@@ -1,0 +1,941 @@
+#include "parse/Parser.h"
+
+#include <llvm/Support/Casting.h>
+
+namespace alder {
+
+namespace {
+
+// Binding strength of infix operators (higher binds tighter). All six comparisons share
+// one level so they can chain: `a < b <= c` means `a < b and b <= c`.
+constexpr int kPrecOr = 1;
+constexpr int kPrecAnd = 2;
+constexpr int kPrecComparison = 3;
+constexpr int kPrecShift = 4;
+constexpr int kPrecAdditive = 5;
+constexpr int kPrecMultiplicative = 6;
+constexpr int kPrecUnary = 7; // operand of prefix `not` and `-`: `not a == b` is `(not a) == b`
+
+struct InfixInfo {
+    BinaryOp op;
+    int precedence;
+};
+
+std::optional<InfixInfo> infixInfo(TokenKind kind) {
+    switch (kind) {
+    case TokenKind::KwOr: return InfixInfo{BinaryOp::Or, kPrecOr};
+    case TokenKind::KwAnd: return InfixInfo{BinaryOp::And, kPrecAnd};
+    case TokenKind::EqualEqual: return InfixInfo{BinaryOp::Eq, kPrecComparison};
+    case TokenKind::NotEqual: return InfixInfo{BinaryOp::Ne, kPrecComparison};
+    case TokenKind::Less: return InfixInfo{BinaryOp::Lt, kPrecComparison};
+    case TokenKind::LessEqual: return InfixInfo{BinaryOp::Le, kPrecComparison};
+    case TokenKind::Greater: return InfixInfo{BinaryOp::Gt, kPrecComparison};
+    case TokenKind::GreaterEqual: return InfixInfo{BinaryOp::Ge, kPrecComparison};
+    case TokenKind::ShiftLeft: return InfixInfo{BinaryOp::Shl, kPrecShift};
+    case TokenKind::ShiftRight: return InfixInfo{BinaryOp::Shr, kPrecShift};
+    case TokenKind::LogicalShiftRight: return InfixInfo{BinaryOp::LShr, kPrecShift};
+    case TokenKind::Plus: return InfixInfo{BinaryOp::Add, kPrecAdditive};
+    case TokenKind::Minus: return InfixInfo{BinaryOp::Sub, kPrecAdditive};
+    case TokenKind::Star: return InfixInfo{BinaryOp::Mul, kPrecMultiplicative};
+    case TokenKind::Slash: return InfixInfo{BinaryOp::Div, kPrecMultiplicative};
+    default: return std::nullopt;
+    }
+}
+
+} // namespace
+
+Parser::Parser(std::vector<Token> tokens, ASTContext& ctx, DiagnosticEngine& diags)
+    : tokens_(std::move(tokens)), ctx_(ctx), diags_(diags) {
+    if (tokens_.empty() || !tokens_.back().is(TokenKind::Eof)) tokens_.push_back(Token{});
+}
+
+// ============================================================================
+// Token helpers and error recovery
+// ============================================================================
+
+const Token& Parser::peekAhead(size_t n) const {
+    size_t i = pos_ + n;
+    return i < tokens_.size() ? tokens_[i] : tokens_.back();
+}
+
+bool Parser::accept(TokenKind kind) {
+    if (!check(kind)) return false;
+    advance();
+    return true;
+}
+
+const Token& Parser::advance() {
+    const Token& tok = tokens_[pos_];
+    if (!tok.is(TokenKind::Eof)) ++pos_;
+    // Layout tokens don't count as the end of a construct.
+    if (!tok.is(TokenKind::Newline) && !tok.is(TokenKind::Indent) && !tok.is(TokenKind::Dedent) &&
+        !tok.is(TokenKind::Eof))
+        prevEnd_ = tok.span.end;
+    return tok;
+}
+
+const Token& Parser::expect(TokenKind kind, const char* what) {
+    if (check(kind)) return advance();
+    fail(std::string("expected ") + what + ", found " + describeCurrent());
+}
+
+SourceSpan Parser::spanFrom(SourceSpan start) const {
+    return {start.file, start.begin, std::max(prevEnd_, start.begin)};
+}
+
+std::string Parser::describeCurrent() const {
+    const Token& tok = cur();
+    switch (tok.kind) {
+    case TokenKind::Eof: return "end of file";
+    case TokenKind::Newline: return "end of line";
+    case TokenKind::Indent: return "an indented block";
+    case TokenKind::Dedent: return "end of block";
+    case TokenKind::StringLiteral: return "string " + std::string(tok.text);
+    case TokenKind::IntLiteral:
+    case TokenKind::FloatLiteral: return "number " + std::string(tok.text);
+    case TokenKind::Identifier: return "`" + std::string(tok.text) + "`";
+    default:
+        if (isKeyword(tok.kind)) return "keyword `" + std::string(tok.text) + "`";
+        return "'" + std::string(tok.text) + "'";
+    }
+}
+
+void Parser::report(SourceSpan span, const std::string& message) { diags_.error(span, message); }
+
+void Parser::fail(const std::string& message) {
+    // The lexer already reported whatever produced an Error token; don't pile on.
+    if (!check(TokenKind::Error)) report(cur().span, message);
+    throw ParseAbort{};
+}
+
+void Parser::failAt(SourceSpan span, const std::string& message) {
+    report(span, message);
+    throw ParseAbort{};
+}
+
+// Skip the rest of a broken statement, plus the indented block it may have opened.
+void Parser::synchronize() {
+    while (!check(TokenKind::Eof) && !check(TokenKind::Dedent)) {
+        if (check(TokenKind::Indent)) {
+            skipIndentedBlock();
+            continue;
+        }
+        if (advance().is(TokenKind::Newline)) break;
+    }
+    if (check(TokenKind::Indent)) skipIndentedBlock();
+}
+
+void Parser::skipIndentedBlock() {
+    int depth = 0;
+    do {
+        if (check(TokenKind::Indent)) ++depth;
+        if (check(TokenKind::Dedent)) --depth;
+        advance();
+    } while (depth > 0 && !check(TokenKind::Eof));
+}
+
+// ============================================================================
+// Module and declarations
+// ============================================================================
+
+ModuleNode* Parser::parseModule() {
+    SourceSpan start = cur().span;
+    auto* module = ctx_.make<ModuleNode>(start);
+    while (!check(TokenKind::Eof)) {
+        if (check(TokenKind::Dedent)) { // can't normally happen at top level; never loop on it
+            advance();
+            continue;
+        }
+        try {
+            if (Node* item = parseTopLevelItem()) module->items.push_back(item);
+        } catch (ParseAbort&) {
+            synchronize();
+        }
+    }
+    module->span = SourceSpan{start.file, 0, cur().span.end};
+    return module;
+}
+
+Expr* Parser::parseStandaloneExpr() {
+    try {
+        Expr* e = parseExpr();
+        accept(TokenKind::Newline);
+        if (!check(TokenKind::Eof)) fail("unexpected " + describeCurrent() + " after the expression");
+        return e;
+    } catch (ParseAbort&) {
+        return nullptr;
+    }
+}
+
+Node* Parser::parseTopLevelItem() {
+    std::vector<Attribute> attrs;
+    if (check(TokenKind::At)) {
+        attrs = parseAttributes();
+        bool beforeFn = check(TokenKind::KwFn) || check(TokenKind::KwExtern) ||
+                        (check(TokenKind::KwUnsafe) && peekAhead(1).is(TokenKind::KwFn));
+        if (!beforeFn) fail("attributes like `@" + attrs.front().name + "` must come right before a `fn`");
+    }
+
+    switch (cur().kind) {
+    case TokenKind::KwFn: return parseFunc(std::move(attrs), false, BodyRule::Required);
+    case TokenKind::KwUnsafe:
+        if (peekAhead(1).is(TokenKind::KwFn)) {
+            SourceSpan start = advance().span;
+            FuncDecl* f = parseFunc(std::move(attrs), false, BodyRule::Required);
+            f->isUnsafe = true;
+            f->span = spanFrom(start);
+            return f;
+        }
+        fail("`unsafe:` blocks belong inside a function");
+    case TokenKind::KwExtern: {
+        SourceSpan start = advance().span;
+        if (!check(TokenKind::KwFn)) fail("expected `fn` after `extern`, found " + describeCurrent());
+        FuncDecl* f = parseFunc(std::move(attrs), false, BodyRule::Extern);
+        f->isExtern = true;
+        f->span = spanFrom(start);
+        return f;
+    }
+    case TokenKind::KwClass:
+    case TokenKind::KwStruct: return parseClass();
+    case TokenKind::KwInterface: return parseInterface();
+    case TokenKind::Indent:
+        report(cur().span, "unexpected indentation");
+        skipIndentedBlock();
+        return nullptr;
+    default: break;
+    }
+
+    Stmt* stmt = parseStatement();
+    if (!stmt) return nullptr;
+    if (llvm::isa<VarDeclStmt>(stmt) || llvm::isa<AssignStmt>(stmt)) return stmt;
+    diags_.error(stmt->span, "only declarations can appear at the top level of a file")
+        .help("put statements inside a function, such as `fn main() -> int:`");
+    return nullptr;
+}
+
+std::vector<Attribute> Parser::parseAttributes() {
+    std::vector<Attribute> attrs;
+    while (check(TokenKind::At)) {
+        SourceSpan start = advance().span;
+        const Token& name = expect(TokenKind::Identifier, "an attribute name after '@'");
+        attrs.push_back({std::string(name.text), spanFrom(start)});
+        accept(TokenKind::Newline);
+    }
+    return attrs;
+}
+
+FuncDecl* Parser::parseFunc(std::vector<Attribute> attrs, bool isStatic, BodyRule rule) {
+    SourceSpan start = expect(TokenKind::KwFn, "`fn`").span;
+    const Token& nameTok = expect(TokenKind::Identifier, "a function name after `fn`");
+    auto* fn = ctx_.make<FuncDecl>(start, std::string(nameTok.text), nameTok.span);
+    fn->attributes = std::move(attrs);
+    fn->isStatic = isStatic;
+
+    if (check(TokenKind::LBracket)) fn->typeParams = parseTypeParams();
+
+    expect(TokenKind::LParen, "'(' to start the parameter list");
+    while (!check(TokenKind::RParen)) {
+        fn->params.push_back(parseParam());
+        if (!accept(TokenKind::Comma)) break;
+    }
+    expect(TokenKind::RParen, "')' to close the parameter list");
+
+    if (!accept(TokenKind::Arrow))
+        fail("expected '->' and a return type, found " + describeCurrent() +
+             " (write `-> void` if the function returns nothing)");
+    fn->returnType = parseType();
+
+    if (accept(TokenKind::KwRaises)) fn->raises = parseTypeList();
+
+    if (check(TokenKind::Colon)) {
+        if (rule == BodyRule::Extern) fail("`extern fn` declares a function defined elsewhere, so it has no body");
+        if (rule == BodyRule::InterfaceMethod)
+            fail("interface methods have no body; each class implementing the interface provides one");
+        fn->body = parseBlock();
+    } else {
+        if (rule == BodyRule::Required) fail("expected ':' and the function body, found " + describeCurrent());
+        expectEndOfStatement();
+    }
+    fn->span = spanFrom(start);
+    return fn;
+}
+
+std::vector<TypeParam> Parser::parseTypeParams() {
+    std::vector<TypeParam> params;
+    expect(TokenKind::LBracket, "'['");
+    while (!check(TokenKind::RBracket)) {
+        const Token& name = expect(TokenKind::Identifier, "a type parameter name");
+        TypeParam tp{std::string(name.text), name.span, {}};
+        if (accept(TokenKind::Colon)) {
+            tp.constraints.push_back(parseType());
+            while (accept(TokenKind::Plus)) tp.constraints.push_back(parseType());
+        }
+        params.push_back(std::move(tp));
+        if (!accept(TokenKind::Comma)) break;
+    }
+    expect(TokenKind::RBracket, "']' to close the type parameters");
+    return params;
+}
+
+// `name: Type`, `name: final Type`, `name: copy Type`, `name: ref Type`, `self`, `final self`, `ref self`
+Param Parser::parseParam() {
+    SourceSpan start = cur().span;
+    Param p;
+    auto parseMode = [&] {
+        if (accept(TokenKind::KwFinal)) return ParamMode::Final;
+        if (accept(TokenKind::KwCopy)) return ParamMode::Copy;
+        if (accept(TokenKind::KwRef)) return ParamMode::Ref;
+        return ParamMode::Default;
+    };
+
+    p.mode = parseMode(); // only valid before `self`
+    const Token& name = expect(TokenKind::Identifier, "a parameter name");
+    p.name = std::string(name.text);
+    if (p.name == "self" && !check(TokenKind::Colon)) {
+        p.isSelf = true;
+    } else {
+        if (p.mode != ParamMode::Default)
+            failAt(start, std::string("write the modifier after the colon, like `") + p.name + ": " +
+                              paramModeSpelling(p.mode) + " Type`");
+        if (!check(TokenKind::Colon)) fail("parameter `" + p.name + "` needs a type, like `" + p.name + ": int`");
+        advance();
+        p.mode = parseMode();
+        p.type = parseType();
+    }
+    p.span = spanFrom(start);
+    return p;
+}
+
+ClassDecl* Parser::parseClass() {
+    SourceSpan start = cur().span;
+    bool isStruct = advance().is(TokenKind::KwStruct);
+    const char* what = isStruct ? "struct" : "class";
+    const Token& nameTok = expect(TokenKind::Identifier, isStruct ? "a struct name" : "a class name");
+    auto* cls = ctx_.make<ClassDecl>(start, isStruct, std::string(nameTok.text), nameTok.span);
+
+    if (check(TokenKind::LBracket)) cls->typeParams = parseTypeParams();
+
+    if (check(TokenKind::LParen)) {
+        SourceSpan parenStart = advance().span;
+        cls->base = parseType();
+        if (check(TokenKind::Comma))
+            fail("a class can have only one base class; list interfaces in `{...}` after it, like "
+                 "`class Dog(Animal){Shape}:`");
+        expect(TokenKind::RParen, "')' after the base class");
+        if (isStruct)
+            report(spanFrom(parenStart), "structs can't inherit from a base class; they can implement interfaces "
+                                         "with `{...}`");
+    }
+
+    if (accept(TokenKind::LBrace)) {
+        while (!check(TokenKind::RBrace)) {
+            cls->interfaces.push_back(parseType());
+            if (!accept(TokenKind::Comma)) break;
+        }
+        expect(TokenKind::RBrace, "'}' to close the interface list");
+    }
+
+    expect(TokenKind::Colon, (std::string("':' after the ") + what + " header").c_str());
+    if (!accept(TokenKind::Newline)) {
+        // One-line body: `class Empty: pass`
+        expect(TokenKind::KwPass, "`pass` or an indented body");
+        expectEndOfStatement();
+    } else if (!check(TokenKind::Indent)) {
+        report(cur().span, std::string("expected an indented ") + what + " body");
+    } else {
+        advance();
+        while (!check(TokenKind::Dedent) && !check(TokenKind::Eof)) {
+            try {
+                parseClassMember(cls);
+            } catch (ParseAbort&) {
+                synchronize();
+            }
+        }
+        accept(TokenKind::Dedent);
+    }
+    cls->span = spanFrom(start);
+    return cls;
+}
+
+void Parser::parseClassMember(ClassDecl* cls) {
+    if (accept(TokenKind::KwPass)) {
+        expectEndOfStatement();
+        return;
+    }
+    if (check(TokenKind::Indent)) {
+        report(cur().span, "unexpected indentation");
+        skipIndentedBlock();
+        return;
+    }
+
+    std::vector<Attribute> attrs;
+    if (check(TokenKind::At)) attrs = parseAttributes();
+    SourceSpan start = cur().span;
+    bool isStatic = accept(TokenKind::KwStatic);
+
+    if (check(TokenKind::KwFn) || (check(TokenKind::KwUnsafe) && peekAhead(1).is(TokenKind::KwFn))) {
+        bool isUnsafe = accept(TokenKind::KwUnsafe);
+        FuncDecl* fn = parseFunc(std::move(attrs), isStatic, BodyRule::Required);
+        fn->isUnsafe = isUnsafe;
+        fn->span = spanFrom(start);
+        cls->methods.push_back(fn);
+        return;
+    }
+    if (!attrs.empty()) fail("attributes like `@" + attrs.front().name + "` must come right before a `fn`");
+
+    if (check(TokenKind::Identifier)) {
+        const Token& nameTok = advance();
+        auto* field = ctx_.make<FieldDecl>(start, std::string(nameTok.text), nameTok.span);
+        field->isStatic = isStatic;
+        if (!check(TokenKind::Colon))
+            fail("field `" + field->name + "` needs a type, like `" + field->name + ": int`");
+        advance();
+        field->type = parseType();
+        if (accept(TokenKind::Assign)) field->init = parseExpr();
+        expectEndOfStatement();
+        field->span = spanFrom(start);
+        cls->fields.push_back(field);
+        return;
+    }
+    fail("expected a field (`name: Type`) or a method (`fn ...`), found " + describeCurrent());
+}
+
+InterfaceDecl* Parser::parseInterface() {
+    SourceSpan start = advance().span;
+    const Token& nameTok = expect(TokenKind::Identifier, "an interface name");
+    auto* iface = ctx_.make<InterfaceDecl>(start, std::string(nameTok.text), nameTok.span);
+    if (check(TokenKind::LBracket)) iface->typeParams = parseTypeParams();
+    expect(TokenKind::Colon, "':' after the interface name");
+
+    if (!accept(TokenKind::Newline)) {
+        expect(TokenKind::KwPass, "`pass` or an indented list of methods");
+        expectEndOfStatement();
+    } else if (!check(TokenKind::Indent)) {
+        report(cur().span, "expected an indented list of method signatures");
+    } else {
+        advance();
+        while (!check(TokenKind::Dedent) && !check(TokenKind::Eof)) {
+            try {
+                if (accept(TokenKind::KwPass)) {
+                    expectEndOfStatement();
+                    continue;
+                }
+                if (!check(TokenKind::KwFn))
+                    fail("interfaces contain only method signatures (`fn name(self) -> Type`), found " +
+                         describeCurrent());
+                FuncDecl* fn = parseFunc({}, false, BodyRule::InterfaceMethod);
+                iface->methods.push_back(fn);
+            } catch (ParseAbort&) {
+                synchronize();
+            }
+        }
+        accept(TokenKind::Dedent);
+    }
+    iface->span = spanFrom(start);
+    return iface;
+}
+
+// ============================================================================
+// Statements
+// ============================================================================
+
+BlockStmt* Parser::parseBlock() {
+    SourceSpan start = cur().span;
+    expect(TokenKind::Colon, "':' to start a block");
+    auto* block = ctx_.make<BlockStmt>(start);
+    if (accept(TokenKind::Newline)) {
+        if (!check(TokenKind::Indent)) {
+            report(cur().span, "expected an indented block after ':'");
+            return block;
+        }
+        advance();
+        parseStatementsUntilDedent(block->stmts);
+        accept(TokenKind::Dedent);
+    } else {
+        // One-line block: `if done: return`
+        block->stmts.push_back(parseSimpleStatement());
+        expectEndOfStatement();
+    }
+    block->span = spanFrom(start);
+    return block;
+}
+
+void Parser::parseStatementsUntilDedent(std::vector<Stmt*>& out) {
+    while (!check(TokenKind::Dedent) && !check(TokenKind::Eof)) {
+        try {
+            if (Stmt* s = parseStatement()) out.push_back(s);
+        } catch (ParseAbort&) {
+            synchronize();
+        }
+    }
+}
+
+void Parser::expectEndOfStatement() {
+    if (accept(TokenKind::Newline) || check(TokenKind::Dedent) || check(TokenKind::Eof)) return;
+    fail("expected end of line, found " + describeCurrent());
+}
+
+Stmt* Parser::parseStatement() {
+    switch (cur().kind) {
+    case TokenKind::Indent:
+        report(cur().span, "unexpected indentation");
+        skipIndentedBlock();
+        return nullptr;
+    case TokenKind::KwIf: return parseIf();
+    case TokenKind::KwWhile: return parseWhile();
+    case TokenKind::KwFor: return parseFor();
+    case TokenKind::KwMatch: return parseMatch();
+    case TokenKind::KwWith: return parseWith();
+    case TokenKind::KwTry:
+        if (peekAhead(1).is(TokenKind::Colon)) return parseTry();
+        break; // `try f()` as an expression statement
+    case TokenKind::KwRegion: {
+        SourceSpan start = advance().span;
+        BlockStmt* body = parseBlock();
+        return ctx_.make<RegionStmt>(spanFrom(start), body);
+    }
+    case TokenKind::KwUnsafe:
+        if (peekAhead(1).is(TokenKind::Colon)) {
+            SourceSpan start = advance().span;
+            BlockStmt* body = parseBlock();
+            return ctx_.make<UnsafeStmt>(spanFrom(start), body);
+        }
+        fail("functions can only be declared at the top level of a file");
+    case TokenKind::KwFn:
+    case TokenKind::KwExtern:
+    case TokenKind::At: fail("functions can only be declared at the top level of a file");
+    case TokenKind::KwClass:
+    case TokenKind::KwStruct:
+    case TokenKind::KwInterface: fail("types can only be declared at the top level of a file");
+    case TokenKind::KwElif: fail("`elif` without a matching `if`");
+    case TokenKind::KwElse: fail("`else` without a matching `if`");
+    case TokenKind::KwExcept: fail("`except` without a matching `try:`");
+    case TokenKind::KwFinally: fail("`finally` without a matching `try:`");
+    case TokenKind::KwCase: fail("`case` must be inside a `match`");
+    default: break;
+    }
+    Stmt* s = parseSimpleStatement();
+    expectEndOfStatement();
+    return s;
+}
+
+Stmt* Parser::parseSimpleStatement() {
+    SourceSpan start = cur().span;
+    switch (cur().kind) {
+    case TokenKind::KwReturn: {
+        advance();
+        Expr* value = nullptr;
+        if (!check(TokenKind::Newline) && !check(TokenKind::Dedent) && !check(TokenKind::Eof)) value = parseExpr();
+        return ctx_.make<ReturnStmt>(spanFrom(start), value);
+    }
+    case TokenKind::KwBreak: advance(); return ctx_.make<BreakStmt>(spanFrom(start));
+    case TokenKind::KwContinue: advance(); return ctx_.make<ContinueStmt>(spanFrom(start));
+    case TokenKind::KwPass: advance(); return ctx_.make<PassStmt>(spanFrom(start));
+    case TokenKind::KwRaise: {
+        advance();
+        Expr* value = parseExpr();
+        return ctx_.make<RaiseStmt>(spanFrom(start), value);
+    }
+    case TokenKind::KwAssert: {
+        advance();
+        Expr* cond = parseExpr();
+        Expr* message = accept(TokenKind::Comma) ? parseExpr() : nullptr;
+        return ctx_.make<AssertStmt>(spanFrom(start), cond, message);
+    }
+    case TokenKind::KwDefer: {
+        advance();
+        Stmt* body = parseSimpleStatement();
+        return ctx_.make<DeferStmt>(spanFrom(start), body);
+    }
+    case TokenKind::KwFinal: advance(); return parseVarDecl(Storage::Final);
+    case TokenKind::KwConst: advance(); return parseVarDecl(Storage::Const);
+    case TokenKind::Identifier:
+        if (peekAhead(1).is(TokenKind::Colon)) return parseVarDecl(Storage::Var);
+        break;
+    default: break;
+    }
+
+    Expr* expr = parseExpr();
+    if (accept(TokenKind::Assign)) {
+        Expr* value = parseExpr();
+        return ctx_.make<AssignStmt>(spanFrom(start), expr, value);
+    }
+    return ctx_.make<ExprStmt>(spanFrom(start), expr);
+}
+
+Stmt* Parser::parseVarDecl(Storage storage) {
+    SourceSpan start = cur().span;
+    const Token& nameTok = expect(TokenKind::Identifier, "a name");
+    auto* decl = ctx_.make<VarDeclStmt>(start, storage, std::string(nameTok.text), nameTok.span);
+    if (accept(TokenKind::Colon)) decl->type = parseType();
+    if (!check(TokenKind::Assign)) {
+        const char* kind = storage == Storage::Const ? "a constant" : "a variable";
+        fail(std::string("expected '=' and a value: ") + kind + " must be given a value when it's declared");
+    }
+    advance();
+    decl->init = parseExpr();
+    decl->span = spanFrom(start);
+    return decl;
+}
+
+Stmt* Parser::parseIf() {
+    SourceSpan start = advance().span;
+    auto* stmt = ctx_.make<IfStmt>(start);
+    Expr* cond = parseExpr();
+    stmt->branches.push_back({cond, parseBlock()});
+    while (check(TokenKind::KwElif)) {
+        advance();
+        Expr* elifCond = parseExpr();
+        stmt->branches.push_back({elifCond, parseBlock()});
+    }
+    if (accept(TokenKind::KwElse)) stmt->elseBody = parseBlock();
+    stmt->span = spanFrom(start);
+    return stmt;
+}
+
+Stmt* Parser::parseWhile() {
+    SourceSpan start = advance().span;
+    Expr* cond = parseExpr();
+    BlockStmt* body = parseBlock();
+    return ctx_.make<WhileStmt>(spanFrom(start), cond, body);
+}
+
+Stmt* Parser::parseFor() {
+    SourceSpan start = advance().span;
+    auto* stmt = ctx_.make<ForStmt>(start);
+    auto parseBinding = [&] {
+        ForBinding b;
+        b.isRef = accept(TokenKind::KwRef);
+        const Token& name = expect(TokenKind::Identifier, "a loop variable name");
+        b.name = std::string(name.text);
+        b.nameSpan = name.span;
+        if (accept(TokenKind::Colon)) b.type = parseType();
+        stmt->bindings.push_back(std::move(b));
+    };
+    if (accept(TokenKind::LParen)) {
+        do {
+            if (check(TokenKind::RParen)) break;
+            parseBinding();
+        } while (accept(TokenKind::Comma));
+        expect(TokenKind::RParen, "')' after the loop variables");
+    } else {
+        do parseBinding();
+        while (accept(TokenKind::Comma));
+    }
+    expect(TokenKind::KwIn, "`in` after the loop variable");
+    stmt->iterable = parseExpr();
+    stmt->body = parseBlock();
+    stmt->span = spanFrom(start);
+    return stmt;
+}
+
+Stmt* Parser::parseMatch() {
+    SourceSpan start = advance().span;
+    Expr* subject = parseExpr();
+    auto* stmt = ctx_.make<MatchStmt>(start, subject);
+    expect(TokenKind::Colon, "':' after the `match` subject");
+    expect(TokenKind::Newline, "a new line after `match ...:`");
+    if (!check(TokenKind::Indent)) {
+        report(cur().span, "expected indented `case` lines under `match`");
+        return stmt;
+    }
+    advance();
+    bool sawCase = false;
+    while (!check(TokenKind::Dedent) && !check(TokenKind::Eof)) {
+        try {
+            expect(TokenKind::KwCase, "`case`");
+            sawCase = true;
+            Pattern* pattern = parsePattern();
+            if (!check(TokenKind::Colon))
+                fail("expected ':' after the pattern; a `case` pattern is a single literal, a name, `none` or `_`");
+            BlockStmt* body = parseBlock();
+            stmt->cases.push_back({pattern, body});
+        } catch (ParseAbort&) {
+            synchronize();
+        }
+    }
+    accept(TokenKind::Dedent);
+    stmt->span = spanFrom(start);
+    if (!sawCase) report(start, "`match` needs at least one `case`");
+    return stmt;
+}
+
+Pattern* Parser::parsePattern() {
+    SourceSpan start = cur().span;
+    switch (cur().kind) {
+    case TokenKind::Identifier: {
+        const Token& name = advance();
+        if (name.text == "_") return ctx_.make<WildcardPattern>(name.span);
+        return ctx_.make<NamePattern>(name.span, std::string(name.text));
+    }
+    case TokenKind::KwNone: advance(); return ctx_.make<NonePattern>(start);
+    case TokenKind::IntLiteral:
+    case TokenKind::FloatLiteral:
+    case TokenKind::StringLiteral:
+    case TokenKind::KwTrue:
+    case TokenKind::KwFalse: {
+        Expr* value = parsePrimary();
+        return ctx_.make<LiteralPattern>(value->span, value);
+    }
+    case TokenKind::Minus:
+        if (peekAhead(1).is(TokenKind::IntLiteral) || peekAhead(1).is(TokenKind::FloatLiteral)) {
+            advance();
+            Expr* literal = parsePrimary();
+            auto* neg = ctx_.make<UnaryExpr>(spanFrom(start), UnaryOp::Neg, literal);
+            return ctx_.make<LiteralPattern>(neg->span, neg);
+        }
+        break;
+    default: break;
+    }
+    fail("expected a pattern (a literal, a name, `none` or `_`), found " + describeCurrent());
+}
+
+Stmt* Parser::parseTry() {
+    SourceSpan start = advance().span;
+    BlockStmt* body = parseBlock();
+    auto* stmt = ctx_.make<TryStmt>(start, body);
+    while (check(TokenKind::KwExcept)) {
+        ExceptClause clause;
+        SourceSpan clauseStart = advance().span;
+        if (check(TokenKind::Colon))
+            fail("`except` needs an error type; write `except Error:` to catch every error");
+        clause.types = parseTypeList();
+        if (accept(TokenKind::KwAs)) {
+            const Token& name = expect(TokenKind::Identifier, "a name after `as`");
+            clause.binding = std::string(name.text);
+            clause.bindingSpan = name.span;
+        }
+        clause.span = spanFrom(clauseStart);
+        clause.body = parseBlock();
+        stmt->excepts.push_back(std::move(clause));
+    }
+    if (accept(TokenKind::KwFinally)) stmt->finallyBody = parseBlock();
+    stmt->span = spanFrom(start);
+    if (stmt->excepts.empty() && !stmt->finallyBody)
+        report(start, "`try:` needs at least one `except` clause or a `finally` block");
+    return stmt;
+}
+
+Stmt* Parser::parseWith() {
+    SourceSpan start = advance().span;
+    auto* stmt = ctx_.make<WithStmt>(start);
+    do {
+        WithItem item;
+        if (check(TokenKind::Identifier) && peekAhead(1).is(TokenKind::Assign)) {
+            const Token& name = advance();
+            item.binding = std::string(name.text);
+            item.bindingSpan = name.span;
+            advance(); // '='
+        }
+        item.value = parseExpr();
+        stmt->items.push_back(std::move(item));
+    } while (accept(TokenKind::Comma));
+    stmt->body = parseBlock();
+    stmt->span = spanFrom(start);
+    return stmt;
+}
+
+// ============================================================================
+// Types
+// ============================================================================
+
+TypeExpr* Parser::parseType() {
+    SourceSpan start = cur().span;
+    const Token& nameTok = expect(TokenKind::Identifier, "a type");
+    auto* named = ctx_.make<NamedTypeExpr>(start, std::string(nameTok.text));
+    if (accept(TokenKind::LBracket)) {
+        while (!check(TokenKind::RBracket)) {
+            named->args.push_back(parseType());
+            if (!accept(TokenKind::Comma)) break;
+        }
+        expect(TokenKind::RBracket, "']' to close the type arguments");
+    }
+    if (accept(TokenKind::LBrace)) {
+        named->size = parseExpr();
+        expect(TokenKind::RBrace, "'}' after the size");
+    }
+    named->span = spanFrom(start);
+    TypeExpr* type = named;
+    while (accept(TokenKind::Question)) type = ctx_.make<OptionalTypeExpr>(spanFrom(start), type);
+    return type;
+}
+
+std::vector<TypeExpr*> Parser::parseTypeList() {
+    std::vector<TypeExpr*> types;
+    do types.push_back(parseType());
+    while (accept(TokenKind::Comma));
+    return types;
+}
+
+// ============================================================================
+// Expressions
+// ============================================================================
+
+Expr* Parser::parseExpr(int minPrecedence) {
+    SourceSpan start = cur().span;
+    Expr* lhs = parsePrefix();
+    while (true) {
+        std::optional<InfixInfo> info = infixInfo(cur().kind);
+        if (!info || info->precedence <= minPrecedence) break;
+        advance();
+        Expr* rhs = parseExpr(info->precedence);
+        if (info->precedence != kPrecComparison || infixInfo(cur().kind).value_or(*info).precedence != kPrecComparison ||
+            !infixInfo(cur().kind)) {
+            lhs = ctx_.make<BinaryExpr>(spanFrom(start), info->op, lhs, rhs);
+            continue;
+        }
+        // A chain of two or more comparisons: `a < b <= c`. Each middle operand is evaluated once.
+        auto* chain = ctx_.make<CompareChainExpr>(start);
+        chain->operands = {lhs, rhs};
+        chain->ops = {info->op};
+        while (std::optional<InfixInfo> next = infixInfo(cur().kind)) {
+            if (next->precedence != kPrecComparison) break;
+            advance();
+            chain->ops.push_back(next->op);
+            chain->operands.push_back(parseExpr(kPrecComparison));
+        }
+        chain->span = spanFrom(start);
+        lhs = chain;
+    }
+    return lhs;
+}
+
+Expr* Parser::parsePrefix() {
+    SourceSpan start = cur().span;
+    switch (cur().kind) {
+    case TokenKind::KwNot: {
+        advance();
+        Expr* operand = parseExpr(kPrecUnary);
+        return ctx_.make<UnaryExpr>(spanFrom(start), UnaryOp::Not, operand);
+    }
+    case TokenKind::Minus: {
+        advance();
+        Expr* operand = parseExpr(kPrecUnary);
+        return ctx_.make<UnaryExpr>(spanFrom(start), UnaryOp::Neg, operand);
+    }
+    case TokenKind::KwTry: {
+        advance();
+        bool optional = accept(TokenKind::Question);
+        Expr* operand = parseExpr(); // `try` covers the whole expression after it
+        return ctx_.make<TryExpr>(spanFrom(start), operand, optional);
+    }
+    case TokenKind::KwSpawn: {
+        advance();
+        bool daemon = accept(TokenKind::KwDaemon);
+        Expr* target = parsePostfix(parsePrimary());
+        auto* call = llvm::dyn_cast<CallExpr>(target);
+        if (!call) failAt(target->span, "`spawn` needs a function call, like `spawn work(x)`");
+        return ctx_.make<SpawnExpr>(spanFrom(start), call, daemon);
+    }
+    case TokenKind::KwCopy: {
+        advance();
+        expect(TokenKind::LParen, "'(' after `copy`");
+        Expr* operand = parseExpr();
+        expect(TokenKind::RParen, "')' to close `copy(...)`");
+        return parsePostfix(ctx_.make<CopyExpr>(spanFrom(start), operand));
+    }
+    default: return parsePostfix(parsePrimary());
+    }
+}
+
+Expr* Parser::parsePrimary() {
+    const Token& tok = cur();
+    SourceSpan start = tok.span;
+    switch (tok.kind) {
+    case TokenKind::IntLiteral: advance(); return ctx_.make<IntLiteralExpr>(start, std::string(tok.text));
+    case TokenKind::FloatLiteral: advance(); return ctx_.make<FloatLiteralExpr>(start, std::string(tok.text));
+    case TokenKind::StringLiteral: advance(); return ctx_.make<StringLiteralExpr>(start, tok.stringValue);
+    case TokenKind::KwTrue: advance(); return ctx_.make<BoolLiteralExpr>(start, true);
+    case TokenKind::KwFalse: advance(); return ctx_.make<BoolLiteralExpr>(start, false);
+    case TokenKind::KwNone: advance(); return ctx_.make<NoneLiteralExpr>(start);
+    case TokenKind::Identifier: advance(); return ctx_.make<NameExpr>(start, std::string(tok.text));
+    case TokenKind::LParen: {
+        advance();
+        Expr* inner = parseExpr();
+        expect(TokenKind::RParen, "')' to close '('");
+        return inner;
+    }
+    case TokenKind::LBracket: return parseListLiteral();
+    // An Error token was already reported by the lexer: fail() abandons the statement quietly.
+    default: fail("expected an expression, found " + describeCurrent());
+    }
+}
+
+Expr* Parser::parseListLiteral() {
+    SourceSpan start = advance().span;
+    auto* list = ctx_.make<ListLiteralExpr>(start);
+    while (!check(TokenKind::RBracket)) {
+        list->elements.push_back(parseExpr());
+        if (!accept(TokenKind::Comma)) break;
+    }
+    expect(TokenKind::RBracket, "']' to close the list");
+    list->span = spanFrom(start);
+    return list;
+}
+
+Expr* Parser::parsePostfix(Expr* base) {
+    SourceSpan start = base->span;
+    while (true) {
+        switch (cur().kind) {
+        case TokenKind::LParen: {
+            advance();
+            auto* call = ctx_.make<CallExpr>(start, base);
+            while (!check(TokenKind::RParen)) {
+                CallArg arg;
+                arg.isRef = accept(TokenKind::KwRef);
+                arg.value = parseExpr();
+                call->args.push_back(arg);
+                if (!accept(TokenKind::Comma)) break;
+            }
+            expect(TokenKind::RParen, "')' to close the argument list");
+            call->span = spanFrom(start);
+            base = call;
+            break;
+        }
+        case TokenKind::LBracket: base = parseBracketSuffix(base, /*isBrace=*/false); break;
+        case TokenKind::LBrace: base = parseBracketSuffix(base, /*isBrace=*/true); break;
+        case TokenKind::Dot: {
+            advance();
+            const Token& name = expect(TokenKind::Identifier, "a field or method name after '.'");
+            base = ctx_.make<MemberExpr>(spanFrom(start), base, std::string(name.text), name.span);
+            break;
+        }
+        default: return base;
+        }
+    }
+}
+
+// a[i], a[s:e], Pair[int, string]  (isBrace = false)
+// a{s:e} (a view), int{32} (a size)  (isBrace = true)
+Expr* Parser::parseBracketSuffix(Expr* base, bool isBrace) {
+    SourceSpan start = base->span;
+    advance();
+    TokenKind close = isBrace ? TokenKind::RBrace : TokenKind::RBracket;
+    const char* closeWhat = isBrace ? "'}'" : "']'";
+
+    Expr* first = check(TokenKind::Colon) ? nullptr : parseExpr();
+    if (accept(TokenKind::Colon)) {
+        auto* slice = ctx_.make<SliceExpr>(start, base, isBrace);
+        slice->start = first;
+        if (!check(close)) slice->stop = parseExpr();
+        expect(close, closeWhat);
+        slice->span = spanFrom(start);
+        return slice;
+    }
+    if (isBrace) {
+        if (check(TokenKind::Comma)) fail("expected ':' (for a view like `xs{1:3}`) or '}' (for a size like `int{32}`)");
+        expect(close, closeWhat);
+        return ctx_.make<SizedExpr>(spanFrom(start), base, first);
+    }
+    auto* index = ctx_.make<IndexExpr>(start, base);
+    index->indices.push_back(first);
+    while (accept(TokenKind::Comma)) {
+        if (check(close)) break;
+        index->indices.push_back(parseExpr());
+    }
+    expect(close, closeWhat);
+    index->span = spanFrom(start);
+    return index;
+}
+
+} // namespace alder

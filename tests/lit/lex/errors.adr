@@ -1,0 +1,23 @@
+# Lexer errors are all reported in one run, with source snippets.
+#
+# RUN: not %alderc --dump-tokens %s 2>&1 >/dev/null | %FileCheck %s
+
+x = "never closed
+y = 'single'
+z = 5 $ 3
+w = 0b102
+v = "bad \q"
+if a:
+    b
+  c
+
+# CHECK:      errors.adr:5:5: error: unterminated string literal
+# CHECK-NEXT:    5 | x = "never closed
+# CHECK-NEXT:      |     ^~~~~~~~~~~~~
+# CHECK-NEXT:   help: add a closing '"'
+# CHECK:      errors.adr:6:5: error: strings use double quotes
+# CHECK:      errors.adr:7:7: error: unexpected character '$'
+# CHECK:      errors.adr:8:5: error: invalid number literal '0b102'
+# CHECK:      errors.adr:9:10: error: unknown escape sequence '\q'
+# CHECK:      errors.adr:12:1: error: this line's indentation doesn't match any enclosing block
+# CHECK:      6 errors generated.

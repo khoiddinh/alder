@@ -1,0 +1,649 @@
+#pragma once
+
+#include "basic/SourceManager.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace alder {
+
+class Type; // semantic type, filled in by the type checker (§5)
+
+// ============================================================================
+// Node kinds. Every AST node records its kind for llvm::isa / dyn_cast.
+// ============================================================================
+
+enum class NodeKind {
+    // Type expressions
+    NamedType,    // int, list[int], int{32}, Stack[T]
+    OptionalType, // T?
+
+    // Expressions
+    IntLiteral,
+    FloatLiteral,
+    StringLiteral,
+    BoolLiteral,
+    NoneLiteral,
+    ListLiteral,
+    Name,
+    Unary,
+    Binary,
+    Call,
+    Index,  // a[i], Stack[int], Pair[int, string]
+    Slice,  // a[s:e] (copy) or a{s:e} (view)
+    Sized,  // int{32}: a size modifier applied in expression position
+    Member, // a.b
+    Try,    // try e, try? e
+    Copy,   // copy(e)
+    Spawn,  // spawn f(x), spawn daemon f(x)
+    ErrorExpr,
+    FirstExpr = IntLiteral,
+    LastExpr = ErrorExpr,
+
+    // Match patterns
+    WildcardPattern, // _
+    NonePattern,     // none
+    NamePattern,     // a binding, or a const (decided in sema)
+    LiteralPattern,  // 1, "a", true, -1
+
+    // Statements
+    Block,
+    ExprStmt,
+    AssignStmt,
+    VarDeclStmt, // x: T = v, final x = v, const X = v
+    IfStmt,
+    WhileStmt,
+    ForStmt,
+    ReturnStmt,
+    BreakStmt,
+    ContinueStmt,
+    PassStmt,
+    MatchStmt,
+    RaiseStmt,
+    TryStmt,
+    AssertStmt,
+    WithStmt,
+    RegionStmt,
+    UnsafeStmt,
+    DeferStmt,
+    FirstStmt = Block,
+    LastStmt = DeferStmt,
+
+    // Declarations
+    FuncDecl,
+    ClassDecl, // class or struct
+    InterfaceDecl,
+    FieldDecl,
+    Module,
+};
+
+const char* nodeKindName(NodeKind kind);
+
+// ============================================================================
+// Base classes
+// ============================================================================
+
+class Node {
+public:
+    virtual ~Node() = default;
+    NodeKind kind() const { return kind_; }
+    SourceSpan span;
+
+protected:
+    Node(NodeKind kind, SourceSpan span) : span(span), kind_(kind) {}
+
+private:
+    NodeKind kind_;
+};
+
+class TypeExpr : public Node {
+public:
+    static bool classof(const Node* n) {
+        return n->kind() == NodeKind::NamedType || n->kind() == NodeKind::OptionalType;
+    }
+
+protected:
+    using Node::Node;
+};
+
+class Expr : public Node {
+public:
+    const Type* type = nullptr; // set by the type checker
+    static bool classof(const Node* n) { return n->kind() >= NodeKind::FirstExpr && n->kind() <= NodeKind::LastExpr; }
+
+protected:
+    using Node::Node;
+};
+
+class Pattern : public Node {
+public:
+    static bool classof(const Node* n) {
+        return n->kind() >= NodeKind::WildcardPattern && n->kind() <= NodeKind::LiteralPattern;
+    }
+
+protected:
+    using Node::Node;
+};
+
+class Stmt : public Node {
+public:
+    static bool classof(const Node* n) { return n->kind() >= NodeKind::FirstStmt && n->kind() <= NodeKind::LastStmt; }
+
+protected:
+    using Node::Node;
+};
+
+#define ALDER_NODE_CLASSOF(K)                                                                      \
+    static bool classof(const Node* n) { return n->kind() == NodeKind::K; }
+
+// ============================================================================
+// Type expressions
+// ============================================================================
+
+/// `name`, `name[args]`, `name{size}`; e.g. int, list[int], int{32}, Pair[int, string].
+class NamedTypeExpr : public TypeExpr {
+public:
+    NamedTypeExpr(SourceSpan span, std::string name) : TypeExpr(NodeKind::NamedType, span), name(std::move(name)) {}
+    std::string name;
+    std::vector<TypeExpr*> args; // generic / element type arguments
+    Expr* size = nullptr;        // the 32 in int{32}
+    ALDER_NODE_CLASSOF(NamedType)
+};
+
+class OptionalTypeExpr : public TypeExpr {
+public:
+    OptionalTypeExpr(SourceSpan span, TypeExpr* inner) : TypeExpr(NodeKind::OptionalType, span), inner(inner) {}
+    TypeExpr* inner;
+    ALDER_NODE_CLASSOF(OptionalType)
+};
+
+// ============================================================================
+// Expressions
+// ============================================================================
+
+class IntLiteralExpr : public Expr {
+public:
+    IntLiteralExpr(SourceSpan span, std::string text) : Expr(NodeKind::IntLiteral, span), text(std::move(text)) {}
+    std::string text; // as written, e.g. "1_000" or "0xFF"; converted in sema
+    ALDER_NODE_CLASSOF(IntLiteral)
+};
+
+class FloatLiteralExpr : public Expr {
+public:
+    FloatLiteralExpr(SourceSpan span, std::string text) : Expr(NodeKind::FloatLiteral, span), text(std::move(text)) {}
+    std::string text;
+    ALDER_NODE_CLASSOF(FloatLiteral)
+};
+
+class StringLiteralExpr : public Expr {
+public:
+    StringLiteralExpr(SourceSpan span, std::string value) : Expr(NodeKind::StringLiteral, span), value(std::move(value)) {}
+    std::string value; // escapes already applied
+    ALDER_NODE_CLASSOF(StringLiteral)
+};
+
+class BoolLiteralExpr : public Expr {
+public:
+    BoolLiteralExpr(SourceSpan span, bool value) : Expr(NodeKind::BoolLiteral, span), value(value) {}
+    bool value;
+    ALDER_NODE_CLASSOF(BoolLiteral)
+};
+
+class NoneLiteralExpr : public Expr {
+public:
+    explicit NoneLiteralExpr(SourceSpan span) : Expr(NodeKind::NoneLiteral, span) {}
+    ALDER_NODE_CLASSOF(NoneLiteral)
+};
+
+class ListLiteralExpr : public Expr {
+public:
+    explicit ListLiteralExpr(SourceSpan span) : Expr(NodeKind::ListLiteral, span) {}
+    std::vector<Expr*> elements;
+    ALDER_NODE_CLASSOF(ListLiteral)
+};
+
+class NameExpr : public Expr {
+public:
+    NameExpr(SourceSpan span, std::string name) : Expr(NodeKind::Name, span), name(std::move(name)) {}
+    std::string name;
+    ALDER_NODE_CLASSOF(Name)
+};
+
+enum class UnaryOp { Neg, Not };
+enum class BinaryOp { Add, Sub, Mul, Div, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Shl, Shr, LShr };
+
+const char* unaryOpSpelling(UnaryOp op);
+const char* binaryOpSpelling(BinaryOp op);
+
+class UnaryExpr : public Expr {
+public:
+    UnaryExpr(SourceSpan span, UnaryOp op, Expr* operand) : Expr(NodeKind::Unary, span), op(op), operand(operand) {}
+    UnaryOp op;
+    Expr* operand;
+    ALDER_NODE_CLASSOF(Unary)
+};
+
+class BinaryExpr : public Expr {
+public:
+    BinaryExpr(SourceSpan span, BinaryOp op, Expr* lhs, Expr* rhs)
+        : Expr(NodeKind::Binary, span), op(op), lhs(lhs), rhs(rhs) {}
+    BinaryOp op;
+    Expr* lhs;
+    Expr* rhs;
+    ALDER_NODE_CLASSOF(Binary)
+};
+
+struct CallArg {
+    Expr* value;
+    bool isRef = false; // f(ref x)
+};
+
+class CallExpr : public Expr {
+public:
+    CallExpr(SourceSpan span, Expr* callee) : Expr(NodeKind::Call, span), callee(callee) {}
+    Expr* callee;
+    std::vector<CallArg> args;
+    ALDER_NODE_CLASSOF(Call)
+};
+
+class IndexExpr : public Expr {
+public:
+    IndexExpr(SourceSpan span, Expr* base) : Expr(NodeKind::Index, span), base(base) {}
+    Expr* base;
+    std::vector<Expr*> indices; // more than one only for type arguments: Pair[int, string]
+    ALDER_NODE_CLASSOF(Index)
+};
+
+class SliceExpr : public Expr {
+public:
+    SliceExpr(SourceSpan span, Expr* base, bool isView) : Expr(NodeKind::Slice, span), base(base), isView(isView) {}
+    Expr* base;
+    Expr* start = nullptr; // either bound may be omitted
+    Expr* stop = nullptr;
+    bool isView; // a{s:e} rather than a[s:e]
+    ALDER_NODE_CLASSOF(Slice)
+};
+
+class SizedExpr : public Expr {
+public:
+    SizedExpr(SourceSpan span, Expr* base, Expr* size) : Expr(NodeKind::Sized, span), base(base), size(size) {}
+    Expr* base; // a type name such as `int`
+    Expr* size;
+    ALDER_NODE_CLASSOF(Sized)
+};
+
+class MemberExpr : public Expr {
+public:
+    MemberExpr(SourceSpan span, Expr* base, std::string member, SourceSpan memberSpan)
+        : Expr(NodeKind::Member, span), base(base), member(std::move(member)), memberSpan(memberSpan) {}
+    Expr* base;
+    std::string member;
+    SourceSpan memberSpan;
+    ALDER_NODE_CLASSOF(Member)
+};
+
+class TryExpr : public Expr {
+public:
+    TryExpr(SourceSpan span, Expr* operand, bool optional)
+        : Expr(NodeKind::Try, span), operand(operand), optional(optional) {}
+    Expr* operand;
+    bool optional; // try? (turn the error into none)
+    ALDER_NODE_CLASSOF(Try)
+};
+
+class CopyExpr : public Expr {
+public:
+    CopyExpr(SourceSpan span, Expr* operand) : Expr(NodeKind::Copy, span), operand(operand) {}
+    Expr* operand;
+    ALDER_NODE_CLASSOF(Copy)
+};
+
+class SpawnExpr : public Expr {
+public:
+    SpawnExpr(SourceSpan span, CallExpr* call, bool daemon) : Expr(NodeKind::Spawn, span), call(call), daemon(daemon) {}
+    CallExpr* call;
+    bool daemon;
+    ALDER_NODE_CLASSOF(Spawn)
+};
+
+/// Placeholder where an expression failed to parse (the error was already reported).
+class ErrorExpr : public Expr {
+public:
+    explicit ErrorExpr(SourceSpan span) : Expr(NodeKind::ErrorExpr, span) {}
+    ALDER_NODE_CLASSOF(ErrorExpr)
+};
+
+// ============================================================================
+// Patterns (match cases)
+// ============================================================================
+
+class WildcardPattern : public Pattern {
+public:
+    explicit WildcardPattern(SourceSpan span) : Pattern(NodeKind::WildcardPattern, span) {}
+    ALDER_NODE_CLASSOF(WildcardPattern)
+};
+
+class NonePattern : public Pattern {
+public:
+    explicit NonePattern(SourceSpan span) : Pattern(NodeKind::NonePattern, span) {}
+    ALDER_NODE_CLASSOF(NonePattern)
+};
+
+class NamePattern : public Pattern {
+public:
+    NamePattern(SourceSpan span, std::string name) : Pattern(NodeKind::NamePattern, span), name(std::move(name)) {}
+    std::string name;
+    ALDER_NODE_CLASSOF(NamePattern)
+};
+
+class LiteralPattern : public Pattern {
+public:
+    LiteralPattern(SourceSpan span, Expr* value) : Pattern(NodeKind::LiteralPattern, span), value(value) {}
+    Expr* value; // a literal, possibly negated
+    ALDER_NODE_CLASSOF(LiteralPattern)
+};
+
+// ============================================================================
+// Statements
+// ============================================================================
+
+class BlockStmt : public Stmt {
+public:
+    explicit BlockStmt(SourceSpan span) : Stmt(NodeKind::Block, span) {}
+    std::vector<Stmt*> stmts;
+    ALDER_NODE_CLASSOF(Block)
+};
+
+class ExprStmt : public Stmt {
+public:
+    ExprStmt(SourceSpan span, Expr* expr) : Stmt(NodeKind::ExprStmt, span), expr(expr) {}
+    Expr* expr;
+    ALDER_NODE_CLASSOF(ExprStmt)
+};
+
+/// `target = value`. When the target is a new name this declares it (decided in §4).
+class AssignStmt : public Stmt {
+public:
+    AssignStmt(SourceSpan span, Expr* target, Expr* value) : Stmt(NodeKind::AssignStmt, span), target(target), value(value) {}
+    Expr* target;
+    Expr* value;
+    bool declares = false; // set by name resolution
+    ALDER_NODE_CLASSOF(AssignStmt)
+};
+
+enum class Storage { Var, Final, Const };
+
+/// `x: T = v`, `final x = v`, `final x: T = v`, `const X = v`.
+class VarDeclStmt : public Stmt {
+public:
+    VarDeclStmt(SourceSpan span, Storage storage, std::string name, SourceSpan nameSpan)
+        : Stmt(NodeKind::VarDeclStmt, span), storage(storage), name(std::move(name)), nameSpan(nameSpan) {}
+    Storage storage;
+    std::string name;
+    SourceSpan nameSpan;
+    TypeExpr* type = nullptr; // optional annotation
+    Expr* init = nullptr;
+    ALDER_NODE_CLASSOF(VarDeclStmt)
+};
+
+struct CondBlock {
+    Expr* cond;
+    BlockStmt* body;
+};
+
+class IfStmt : public Stmt {
+public:
+    explicit IfStmt(SourceSpan span) : Stmt(NodeKind::IfStmt, span) {}
+    std::vector<CondBlock> branches; // if, then each elif
+    BlockStmt* elseBody = nullptr;
+    ALDER_NODE_CLASSOF(IfStmt)
+};
+
+class WhileStmt : public Stmt {
+public:
+    WhileStmt(SourceSpan span, Expr* cond, BlockStmt* body) : Stmt(NodeKind::WhileStmt, span), cond(cond), body(body) {}
+    Expr* cond;
+    BlockStmt* body;
+    ALDER_NODE_CLASSOF(WhileStmt)
+};
+
+struct ForBinding {
+    std::string name;
+    SourceSpan nameSpan;
+    TypeExpr* type = nullptr; // optional
+    bool isRef = false;       // for ref p in pts
+};
+
+class ForStmt : public Stmt {
+public:
+    explicit ForStmt(SourceSpan span) : Stmt(NodeKind::ForStmt, span) {}
+    std::vector<ForBinding> bindings;
+    Expr* iterable = nullptr;
+    BlockStmt* body = nullptr;
+    ALDER_NODE_CLASSOF(ForStmt)
+};
+
+class ReturnStmt : public Stmt {
+public:
+    ReturnStmt(SourceSpan span, Expr* value) : Stmt(NodeKind::ReturnStmt, span), value(value) {}
+    Expr* value; // null for a bare `return`
+    ALDER_NODE_CLASSOF(ReturnStmt)
+};
+
+class BreakStmt : public Stmt {
+public:
+    explicit BreakStmt(SourceSpan span) : Stmt(NodeKind::BreakStmt, span) {}
+    ALDER_NODE_CLASSOF(BreakStmt)
+};
+
+class ContinueStmt : public Stmt {
+public:
+    explicit ContinueStmt(SourceSpan span) : Stmt(NodeKind::ContinueStmt, span) {}
+    ALDER_NODE_CLASSOF(ContinueStmt)
+};
+
+class PassStmt : public Stmt {
+public:
+    explicit PassStmt(SourceSpan span) : Stmt(NodeKind::PassStmt, span) {}
+    ALDER_NODE_CLASSOF(PassStmt)
+};
+
+struct MatchCase {
+    Pattern* pattern;
+    BlockStmt* body;
+};
+
+class MatchStmt : public Stmt {
+public:
+    MatchStmt(SourceSpan span, Expr* subject) : Stmt(NodeKind::MatchStmt, span), subject(subject) {}
+    Expr* subject;
+    std::vector<MatchCase> cases;
+    ALDER_NODE_CLASSOF(MatchStmt)
+};
+
+class RaiseStmt : public Stmt {
+public:
+    RaiseStmt(SourceSpan span, Expr* value) : Stmt(NodeKind::RaiseStmt, span), value(value) {}
+    Expr* value;
+    ALDER_NODE_CLASSOF(RaiseStmt)
+};
+
+struct ExceptClause {
+    SourceSpan span;
+    std::vector<TypeExpr*> types; // except A, B as e
+    std::string binding;          // empty if there's no `as`
+    SourceSpan bindingSpan;
+    BlockStmt* body = nullptr;
+};
+
+class TryStmt : public Stmt {
+public:
+    TryStmt(SourceSpan span, BlockStmt* body) : Stmt(NodeKind::TryStmt, span), body(body) {}
+    BlockStmt* body;
+    std::vector<ExceptClause> excepts;
+    BlockStmt* finallyBody = nullptr;
+    ALDER_NODE_CLASSOF(TryStmt)
+};
+
+class AssertStmt : public Stmt {
+public:
+    AssertStmt(SourceSpan span, Expr* cond, Expr* message)
+        : Stmt(NodeKind::AssertStmt, span), cond(cond), message(message) {}
+    Expr* cond;
+    Expr* message; // optional
+    ALDER_NODE_CLASSOF(AssertStmt)
+};
+
+struct WithItem {
+    std::string binding; // `buf` in `with buf = alloc[int](n):`; empty if none
+    SourceSpan bindingSpan;
+    Expr* value;
+};
+
+/// `with threads:`, `with perftime("x"):`, `with a, b:`, `with buf = alloc[int](n):`
+class WithStmt : public Stmt {
+public:
+    explicit WithStmt(SourceSpan span) : Stmt(NodeKind::WithStmt, span) {}
+    std::vector<WithItem> items;
+    BlockStmt* body = nullptr;
+    ALDER_NODE_CLASSOF(WithStmt)
+};
+
+class RegionStmt : public Stmt {
+public:
+    RegionStmt(SourceSpan span, BlockStmt* body) : Stmt(NodeKind::RegionStmt, span), body(body) {}
+    BlockStmt* body;
+    ALDER_NODE_CLASSOF(RegionStmt)
+};
+
+class UnsafeStmt : public Stmt {
+public:
+    UnsafeStmt(SourceSpan span, BlockStmt* body) : Stmt(NodeKind::UnsafeStmt, span), body(body) {}
+    BlockStmt* body;
+    ALDER_NODE_CLASSOF(UnsafeStmt)
+};
+
+class DeferStmt : public Stmt {
+public:
+    DeferStmt(SourceSpan span, Stmt* body) : Stmt(NodeKind::DeferStmt, span), body(body) {}
+    Stmt* body; // a simple statement, run when the enclosing function exits
+    ALDER_NODE_CLASSOF(DeferStmt)
+};
+
+// ============================================================================
+// Declarations
+// ============================================================================
+
+struct Attribute {
+    std::string name; // without the '@'
+    SourceSpan span;
+};
+
+struct TypeParam {
+    std::string name;
+    SourceSpan span;
+    std::vector<TypeExpr*> constraints; // T: A + B
+};
+
+enum class ParamMode { Default, Final, Copy, Ref };
+const char* paramModeSpelling(ParamMode mode);
+
+struct Param {
+    std::string name;
+    SourceSpan span;
+    ParamMode mode = ParamMode::Default;
+    TypeExpr* type = nullptr; // null for `self`
+    bool isSelf = false;
+};
+
+class FuncDecl : public Node {
+public:
+    FuncDecl(SourceSpan span, std::string name, SourceSpan nameSpan)
+        : Node(NodeKind::FuncDecl, span), name(std::move(name)), nameSpan(nameSpan) {}
+    std::string name;
+    SourceSpan nameSpan;
+    std::vector<Attribute> attributes;
+    std::vector<TypeParam> typeParams;
+    std::vector<Param> params;
+    TypeExpr* returnType = nullptr;
+    std::vector<TypeExpr*> raises;
+    BlockStmt* body = nullptr; // null for interface methods and `extern fn`
+    bool isStatic = false;
+    bool isExtern = false;
+    bool isUnsafe = false;
+    ALDER_NODE_CLASSOF(FuncDecl)
+};
+
+class FieldDecl : public Node {
+public:
+    FieldDecl(SourceSpan span, std::string name, SourceSpan nameSpan)
+        : Node(NodeKind::FieldDecl, span), name(std::move(name)), nameSpan(nameSpan) {}
+    std::string name;
+    SourceSpan nameSpan;
+    TypeExpr* type = nullptr;
+    Expr* init = nullptr; // default value
+    bool isStatic = false;
+    ALDER_NODE_CLASSOF(FieldDecl)
+};
+
+/// `class Name[T](Base){I1, I2}:` or `struct Name[T]{I}:`
+class ClassDecl : public Node {
+public:
+    ClassDecl(SourceSpan span, bool isStruct, std::string name, SourceSpan nameSpan)
+        : Node(NodeKind::ClassDecl, span), isStruct(isStruct), name(std::move(name)), nameSpan(nameSpan) {}
+    bool isStruct;
+    std::string name;
+    SourceSpan nameSpan;
+    std::vector<TypeParam> typeParams;
+    TypeExpr* base = nullptr;
+    std::vector<TypeExpr*> interfaces;
+    std::vector<FieldDecl*> fields;
+    std::vector<FuncDecl*> methods;
+    ALDER_NODE_CLASSOF(ClassDecl)
+};
+
+class InterfaceDecl : public Node {
+public:
+    InterfaceDecl(SourceSpan span, std::string name, SourceSpan nameSpan)
+        : Node(NodeKind::InterfaceDecl, span), name(std::move(name)), nameSpan(nameSpan) {}
+    std::string name;
+    SourceSpan nameSpan;
+    std::vector<TypeParam> typeParams;
+    std::vector<FuncDecl*> methods; // signatures only
+    ALDER_NODE_CLASSOF(InterfaceDecl)
+};
+
+/// A whole source file: functions, classes, interfaces, and global declarations
+/// (VarDeclStmt / AssignStmt).
+class ModuleNode : public Node {
+public:
+    explicit ModuleNode(SourceSpan span) : Node(NodeKind::Module, span) {}
+    std::vector<Node*> items;
+    ALDER_NODE_CLASSOF(Module)
+};
+
+#undef ALDER_NODE_CLASSOF
+
+// ============================================================================
+// Ownership
+// ============================================================================
+
+/// Owns every AST node; nodes point at each other with plain pointers.
+class ASTContext {
+public:
+    template <typename T, typename... Args>
+    T* make(Args&&... args) {
+        auto node = std::make_unique<T>(std::forward<Args>(args)...);
+        T* raw = node.get();
+        nodes_.push_back(std::move(node));
+        return raw;
+    }
+
+    size_t nodeCount() const { return nodes_.size(); }
+
+private:
+    std::vector<std::unique_ptr<Node>> nodes_;
+};
+
+} // namespace alder
