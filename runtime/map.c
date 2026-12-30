@@ -565,24 +565,47 @@ AlderMap* alder_map_new(const AlderTypeInfo* type) {
     m->index = NULL;
     m->entries = NULL;
     m->root = NULL;
+    m->cached_version = 0;
+    m->cached_key = NULL;
+    m->cached_slot = NULL;
     return m;
 }
 
 /// The value slot for `key` (for a set, the key slot: just a sign it's there), or NULL.
-static char* find_slot(const AlderMap* m, const void* key, char** key_slot) {
+static char* search_slot(const AlderMap* m, const void* key, char** key_slot) {
     Type* t = m->header.type;
     if (is_ordered(t)) {
         int i;
         AlderBNode* x = bt_find(m, key, &i);
         if (!x) return NULL;
-        if (key_slot) *key_slot = bt_key(x, i);
+        *key_slot = bt_key(x, i);
         return is_set(t) ? bt_key(x, i) : bt_value(t, x, i);
     }
     int64_t e = hash_find(m, key, key_hash(t, key));
     if (e < 0) return NULL;
     char* entry = entry_at(m, e);
-    if (key_slot) *key_slot = entry + ENTRY_KEY;
+    *key_slot = entry + ENTRY_KEY;
     return is_set(t) ? entry + ENTRY_KEY : entry + ENTRY_VALUE;
+}
+
+/// The slot of `key`'s value (its key, for a set), or NULL; `key_slot`, if given, gets the
+/// key's slot. Remembers what it found, for a following lookup of the same key.
+static char* find_slot(AlderMap* m, const void* key, char** key_slot) {
+    if (m->cached_key && m->cached_version == m->version && key_eq(m->header.type, m->cached_key, key)) {
+        if (key_slot) *key_slot = m->cached_key;
+        return m->cached_slot;
+    }
+    char* found_key;
+    char* slot = search_slot(m, key, &found_key);
+    if (!slot) return NULL;
+    if (key_slot) *key_slot = found_key;
+    // A map shared between threads is only read there (§22), and reads mustn't write.
+    if (!(m->header.flags & ALDER_OBJ_SHARED)) {
+        m->cached_version = m->version;
+        m->cached_key = found_key;
+        m->cached_slot = slot;
+    }
+    return slot;
 }
 
 void* alder_map_find(AlderMap* m, const void* key) { return find_slot(m, key, NULL); }

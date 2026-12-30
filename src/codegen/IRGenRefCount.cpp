@@ -259,6 +259,10 @@ void IRGen::releaseScopes(size_t from) {
         std::vector<Counted>& slots = fn_->scopes[i].slots;
         for (auto it = slots.rbegin(); it != slots.rend(); ++it)
             emitRelease(builder_.CreateLoad(lower(it->type), it->value), it->type);
+        std::vector<Timer>& timers = fn_->scopes[i].timers;
+        for (auto it = timers.rbegin(); it != timers.rend(); ++it)
+            builder_.CreateCall(runtime(Runtime::PerfRecord),
+                                {it->site, builder_.CreateLoad(builder_.getInt64Ty(), it->start)});
     }
 }
 
@@ -359,6 +363,8 @@ public:
             }
             return;
         }
+        case NodeKind::WithStmt: // only `with perftime(...)` reaches code generation: constant labels
+            return block(cast<WithStmt>(s)->body);
         case NodeKind::AssertStmt: {
             auto* a = cast<AssertStmt>(s);
             expr(a->cond);

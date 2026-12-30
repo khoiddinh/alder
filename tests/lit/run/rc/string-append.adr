@@ -1,0 +1,47 @@
+# `s += t` on a local appends in place when nothing else holds the string, so building a
+# string piece by piece takes linear time. Another reference (an alias, a list element), a
+# global or a `ref` parameter makes it copy instead, so no other name sees the change.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+
+g = "g"
+
+fn grow(ref t: string) -> void:
+    t += "!"
+
+fn main() -> void:
+    s = "ab"
+    alias = s
+    s += "cd"
+    print(s, alias)
+    s += s
+    print(s, len(s))
+    u = "é"
+    for i in range(20):
+        u += str(i)
+    u += u
+    print(u, len(u))
+    keep: list[string] = []
+    v = ""
+    for i in range(5):
+        v += str(i)
+        keep.append(v)
+    print(keep)
+    for c in "xyz":
+        v += c
+        v += v
+    print(len(v))
+    grow(ref v)
+    g += "lobal"
+    w = g
+    g += "!"
+    print(g, w, v[len(v) - 1])
+
+# CHECK:      abcd ab
+# CHECK-NEXT: abcdabcd 8
+# CHECK-NEXT: é012345678910111213141516171819é012345678910111213141516171819 62
+# CHECK-NEXT: ['0', '01', '012', '0123', '01234']
+# CHECK-NEXT: 54
+# CHECK-NEXT: global! global !
+# CHECK-NEXT: rc-stats: 42 allocated, 42 freed, 0 live

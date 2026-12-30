@@ -1,6 +1,6 @@
 BUILD := build
 
-.PHONY: all build clean test rebuild format format-check
+.PHONY: all build clean test rebuild format format-check bench
 
 all: build
 
@@ -14,6 +14,10 @@ debug:
 
 test: build
 	cd $(BUILD) && ctest --output-on-failure
+
+# Alder vs C++ vs Python (see bench/RESULTS.md); BENCH_ARGS=--no-python skips the slow part.
+bench: build
+	python3 bench/run.py $(BENCH_ARGS)
 
 clean:
 	rm -rf $(BUILD)

@@ -1,4 +1,4 @@
-# `%` by zero panics, for integers and floats alike (Python raises ZeroDivisionError).
+# `%` by zero panics, for integers and floats alike (C leaves it undefined; Python raises ZeroDivisionError).
 #
 # RUN: %alderc %s -o %t
 # RUN: %exitcode %t 2>&1 | %FileCheck %s

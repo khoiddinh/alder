@@ -8,6 +8,8 @@
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 
+#include <algorithm>
+
 using llvm::cast;
 using llvm::dyn_cast;
 using llvm::dyn_cast_or_null;
@@ -126,9 +128,7 @@ bool IRGen::checkSupported(ModuleNode* module) {
 bool IRGen::supportedFunction(FuncDecl* fn) {
     bool ok = true;
     for (const Attribute& attr : fn->attributes) {
-        if (attr.name == "perftime")
-            ok &= unsupported(attr.span, "`@perftime`", "§9");
-        else if (attr.name == "nogc")
+        if (attr.name == "nogc")
             ok &= unsupported(attr.span, "`@nogc`", "§21");
         else if (attr.name == "pure")
             ok &= unsupported(attr.span, "`@pure`", "§16");
@@ -220,7 +220,9 @@ bool IRGen::supportedStmt(Stmt* stmt) {
         Expr* first = s->items.empty() ? nullptr : s->items[0].value;
         auto* name = first ? dyn_cast<NameExpr>(first) : nullptr;
         if (name && name->name == "threads") return unsupported(stmt->span, "threads", "§22");
-        if (first && builtinCall(first, "perftime")) return unsupported(stmt->span, "`with perftime(...)`", "§9");
+        bool allPerftime = !s->items.empty();
+        for (WithItem& item : s->items) allPerftime = allPerftime && builtinCall(item.value, "perftime");
+        if (allPerftime) return supportedBlock(s->body);
         if (first && first->type && first->type->is(TypeKind::Ptr))
             return unsupported(stmt->span, "raw pointers", "§18");
         return unsupported(stmt->span, "locks (`with x:`)", "§22");
@@ -531,6 +533,15 @@ llvm::Function* IRGen::emitDropGlobals(ModuleNode* module) {
 
 void IRGen::emitFunction(FuncDecl* fn) {
     llvm::Function* f = functions_.at(fn);
+    bool timed = options_.perftime && std::any_of(fn->attributes.begin(), fn->attributes.end(),
+                                                  [](const Attribute& a) { return a.name == "perftime"; });
+    if (timed) { // the body goes in a function of its own, called by the timing wrapper
+        llvm::Function* body = llvm::Function::Create(f->getFunctionType(), llvm::Function::InternalLinkage,
+                                                      f->getName() + ".body", module_.get());
+        for (unsigned a = 0; a < f->arg_size(); ++a) body->getArg(a)->setName(f->getArg(a)->getName());
+        emitTimingWrapper(f, body, fn->name);
+        f = body;
+    }
     const Signature& sig = checker_.signature(fn);
     FunctionState state{f, fn->name, sig.ret};
     state.lifetimes = analyzeLifetimes(fn);
@@ -641,6 +652,7 @@ void IRGen::emitStmt(Stmt* stmt) {
     case NodeKind::PassStmt: return;
     case NodeKind::MatchStmt: return emitMatch(cast<MatchStmt>(stmt));
     case NodeKind::AssertStmt: return emitAssert(cast<AssertStmt>(stmt));
+    case NodeKind::WithStmt: return emitWith(cast<WithStmt>(stmt));
     default: llvm_unreachable("statement rejected by checkSupported");
     }
 }
@@ -682,6 +694,15 @@ void IRGen::emitAssign(AssignStmt* assign) {
         address = slotFor(sym);
     }
 
+    auto* name = dyn_cast<NameExpr>(assign->target);
+    if (type->is(TypeKind::String) && name && stable(name, /*acrossStatements=*/false)) {
+        // `s += t` on a local: the variable's reference goes to the runtime, which appends in
+        // place when nothing else holds the string. Nothing in `t` can replace `s` meanwhile.
+        llvm::Value* rhs = emitExpr(assign->value);
+        llvm::Value* owned = builder_.CreateLoad(lower(type), address, "current");
+        builder_.CreateStore(builder_.CreateCall(runtime(Runtime::StrAppend), {owned, rhs}, "appended"), address);
+        return;
+    }
     llvm::Value* current = builder_.CreateLoad(lower(type), address, "current");
     if (type->is(TypeKind::List)) { // `xs += ys` appends in place
         emitExtend(current, emitExpr(assign->value), assign->value->type, assign->span);
@@ -1016,6 +1037,58 @@ llvm::Constant* IRGen::cString(const std::string& text) {
     return cStrings_[text] = g;
 }
 
+// ============================================================================
+// Timing (§9)
+// ============================================================================
+
+llvm::Constant* IRGen::perfSite(const std::string& name) {
+    auto it = perfSites_.find(name);
+    if (it != perfSites_.end()) return it->second;
+    // AlderPerfSite: {name, calls, total, min, max, next, registered}, all but the name zero.
+    llvm::Type* ptr = builder_.getPtrTy();
+    llvm::Type* i64 = builder_.getInt64Ty();
+    auto* type = llvm::StructType::get(context_, {ptr, i64, i64, i64, i64, ptr, i64});
+    llvm::Constant* zero = builder_.getInt64(0);
+    llvm::Constant* null = llvm::ConstantPointerNull::get(builder_.getPtrTy());
+    auto* init = llvm::ConstantStruct::get(type, {cString(name), zero, zero, zero, zero, null, zero});
+    auto* g = new llvm::GlobalVariable(*module_, type, /*isConstant=*/false, llvm::GlobalValue::PrivateLinkage, init,
+                                       "alder.perftime." + name);
+    return perfSites_[name] = g;
+}
+
+void IRGen::emitTimingWrapper(llvm::Function* wrapper, llvm::Function* body, const std::string& name) {
+    // Every return of the body is timed, since the wrapper times the whole call. A panic ends
+    // the program inside the call, so that call isn't counted.
+    llvm::IRBuilderBase::InsertPointGuard keepPosition(builder_);
+    builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", wrapper));
+    llvm::Value* start = builder_.CreateCall(runtime(Runtime::PerfNow), {}, "start");
+    std::vector<llvm::Value*> args;
+    for (llvm::Argument& a : wrapper->args()) args.push_back(&a);
+    llvm::CallInst* result = builder_.CreateCall(body, args);
+    builder_.CreateCall(runtime(Runtime::PerfRecord), {perfSite(name), start});
+    if (wrapper->getReturnType()->isVoidTy())
+        builder_.CreateRetVoid();
+    else
+        builder_.CreateRet(result);
+}
+
+void IRGen::emitWith(WithStmt* stmt) {
+    // `with perftime("a"), perftime("b"):` starts the clocks in order; the scope's end (or a
+    // `break`, `continue` or `return` out of it) records them in reverse.
+    pushScope();
+    if (options_.perftime) {
+        for (WithItem& item : stmt->items) {
+            auto* call = cast<CallExpr>(item.value);
+
+            llvm::AllocaInst* start = createSlot(builder_.getInt64Ty(), "perftime.start");
+            builder_.CreateStore(builder_.CreateCall(runtime(Runtime::PerfNow), {}, "start"), start);
+            fn_->scopes.back().timers.push_back({perfSite(checker_.perftimeLabel(call)), start});
+        }
+    }
+    emitBlock(stmt->body);
+    popScope();
+}
+
 llvm::Constant* IRGen::location(SourceSpan at) {
     LineColumn lc = sources_.lineColumn(at.file, at.begin);
     std::string file(sources_.name(at.file));
@@ -1069,6 +1142,7 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::PanicView: return noReturn(declare("alder_panic_view", voidTy, {i64, i64, i64, ptr}));
     case Runtime::PowI64: return declare("alder_pow_i64", i64, {i64, i64, ptr});
     case Runtime::StrConcat: return declare("alder_str_concat", ptr, {ptr, ptr});
+    case Runtime::StrAppend: return declare("alder_str_append", ptr, {ptr, ptr});
     case Runtime::StrEq: return declare("alder_str_eq", i8, {ptr, ptr});
     case Runtime::StrCmp: return declare("alder_str_cmp", i64, {ptr, ptr});
     case Runtime::StrIndex: return declare("alder_str_index", ptr, {ptr, i64, ptr});
@@ -1118,6 +1192,8 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::MapNext: return declare("alder_map_next", i8, {ptr, ptr, ptr, ptr, ptr});
     case Runtime::MapEq: return declare("alder_map_eq", i8, {ptr, ptr, ptr, ptr});
     case Runtime::BufMap: return declare("alder_buf_map", voidTy, {ptr, ptr, ptr, ptr});
+    case Runtime::PerfNow: return declare("alder_perf_now", i64, {});
+    case Runtime::PerfRecord: return declare("alder_perf_record", voidTy, {ptr, i64});
     }
     llvm_unreachable("unknown runtime function");
 }

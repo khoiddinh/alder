@@ -1,0 +1,13 @@
+# String building: append a million short pieces to one string, then scan it.
+const N = 1000000
+
+fn main() -> void:
+    s = ""
+    for i in range(N):
+        s += str(i)
+        s += ","
+    digits = 0
+    for c in s:
+        if c != ",":
+            digits += 1
+    print(len(s), digits)

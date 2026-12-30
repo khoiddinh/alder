@@ -63,6 +63,7 @@ Developer and debugging flags:
 | `-g` | include debug info |
 | `--sanitize=address\|thread` | build with AddressSanitizer (available now) / ThreadSanitizer (§22) |
 | `--rc-stats` | at exit, print how many heap objects were allocated, freed and still live (available now) |
+| `--no-perftime` | compile `@perftime` and `with perftime(...)` away (available now) |
 | `-D NAME=value` | override a top-level `const` (see [Build configuration](#build-configuration-with--d)) |
 
 `alderc` needs no external C++ compiler. It uses LLVM to produce machine code, then links it with Alder's small runtime library using the system C compiler (`cc`) as the linker driver, since `cc` knows where the C library is. On macOS that's the Xcode command-line tools.
@@ -180,7 +181,7 @@ Every expression's type comes either from its parts (`a + b` has the type of `a`
 - **Number literals adapt.** `1` is an `int` on its own, but takes the type the context needs: `ratio: float = 1`, `small: int{8} = -5`, `fs: list[float] = [1, 2.5]`. In arithmetic a literal takes the type of the other operand, so `x * 2` works whether `x` is an `int`, a `float` or an `int{32}`. A literal that doesn't fit is an error (`b: int{8} = 200`).
 - **No other implicit conversions.** `n + f` with `n: int` and `f: float` is an error; write `float(n) + f`. The same goes for mixing sizes (`int{32}` with `int`) and for passing an `int` variable to a `float` parameter.
 - **`[]` and `none` need context.** `xs = []` and `x = none` are errors because nothing says what the list holds or what the optional wraps; write `xs: list[int] = []`. As an argument or a return value, the parameter or return type provides the context.
-- **`int / int` truncates** toward zero and stays an `int` (`7 / 2 == 3`). **`%` is Python's**: the result has the divisor's sign, for ints and floats (`-7 % 3 == 2`, `7 % -3 == -2`, `-7.5 % 2.0 == 0.5`), so it always lands in `[0, b)` for a positive `b`. With negative operands that means `(a / b) * b + a % b` isn't always `a`, since `/` truncates while `%` floors. `% 0` panics. `+` also joins two strings or two lists of the same type; joining a string with anything else needs `str(...)`.
+- **`int / int` truncates** toward zero and stays an `int` (`7 / 2 == 3`). **`%` is C's**, to match: the result has the dividend's sign (`-7 % 3 == -1`, `7 % -3 == 1`, and `-7.5 % 2.0 == -1.5` for floats, like `fmod`), so `(a / b) * b + a % b == a` always holds. Unlike Python, `-1 % 10` is `-1`, not `9`. `% 0` panics. `+` also joins two strings or two lists of the same type; joining a string with anything else needs `str(...)`. Building a string with repeated `s += t` takes linear time, as in CPython: when nothing else refers to the string, it grows in place.
 - **Conditions are `bool`.** `if`, `while`, `assert`, `not`, `and` and `or` take only `bool`.
 - **Comparisons:** numbers and strings can be ordered; `==` also works on bools, lists, structs, and class instances (identity, or `__eq__`). Both sides must have the same type. Optionals can't be compared, not even with `none`: use `match`.
 - **Subtypes:** an instance of a class can be used where its base class or one of its interfaces is expected, a `T` where a `T?` is expected, and a `list[T]` where a `view[T]` is expected.
@@ -384,7 +385,7 @@ A `.` after an integer only starts a fraction when a digit follows, so `1.bits` 
 
 | Kind | Operators |
 |---|---|
-| Arithmetic | `+ - * / %` (`/` on two ints truncates toward zero; `%` takes the divisor's sign, as in Python) |
+| Arithmetic | `+ - * / %` (`/` on two ints truncates toward zero; `%` takes the dividend's sign, as in C) |
 | String | `+` concatenates two strings |
 | Comparison | `== != < <= > >=` |
 | Logical | `and or not` (short-circuit) |
@@ -1605,7 +1606,7 @@ Combined with `struct`, `region:`, `@nogc` and `unsafe`, these give C++-level co
 
 ### Timing code: `@perftime`
 
-*(planned, §9)*
+*(available now, §9; threads §22)*
 
 Mark a function or a block to time it. A summary is printed to stderr when the program exits:
 
@@ -1628,13 +1629,15 @@ solve                 120   812.4 ms    6.77 ms    5.91 ms   11.02 ms
 parse step              1    43.1 ms    43.1 ms    43.1 ms    43.1 ms
 ```
 
+- Rows are sorted by total time. A block is also timed when `break`, `continue` or `return` leaves it. The table is printed after a panic too, without the call that panicked.
+- A label must be a constant string, since each label is one row.
 - Each timed call costs about 20 ns (one high-resolution clock read at each end).
 - Measurements from all threads are combined into one table.
 - `alderc --no-perftime` compiles every `@perftime` away, for production builds.
 
 ### Benchmarks
 
-The repository keeps a benchmark suite (`bench/`): each program is written in Alder, C++ and Python (n-body, binary trees, spectral norm, merge sort, string building, a threaded counter). It's run as the compiler grows. The target is **within about 1.5× of C++** and **50–100× faster than Python**.
+The repository keeps a benchmark suite (`bench/`, run with `make bench`): each program is written in Alder, C++ and Python (n-body, spectral norm, merge sort, string building, word counting with maps; binary trees and a threaded counter come with classes and threads). It's run as the compiler grows, and the results are kept in `bench/RESULTS.md`. The target is **within about 1.5× of C++** and **50–100× faster than Python**.
 
 > **Design note.** Defaults are chosen so that Python-style code is already fast (inlining across everything, no-cost borrowing, stack allocation, structs). Each manual tool is opt-in, local, and checked by the compiler, so performance work never makes the rest of the program unsafe.
 

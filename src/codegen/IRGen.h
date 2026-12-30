@@ -20,6 +20,7 @@ namespace alder {
 
 struct IRGenOptions {
     bool rcStats = false; // --rc-stats: report allocations and frees at exit
+    bool perftime = true; // false with --no-perftime: `@perftime` and `with perftime(...)` cost nothing
 };
 
 /// Generates LLVM IR from a type-checked module (§6 onward).
@@ -78,10 +79,17 @@ private:
         const Type* type;
     };
 
-    /// The counted variables of one block, released when the block is left. Each entry's
-    /// `value` is the variable's slot.
+    /// A `with perftime("label"):` block being timed: recorded when its scope is left.
+    struct Timer {
+        llvm::Constant* site;
+        llvm::Value* start; // the slot holding the start time
+    };
+
+    /// The counted variables of one block, released when the block is left (each entry's
+    /// `value` is the variable's slot), and the timers that stop there.
     struct Scope {
         std::vector<Counted> slots;
+        std::vector<Timer> timers;
     };
 
     /// State for the function being generated.
@@ -177,6 +185,9 @@ private:
         MapNext,
         MapEq,
         BufMap,
+        StrAppend,
+        PerfNow,
+        PerfRecord,
     };
 
     // ---- support check (before any IR is made) ----
@@ -218,6 +229,12 @@ private:
     /// held with a count of its own in a hidden variable of the current scope.
     llvm::Value* emitHeld(Expr* expr, const std::string& name);
     void emitAssert(AssertStmt* stmt);
+    /// `with perftime("label"):` (the only `with` supported so far).
+    void emitWith(WithStmt* stmt);
+    /// The static `AlderPerfSite` for a timed function or label (one per name).
+    llvm::Constant* perfSite(const std::string& name);
+    /// For a `@perftime` function: `alder.f` becomes a wrapper that times a call to `body`.
+    void emitTimingWrapper(llvm::Function* wrapper, llvm::Function* body, const std::string& name);
     /// Run `body` once per element of a sequence, with the loop's break/continue targets set
     /// and a scope of its own. The element passed to `body` has a count of its own.
     void emitSequenceLoop(llvm::Value* seqValue, const Type* seqType, SourceSpan at,
@@ -242,7 +259,7 @@ private:
     llvm::Value* emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitCompareChain(CompareChainExpr* chain);
     llvm::Value* emitDivide(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
-    /// `%` as in Python: the result has the divisor's sign.
+    /// `%` as in C: the result has the dividend's sign.
     llvm::Value* emitRemainder(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitShift(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitCall(CallExpr* call);
@@ -403,6 +420,7 @@ private:
     std::unordered_map<const Type*, llvm::Function*> formatFunctions_;
     std::unordered_map<const Type*, llvm::Function*> equalsFunctions_;
     std::unordered_map<const Type*, llvm::Function*> containsFunctions_;
+    std::unordered_map<std::string, llvm::Constant*> perfSites_;
     llvm::Function* globalInit_ = nullptr;
     std::unordered_set<std::string> reportedUnsupported_;
     llvm::Function* retainFn_ = nullptr;

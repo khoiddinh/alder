@@ -322,6 +322,36 @@ AlderString* alder_str_concat(const AlderString* a, const AlderString* b) {
     return s;
 }
 
+AlderString* alder_str_append(AlderString* a, const AlderString* b) {
+    if (b->len == 0) return a;
+    // Only the caller can see `a`, so it may change in place: strings are values, and nothing
+    // can tell. A string grown this way keeps room to spare (log2 of its capacity, in bytes
+    // after the fields and including the NUL, is in the header's `reserved`), so building a
+    // string by repeated `+=` takes linear time, as in CPython.
+    if (a->header.rc != 1 || (a->header.flags & (RT_SLOW_FLAGS | ALDER_OBJ_FROZEN))) {
+        AlderString* s = alder_str_concat(a, b);
+        rt_release(&a->header);
+        return s;
+    }
+    int64_t a_len = a->len;
+    int64_t b_len = b->len;
+    int same = a == b; // `s += s` (it can't be, as `a` has one reference, but stay safe)
+    uint64_t capacity = a->header.reserved ? (uint64_t)1 << a->header.reserved : (uint64_t)a_len + 1;
+    uint64_t needed = (uint64_t)(a_len + b_len) + 1;
+    if (needed > capacity) {
+        unsigned shift = 4;
+        while (((uint64_t)1 << shift) < needed) ++shift;
+        a = rt_realloc(a, sizeof(AlderString) + ((size_t)1 << shift));
+        a->header.reserved = shift;
+        if (same) b = a;
+    }
+    memcpy(a->data + a_len, b->data, (size_t)b_len);
+    a->len = a_len + b_len;
+    a->chars += same ? a->chars : b->chars;
+    a->data[a->len] = '\0';
+    return a;
+}
+
 int8_t alder_str_eq(const AlderString* a, const AlderString* b) {
     return a == b || (a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0);
 }
@@ -334,7 +364,6 @@ int64_t alder_str_cmp(const AlderString* a, const AlderString* b) {
     return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
 }
 
-/// The byte offset of code point `index` (0 <= index <= chars).
 int8_t alder_str_contains(const AlderString* needle, const AlderString* haystack) {
     if (needle->len == 0) return 1;
     if (needle->len > haystack->len) return 0;
@@ -347,6 +376,7 @@ int8_t alder_str_contains(const AlderString* needle, const AlderString* haystack
     return 0;
 }
 
+/// The byte offset of code point `index` (0 <= index <= chars).
 static int64_t byte_offset(const AlderString* s, int64_t index) {
     if (s->len == s->chars) return index; // ASCII
     int64_t seen = -1;

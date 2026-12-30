@@ -172,20 +172,13 @@ llvm::Value* IRGen::emitDivide(llvm::Value* lhs, llvm::Value* rhs, const Type* t
 }
 
 llvm::Value* IRGen::emitRemainder(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
-    // Python's `%`: the result has the divisor's sign (`-7 % 3 == 2`), and `% 0` is an error.
+    // C's `%`: the result has the dividend's sign (`-7 % 3 == -1`), so `(a / b) * b + a % b`
+    // is always `a`; floats work like `fmod`. `% 0` is an error.
     if (type->is(TypeKind::Float)) {
         checkOrPanic(
             builder_.CreateFCmpOEQ(rhs, llvm::ConstantFP::get(rhs->getType(), 0.0)),
             [&] { emitPanic("modulo by zero", at); }, "mod.by_zero");
-        llvm::Value* zero = llvm::ConstantFP::get(rhs->getType(), 0.0);
-        llvm::Value* r = builder_.CreateFRem(lhs, rhs, "rem"); // the dividend's sign, like C's fmod
-        llvm::Value* signsDiffer =
-            builder_.CreateXor(builder_.CreateFCmpOLT(r, zero), builder_.CreateFCmpOLT(rhs, zero));
-        llvm::Value* adjust = builder_.CreateAnd(builder_.CreateFCmpUNE(r, zero), signsDiffer);
-        r = builder_.CreateSelect(adjust, builder_.CreateFAdd(r, rhs), r);
-        // A zero result takes the divisor's sign too: `-4.0 % 2.0 == 0.0`, `4.0 % -2.0 == -0.0`.
-        llvm::Value* signedZero = builder_.CreateCopySign(zero, rhs);
-        return builder_.CreateSelect(builder_.CreateFCmpOEQ(r, zero), signedZero, r, "mod");
+        return builder_.CreateFRem(lhs, rhs, "mod");
     }
     bool isSigned = type->isSigned;
     auto* constant = dyn_cast<llvm::ConstantInt>(rhs);
@@ -201,11 +194,7 @@ llvm::Value* IRGen::emitRemainder(llvm::Value* lhs, llvm::Value* rhs, const Type
         llvm::Value* minusOne = builder_.CreateICmpEQ(rhs, llvm::ConstantInt::getSigned(rhs->getType(), -1));
         divisor = builder_.CreateSelect(minusOne, llvm::ConstantInt::get(rhs->getType(), 1), rhs);
     }
-    llvm::Value* r = builder_.CreateSRem(lhs, divisor, "rem"); // the dividend's sign
-    llvm::Value* zero = llvm::ConstantInt::get(r->getType(), 0);
-    llvm::Value* signsDiffer = builder_.CreateICmpSLT(builder_.CreateXor(r, divisor), zero);
-    llvm::Value* adjust = builder_.CreateAnd(builder_.CreateICmpNE(r, zero), signsDiffer);
-    return builder_.CreateSelect(adjust, builder_.CreateAdd(r, divisor), r, "mod");
+    return builder_.CreateSRem(lhs, divisor, "mod");
 }
 
 llvm::Value* IRGen::emitShift(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {

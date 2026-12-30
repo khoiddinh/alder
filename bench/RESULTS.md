@@ -1,0 +1,41 @@
+# Benchmark results
+
+Each benchmark is written three times: `name.adr`, `name.cpp` and `name.py`. `make bench` (or `python3 bench/run.py`) builds Alder and C++ at `-O2`, checks that all three print the same checksums, and times them. Compiled programs report the best of 5 runs and Python a single run. `BENCH_ARGS=--no-python` skips Python, which takes about 20 s.
+
+The target (Alder.md, "Benchmarks") is within about 1.5× of C++ and 50–100× faster than Python.
+
+Binary trees needs classes and joins in §10. The threaded counter joins in §22.
+
+## Baseline: end of §9
+
+Apple M3 Pro, Homebrew clang 23.1.7 (`-O2 -ffp-contract=off` for C++), Python 3.13.
+
+| benchmark | Alder | C++ | Alder / C++ | Python | Python / Alder |
+|---|--:|--:|--:|--:|--:|
+| merge_sort | 132 ms | 79 ms | 1.66× | 3514 ms | 27× |
+| nbody | 143 ms | 120 ms | 1.19× | 8850 ms | 62× |
+| spectral_norm | 41 ms | 39 ms | 1.06× | 6544 ms | 160× |
+| string_building | 150 ms | 31 ms | 4.79× | 378 ms | 3× |
+| word_count | 615 ms | 234 ms | 2.63× | 493 ms | 1× |
+
+What the slow ones spend their time on, found with `with perftime(...)` blocks:
+
+- **string_building**: building takes about 110 ms and scanning about 45 ms.
+  - `str(i)` writes into a buffer and then copies it into a new string, so it allocates twice. C++'s `to_string` allocates nothing for short strings.
+  - `for c in s` compares one-character strings through a runtime call.
+  - Before §9, `s += t` copied the whole string each time, so this benchmark took minutes. Now it appends in place when nothing else holds the string.
+- **word_count**: the B-tree count takes 350 ms, the words 120 ms and the hash count 55 ms; the whole C++ program takes 234 ms.
+  - Every comparison inside a B-tree node follows a pointer to the string.
+  - `m[w] = m.get(w, 0) + 1` looks the key up twice. A cache of the last key found makes the second lookup cheap (it brought the B-tree count down from 515 ms).
+  - Making the words has the same two allocations as `str(i)`.
+- **merge_sort**: every `xs[i]` is bounds-checked; not yet profiled further.
+
+Inline, type-specialised maps, bounds-check elimination and a faster allocator are planned in §23 (plan.md).
+
+## History
+
+Re-run at the end of each section. Add a row when a number moves by more than about 10%, and say why.
+
+| after | benchmark | Alder / C++ | note |
+|---|---|--:|---|
+| §9 | all | see above | baseline |

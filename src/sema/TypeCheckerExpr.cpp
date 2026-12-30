@@ -71,14 +71,6 @@ const char* dunderName(BinaryOp op) {
     }
 }
 
-/// Python's `%` on floats: the result has the divisor's sign.
-double pythonFmod(double a, double b) {
-    double r = std::fmod(a, b);
-    if (r != 0 && (r < 0) != (b < 0)) r += b;
-    if (r == 0) r = std::copysign(0.0, b);
-    return r;
-}
-
 std::string int128Str(__int128 v) {
     if (v == 0) return "0";
     bool neg = v < 0;
@@ -431,7 +423,7 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
             case BinaryOp::Div: out.f = a->f / b->f; return out;
             case BinaryOp::Mod:
                 if (b->f == 0) return fail("modulo by zero in a constant");
-                out.f = pythonFmod(a->f, b->f);
+                out.f = std::fmod(a->f, b->f); // the dividend's sign, like the runtime
                 return out;
             default: return std::nullopt;
             }
@@ -452,8 +444,7 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
                 break;
             case BinaryOp::Mod:
                 if (b->i == 0) return fail("modulo by zero in a constant");
-                out.i = a->i % b->i;
-                if (out.i != 0 && (out.i < 0) != (b->i < 0)) out.i += b->i; // the divisor's sign, like Python
+                out.i = a->i % b->i; // the dividend's sign, like the runtime
                 break;
             case BinaryOp::Shl:
                 if (b->i < 0 || b->i >= 64) return fail("shift amount must be between 0 and 63");
@@ -1740,7 +1731,15 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
         return types_.errorType();
     }
     if (n == "perftime") {
-        if (arity(1, 1)) checkExpr(value(0), types_.stringType(), "the label");
+        if (arity(1, 1) && !checkExpr(value(0), types_.stringType(), "the label")->isError()) {
+            // One row in the table per label, so it must be known when compiling.
+            std::optional<ConstValue> label = evalConst(value(0), false);
+            if (label && label->kind == ConstValue::Kind::String)
+                perftimeLabels_[call] = label->s;
+            else
+                diags_.error(value(0)->span, "a `perftime` label must be a constant string")
+                    .help("each label is one row of the timing table; use a string literal or a `const`");
+        }
         if (call != withItem_)
             diags_.error(call->span, "`perftime(...)` is used as `with perftime(\"label\"):`")
                 .help("or put `@perftime` on a function to time every call");

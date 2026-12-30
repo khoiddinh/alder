@@ -1,0 +1,28 @@
+# `perftime` is only a `with` item or a function attribute, and its label is a constant
+# string, one row of the table each.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+const NAME = "named"
+
+fn main() -> void:
+    label = "x"
+    with perftime(NAME):
+        pass
+    with perftime("a" + "b"):
+        pass
+    with perftime(label):
+        pass
+    with perftime(3):
+        pass
+    with t = perftime("bound"):
+        pass
+    perftime("bare")
+
+# CHECK:      perftime.adr:14:19: error: a `perftime` label must be a constant string
+# CHECK-NEXT:   14 |     with perftime(label):
+# CHECK:        help: each label is one row of the timing table; use a string literal or a `const`
+# CHECK:      perftime.adr:16:19: error: the label should be `string`, but it's `int`
+# CHECK:      perftime.adr:18:10: error: `with perftime(...)` doesn't produce a value
+# CHECK:      perftime.adr:20:5: error: `perftime(...)` is used as `with perftime("label"):`
+# CHECK-NOT:  : error:

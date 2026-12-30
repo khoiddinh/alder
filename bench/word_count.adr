@@ -1,0 +1,27 @@
+# Word counting: a million pseudo-random words from a 50,000-word vocabulary, counted in a
+# hash map and in an ordered map.
+const N = 1000000
+const VOCABULARY = 50000
+
+fn words() -> list[string]:
+    out: list[string] = []
+    seed = 7
+    for _ in range(N):
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        out.append("w" + str(seed % VOCABULARY))
+    return out
+
+fn main() -> void:
+    ws = words()
+    counts: map[string, int] = {}
+    for w in ws:
+        counts[w] = counts.get(w, 0) + 1
+    sorted_counts: map{ordered}[string, int] = {}
+    for w in ws:
+        sorted_counts[w] = sorted_counts.get(w, 0) + 1
+    most = 0
+    for _, c in counts.items():
+        if c > most:
+            most = c
+    print(len(counts), len(sorted_counts), most, sorted_counts.first(), sorted_counts.last(),
+          counts == sorted_counts)

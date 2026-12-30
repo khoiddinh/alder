@@ -43,11 +43,23 @@ fn main() -> void:
     m >>>= 60
     print(m)
     # CHECK-NEXT: 15
-    # `%` is Python's: the result has the divisor's sign. The same rules fold constants.
+    # `%` is C's: the result has the dividend's sign, so `(a / b) * b + a % b == a`. Floats work
+    # like `fmod`. Constants fold by the same rules.
     print(7 % 3, -7 % 3, 7 % -3, -7 % -3, 6 % -3)
-    # CHECK-NEXT: 1 2 -2 -1 0
+    # CHECK-NEXT: 1 -1 1 -1 0
+    seven = 7
+    three = 3
+    print(-seven % three, seven % -three, -seven % -three, (-seven / three) * three + -seven % three)
+    # CHECK-NEXT: -1 1 -1 -7
+    const FOLDED = -7 % 3
+    print(FOLDED, -7.5 % 2.0)
+    # CHECK-NEXT: -1 -1.5
     print(7.5 % 2.0, -7.5 % 2.0, 7.5 % -2.0, -4.0 % 2.0, 4.0 % -2.0)
-    # CHECK-NEXT: 1.5 0.5 -0.5 0.0 -0.0
+    # CHECK-NEXT: 1.5 -1.5 1.5 -0.0 0.0
+    half = 7.5
+    two = 2.0
+    print(-half % two, half % -two, -two % two)
+    # CHECK-NEXT: -1.5 1.5 -0.0
     lowest = -9223372036854775807 - 1
     minus_one = -1
     r = 17

@@ -1,0 +1,44 @@
+# Spectral norm: the largest singular value of an infinite matrix, by power iteration
+# (the Benchmarks Game program).
+const N = 1000
+
+fn a(i: int, j: int) -> float:
+    return 1.0 / float((i + j) * (i + j + 1) / 2 + i + 1)
+
+fn times(v: list[float], out: list[float]) -> void:
+    n = len(v)
+    for i in range(n):
+        s = 0.0
+        for j in range(n):
+            s += a(i, j) * v[j]
+        out[i] = s
+
+fn times_transposed(v: list[float], out: list[float]) -> void:
+    n = len(v)
+    for i in range(n):
+        s = 0.0
+        for j in range(n):
+            s += a(j, i) * v[j]
+        out[i] = s
+
+fn times_ata(v: list[float], out: list[float], tmp: list[float]) -> void:
+    times(v, tmp)
+    times_transposed(tmp, out)
+
+fn main() -> void:
+    u: list[float] = []
+    v: list[float] = []
+    tmp: list[float] = []
+    for _ in range(N):
+        u.append(1.0)
+        v.append(0.0)
+        tmp.append(0.0)
+    for _ in range(10):
+        times_ata(u, v, tmp)
+        times_ata(v, u, tmp)
+    vbv = 0.0
+    vv = 0.0
+    for i in range(N):
+        vbv += u[i] * v[i]
+        vv += v[i] * v[i]
+    print(floor(sqrt(vbv / vv) * 1e9))

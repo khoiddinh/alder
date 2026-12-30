@@ -31,6 +31,7 @@ struct Options {
     alder::OutputKind outputKind = alder::OutputKind::Executable;
     unsigned optLevel = 0;
     bool rcStats = false;
+    bool perftime = true;
     bool sanitizeAddress = false;
 };
 
@@ -47,6 +48,7 @@ void printUsage(std::ostream& os) {
           "  --sanitize=address\n"
           "                   build with AddressSanitizer (catches memory errors at run time)\n"
           "  --rc-stats       at exit, print how many heap objects were allocated and freed\n"
+          "  --no-perftime    compile `@perftime` and `with perftime(...)` away\n"
           "\n"
           "debugging:\n"
           "  --dump-tokens    print the token stream and stop\n"
@@ -89,6 +91,8 @@ std::variant<Options, Exit> parseArgs(int argc, char* argv[]) {
             opts.outputKind = alder::OutputKind::LLVMIR;
         } else if (arg == "--rc-stats") {
             opts.rcStats = true;
+        } else if (arg == "--no-perftime") {
+            opts.perftime = false;
         } else if (arg == "--sanitize=address") {
             opts.sanitizeAddress = true;
         } else if (arg.size() == 3 && arg.starts_with("-O") && arg[2] >= '0' && arg[2] <= '3') {
@@ -205,8 +209,9 @@ int main(int argc, char* argv[]) {
     }
 
     llvm::LLVMContext context;
-    std::unique_ptr<llvm::Module> ir = alder::IRGen(context, diags, sources, checker, {.rcStats = opts.rcStats})
-                                           .generate(module, backend->createModule(opts.inputPath, context));
+    std::unique_ptr<llvm::Module> ir =
+        alder::IRGen(context, diags, sources, checker, {.rcStats = opts.rcStats, .perftime = opts.perftime})
+            .generate(module, backend->createModule(opts.inputPath, context));
     diags.printAll(std::cerr);
     if (!ir) return 1;
     if (std::expected<void, std::string> done = backend->emit(*ir); !done) {

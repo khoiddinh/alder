@@ -94,6 +94,11 @@ typedef struct AlderMap {
     char* entries;     // {hash, key, value} each; a hash of 0 marks a removed entry
     // B-tree
     struct AlderBNode* root;
+    // The last key found, so `m[k] = m.get(k, 0) + 1` and `m[k] += 1` search once: valid
+    // while `version` is `cached_version` (no key added or removed since, so nothing moved).
+    int64_t cached_version;
+    char* cached_key; // the key's slot in the map, or NULL
+    char* cached_slot; // what find_slot returned for it
 } AlderMap;
 
 /// A loop's position in a map or set. Generated code keeps it on the stack.
@@ -130,6 +135,9 @@ int64_t alder_pow_i64(int64_t base, int64_t exp, const AlderLoc* loc);
 // ---- strings ----
 AlderString* alder_str_new(const char* data, int64_t len);
 AlderString* alder_str_concat(const AlderString* a, const AlderString* b);
+/// `a + b` for `a += b`: takes over the caller's reference to `a`, and appends in place when
+/// that is the only one. Returns a reference the caller owns.
+AlderString* alder_str_append(AlderString* a, const AlderString* b);
 int8_t alder_str_eq(const AlderString* a, const AlderString* b);
 int64_t alder_str_cmp(const AlderString* a, const AlderString* b);
 /// `needle in haystack`: whether `needle` occurs in `haystack` (the empty string always does).
@@ -181,6 +189,27 @@ int8_t alder_map_next(AlderMap* m, AlderMapIter* it, void** key_out, void** valu
 /// `a == b` by contents; `value_eq` compares two values (NULL for sets). `loc` is passed on to it.
 int8_t alder_map_eq(AlderMap* a, AlderMap* b, int8_t (*value_eq)(const void*, const void*, const AlderLoc*),
                     const AlderLoc* loc);
+
+// ---- timing (§9) ----
+
+/// The totals for one `@perftime` function or `perftime("label")`. Generated code emits one
+/// zero-initialised (apart from `name`) static per site.
+typedef struct AlderPerfSite {
+    const char* name;
+    int64_t calls;
+    uint64_t total_ns;
+    uint64_t min_ns;
+    uint64_t max_ns;
+    struct AlderPerfSite* next; // the runtime's list of sites used
+    int64_t registered;
+} AlderPerfSite;
+
+/// A monotonic clock, in nanoseconds.
+uint64_t alder_perf_now(void);
+/// Add one timing that started at `start` (from `alder_perf_now`).
+void alder_perf_record(AlderPerfSite* site, uint64_t start);
+/// Print the table to stderr (registered to run at exit once anything was timed).
+void alder_perf_report(void);
 
 // ---- reference counting (§8) ----
 // Generated code counts plain objects inline (see IRGen::retainFunction) and calls these for

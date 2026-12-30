@@ -52,6 +52,8 @@ public:
 
     /// The compile-time value of a `const` symbol, if it has one.
     const ConstValue* constValue(Symbol* sym);
+    /// The label of a `perftime("label")` call (checked to be a constant string).
+    const std::string& perftimeLabel(const CallExpr* call) const { return perftimeLabels_.at(call); }
 
     /// A function's parameter and return types (computed during checking; cached).
     const Signature& signature(FuncDecl* fn);
@@ -158,7 +160,8 @@ private:
     std::unordered_map<Symbol*, Signature> constructors_; // synthesized constructors
     Signature errorConstructor_;
     const Expr* forIterable_ = nullptr; // the `for` iterable being checked: only it may be `range(...)`
-    const Expr* withItem_ = nullptr;    // the `with` item being checked: only it may be `perftime(...)`
+    std::unordered_map<const CallExpr*, std::string> perftimeLabels_;
+    const Expr* withItem_ = nullptr; // the `with` item being checked: only it may be `perftime(...)`
 };
 
 } // namespace alder
