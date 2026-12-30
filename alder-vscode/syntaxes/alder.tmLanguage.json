@@ -3,18 +3,36 @@
   "name": "Alder",
   "scopeName": "source.alder",
   "patterns": [
-    { "include": "#comment" },
-    { "include": "#string" },
-    { "include": "#number" },
-    { "include": "#boolean" },
-    { "include": "#keyword" },
-    { "include": "#type" },
-    { "include": "#builtin" },
-    { "include": "#function-def" },
-    { "include": "#operator" },
-    { "include": "#punctuation" },
-		{ "include": "#macro" },
-		{ "include": "#macro-usage" }
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#string"
+    },
+    {
+      "include": "#attribute"
+    },
+    {
+      "include": "#function-declaration"
+    },
+    {
+      "include": "#class-declaration"
+    },
+    {
+      "include": "#interface-declaration"
+    },
+    {
+      "include": "#variable-annotation"
+    },
+    {
+      "include": "#for-binding"
+    },
+    {
+      "include": "#except-clause"
+    },
+    {
+      "include": "#expression"
+    }
   ],
   "repository": {
     "comment": {
@@ -24,87 +42,687 @@
     "string": {
       "name": "string.quoted.double.alder",
       "begin": "\"",
-      "end": "\"",
+      "end": "\"|$",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.alder"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.alder"
+        }
+      },
       "patterns": [
         {
           "name": "constant.character.escape.alder",
+          "match": "\\\\[ntr0\\\\\"]"
+        },
+        {
+          "name": "invalid.illegal.unknown-escape.alder",
           "match": "\\\\."
+        }
+      ]
+    },
+    "invalid": {
+      "patterns": [
+        {
+          "name": "invalid.illegal.single-quoted-string.alder",
+          "match": "'[^']*'?"
+        },
+        {
+          "name": "invalid.illegal.bang.alder",
+          "match": "!(?!=)"
         }
       ]
     },
     "number": {
       "patterns": [
         {
+          "name": "constant.numeric.hex.alder",
+          "match": "\\b0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*\\b"
+        },
+        {
+          "name": "constant.numeric.binary.alder",
+          "match": "\\b0[bB][01](?:_?[01])*\\b"
+        },
+        {
+          "name": "constant.numeric.octal.alder",
+          "match": "\\b0[oO][0-7](?:_?[0-7])*\\b"
+        },
+        {
           "name": "constant.numeric.float.alder",
-          "match": "\\b[0-9]+\\.[0-9]+\\b"
+          "match": "\\b[0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)\\b"
         },
         {
           "name": "constant.numeric.integer.alder",
-          "match": "\\b-?[0-9]+\\b"
+          "match": "\\b[0-9](?:_?[0-9])*\\b"
         }
       ]
     },
-    "boolean": {
-      "name": "constant.language.boolean.alder",
-      "match": "\\b(true|false)\\b"
+    "constant": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.alder",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "constant.language.none.alder",
+          "match": "\\bnone\\b"
+        },
+        {
+          "name": "variable.other.constant.alder",
+          "match": "\\b[A-Z][A-Z0-9_]+\\b"
+        }
+      ]
+    },
+    "attribute": {
+      "match": "(@)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.decorator.alder"
+        },
+        "2": {
+          "name": "entity.name.function.decorator.alder"
+        }
+      }
+    },
+    "type-expression": {
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#sized-type"
+        },
+        {
+          "include": "#type-arguments"
+        },
+        {
+          "name": "support.type.primitive.alder",
+          "match": "\\b(?:int|uint|float|bool|string|void)\\b"
+        },
+        {
+          "name": "support.type.builtin.alder",
+          "match": "\\b(?:list|view|ptr|thread|channel)\\b"
+        },
+        {
+          "name": "storage.type.self.alder",
+          "match": "\\bSelf\\b"
+        },
+        {
+          "name": "keyword.operator.optional.alder",
+          "match": "\\?"
+        },
+        {
+          "name": "keyword.operator.constraint.alder",
+          "match": "\\+"
+        },
+        {
+          "name": "punctuation.separator.comma.alder",
+          "match": ","
+        },
+        {
+          "name": "entity.name.type.alder",
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "sized-type": {
+      "begin": "\\b(int|uint|float)\\s*(\\{)",
+      "beginCaptures": {
+        "1": {
+          "name": "support.type.primitive.alder"
+        },
+        "2": {
+          "name": "punctuation.definition.size.begin.alder"
+        }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.size.end.alder"
+        }
+      },
+      "contentName": "meta.size-modifier.alder",
+      "patterns": [
+        {
+          "include": "#number"
+        },
+        {
+          "include": "#constant"
+        },
+        {
+          "include": "#expression"
+        }
+      ]
+    },
+    "type-arguments": {
+      "begin": "\\[",
+      "end": "\\]",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.type-arguments.begin.alder"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.type-arguments.end.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#type-expression"
+        }
+      ]
+    },
+    "type-parameters": {
+      "begin": "\\[",
+      "end": "\\]",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.type-parameters.begin.alder"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.type-parameters.end.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "begin": ":",
+          "end": "(?=[,\\]])",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.separator.annotation.alder"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#type-expression"
+            }
+          ]
+        },
+        {
+          "name": "punctuation.separator.comma.alder",
+          "match": ","
+        },
+        {
+          "name": "entity.name.type.parameter.alder",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "function-declaration": {
+      "name": "meta.function.alder",
+      "begin": "\\b(?:(static|unsafe|extern)\\s+)?(?:(unsafe|extern)\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "beginCaptures": {
+        "1": {
+          "name": "storage.modifier.alder"
+        },
+        "2": {
+          "name": "storage.modifier.alder"
+        },
+        "3": {
+          "name": "storage.type.function.alder"
+        },
+        "4": {
+          "patterns": [
+            {
+              "name": "support.function.magic.alder",
+              "match": "__\\w+__"
+            },
+            {
+              "name": "entity.name.function.alder",
+              "match": ".+"
+            }
+          ]
+        }
+      },
+      "end": "(:)|$",
+      "endCaptures": {
+        "1": {
+          "name": "punctuation.section.function.begin.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#type-parameters"
+        },
+        {
+          "include": "#parameters"
+        },
+        {
+          "include": "#return-type"
+        },
+        {
+          "include": "#raises-clause"
+        }
+      ]
+    },
+    "parameters": {
+      "name": "meta.function.parameters.alder",
+      "begin": "\\(",
+      "end": "\\)",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.parameters.begin.alder"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.parameters.end.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "name": "storage.modifier.parameter.alder",
+          "match": "\\b(?:final|copy|ref)\\b"
+        },
+        {
+          "name": "variable.language.self.alder",
+          "match": "\\bself\\b"
+        },
+        {
+          "begin": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "end": "(?=[,)])",
+          "beginCaptures": {
+            "1": {
+              "name": "variable.parameter.alder"
+            },
+            "2": {
+              "name": "punctuation.separator.annotation.alder"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#type-expression"
+            }
+          ]
+        },
+        {
+          "name": "punctuation.separator.parameters.alder",
+          "match": ","
+        }
+      ]
+    },
+    "return-type": {
+      "begin": "->",
+      "end": "(?=:|\\braises\\b)|$",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.separator.return-type.alder"
+        }
+      },
+      "contentName": "meta.return-type.alder",
+      "patterns": [
+        {
+          "include": "#type-expression"
+        }
+      ]
+    },
+    "raises-clause": {
+      "begin": "\\braises\\b",
+      "end": "(?=:)|$",
+      "beginCaptures": {
+        "0": {
+          "name": "keyword.other.raises.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#type-expression"
+        }
+      ]
+    },
+    "class-declaration": {
+      "name": "meta.class.alder",
+      "begin": "\\b(class|struct)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "beginCaptures": {
+        "1": {
+          "name": "storage.type.class.alder"
+        },
+        "2": {
+          "name": "entity.name.type.class.alder"
+        }
+      },
+      "end": "(:)|$",
+      "endCaptures": {
+        "1": {
+          "name": "punctuation.section.class.begin.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#type-parameters"
+        },
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.inheritance.begin.alder"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.inheritance.end.alder"
+            }
+          },
+          "contentName": "entity.other.inherited-class.alder",
+          "patterns": [
+            {
+              "include": "#type-expression"
+            }
+          ]
+        },
+        {
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.interfaces.begin.alder"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.interfaces.end.alder"
+            }
+          },
+          "contentName": "entity.other.inherited-class.alder",
+          "patterns": [
+            {
+              "include": "#type-expression"
+            }
+          ]
+        }
+      ]
+    },
+    "interface-declaration": {
+      "name": "meta.interface.alder",
+      "begin": "\\b(interface)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "beginCaptures": {
+        "1": {
+          "name": "storage.type.interface.alder"
+        },
+        "2": {
+          "name": "entity.name.type.interface.alder"
+        }
+      },
+      "end": "(:)|$",
+      "endCaptures": {
+        "1": {
+          "name": "punctuation.section.interface.begin.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#type-parameters"
+        }
+      ]
+    },
+    "variable-annotation": {
+      "begin": "^\\s*(?:(final|const|static)\\s+)?(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?=\\s*[A-Za-z_])",
+      "beginCaptures": {
+        "1": {
+          "name": "storage.modifier.alder"
+        },
+        "2": {
+          "name": "variable.other.declaration.alder"
+        },
+        "3": {
+          "name": "punctuation.separator.annotation.alder"
+        }
+      },
+      "end": "(?==|#)|$",
+      "patterns": [
+        {
+          "include": "#type-expression"
+        }
+      ]
+    },
+    "for-binding": {
+      "begin": "\\bfor\\b",
+      "end": "\\bin\\b",
+      "beginCaptures": {
+        "0": {
+          "name": "keyword.control.loop.alder"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "keyword.control.loop.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "name": "storage.modifier.alder",
+          "match": "\\bref\\b"
+        },
+        {
+          "begin": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "end": "(?=[,)]|\\bin\\b)",
+          "beginCaptures": {
+            "1": {
+              "name": "variable.other.declaration.alder"
+            },
+            "2": {
+              "name": "punctuation.separator.annotation.alder"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#type-expression"
+            }
+          ]
+        },
+        {
+          "name": "variable.other.declaration.alder",
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
+        },
+        {
+          "name": "punctuation.separator.comma.alder",
+          "match": ","
+        },
+        {
+          "name": "punctuation.parenthesis.alder",
+          "match": "[()]"
+        }
+      ]
+    },
+    "except-clause": {
+      "begin": "\\bexcept\\b",
+      "end": "(?=:)|$",
+      "beginCaptures": {
+        "0": {
+          "name": "keyword.control.exception.alder"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "match": "\\b(as)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.control.exception.alder"
+            },
+            "2": {
+              "name": "variable.other.declaration.alder"
+            }
+          }
+        },
+        {
+          "include": "#type-expression"
+        }
+      ]
     },
     "keyword": {
       "patterns": [
         {
-          "name": "keyword.control.alder",
-          "match": "\\b(if|elif|else|for|while|in|return)\\b"
+          "name": "keyword.control.conditional.alder",
+          "match": "\\b(?:if|elif|else|match|case)\\b"
         },
         {
-          "name": "keyword.declaration.alder",
-          "match": "\\b(fn|final)\\b"
+          "name": "keyword.control.loop.alder",
+          "match": "\\b(?:while|for|in|break|continue)\\b"
+        },
+        {
+          "name": "keyword.control.flow.alder",
+          "match": "\\b(?:return|pass)\\b"
+        },
+        {
+          "name": "keyword.control.exception.alder",
+          "match": "\\b(?:try|except|finally|raise|assert|as)\\b"
+        },
+        {
+          "name": "keyword.other.raises.alder",
+          "match": "\\braises\\b"
+        },
+        {
+          "name": "keyword.control.thread.alder",
+          "match": "\\b(?:spawn|daemon)\\b"
+        },
+        {
+          "name": "keyword.control.block.alder",
+          "match": "\\b(?:with|region|unsafe|defer)\\b"
+        },
+        {
+          "name": "storage.type.alder",
+          "match": "\\b(?:fn|class|struct|interface)\\b"
+        },
+        {
+          "name": "storage.modifier.alder",
+          "match": "\\b(?:final|const|static|copy|ref|extern)\\b"
         },
         {
           "name": "keyword.operator.logical.alder",
-          "match": "\\b(and|or|not)\\b"
+          "match": "\\b(?:and|or|not)\\b"
         }
       ]
     },
-    "type": {
+    "with-threads": {
+      "match": "\\b(with)\\s+(threads)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.control.block.alder"
+        },
+        "2": {
+          "name": "support.variable.threads.alder"
+        }
+      }
+    },
+    "language-variable": {
       "patterns": [
         {
-          "name": "storage.type.alder",
-          "match": "\\b(int|float|string|bool|void)\\b"
+          "name": "variable.language.self.alder",
+          "match": "\\bself\\b"
         },
         {
-          "name": "storage.type.list.alder",
-          "match": "\\blist\\b"
+          "name": "variable.language.super.alder",
+          "match": "\\bsuper\\b"
         }
       ]
     },
-    "builtin": {
-      "name": "support.function.builtin.alder",
-      "match": "\\b(print|input|append|pop|len|range|str|int|float|abs|min|max|pow|sqrt|floor|ceil)(?=\\s*\\()"
-    },
-    "function-def": {
+    "builtin-type": {
       "patterns": [
         {
-          "name": "entity.name.function.alder",
-          "match": "(?<=\\bfn\\s)\\b[a-zA-Z_][a-zA-Z0-9_]*\\b"
+          "name": "support.type.primitive.alder",
+          "match": "\\b(?:int|uint|float|bool|string|void)\\b"
+        },
+        {
+          "name": "support.type.builtin.alder",
+          "match": "\\b(?:list|view|ptr|thread|channel)\\b(?=\\s*\\[)"
+        },
+        {
+          "name": "storage.type.self.alder",
+          "match": "\\bSelf\\b"
+        }
+      ]
+    },
+    "function-call": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.alder",
+          "match": "\\b(?:print|input|len|append|pop|range|str|abs|min|max|pow|sqrt|floor|ceil|enumerate|panic|alloc|free|gc_collect|perftime)\\b(?=\\s*[\\[(])"
+        },
+        {
+          "name": "support.function.magic.alder",
+          "match": "\\b__\\w+__\\b"
+        },
+        {
+          "name": "entity.name.type.alder",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b(?=\\s*[\\[(])"
         },
         {
           "name": "entity.name.function.call.alder",
-          "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*(?=\\s*\\()"
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b(?=\\s*\\()"
         }
       ]
+    },
+    "member": {
+      "patterns": [
+        {
+          "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "punctuation.accessor.dot.alder"
+            },
+            "2": {
+              "name": "entity.name.function.member.alder"
+            }
+          }
+        },
+        {
+          "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "punctuation.accessor.dot.alder"
+            },
+            "2": {
+              "name": "variable.other.property.alder"
+            }
+          }
+        }
+      ]
+    },
+    "type-name": {
+      "name": "entity.name.type.alder",
+      "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
     },
     "operator": {
       "patterns": [
         {
-          "name": "keyword.operator.arrow.alder",
+          "name": "punctuation.separator.return-type.alder",
           "match": "->"
+        },
+        {
+          "name": "keyword.operator.bitwise.shift.alder",
+          "match": ">>>|<<|>>"
         },
         {
           "name": "keyword.operator.comparison.alder",
           "match": "==|!=|<=|>=|<|>"
-        },
-        {
-          "name": "keyword.operator.bitshift.alder",
-          "match": ">>>|<<|>>"
         },
         {
           "name": "keyword.operator.arithmetic.alder",
@@ -113,6 +731,10 @@
         {
           "name": "keyword.operator.assignment.alder",
           "match": "="
+        },
+        {
+          "name": "keyword.operator.optional.alder",
+          "match": "\\?"
         }
       ]
     },
@@ -127,32 +749,68 @@
           "match": ","
         },
         {
-          "name": "punctuation.definition.bracket.alder",
-          "match": "[\\[\\]()]"
+          "name": "punctuation.parenthesis.alder",
+          "match": "[()]"
+        },
+        {
+          "name": "punctuation.definition.brackets.alder",
+          "match": "[\\[\\]]"
+        },
+        {
+          "name": "punctuation.definition.braces.alder",
+          "match": "[{}]"
         }
       ]
     },
-		"macro-usage": {
-      "name": "constant.other.macro.alder",
-      "match": "\\b[A-Z][A-Z0-9_]*\\b"
-    },
-		"macro": {
-      "name": "meta.preprocessor.macro.alder",
-      "begin": "\\b(def)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\s+",
-      "beginCaptures": {
-        "1": { "name": "keyword.declaration.alder" },
-        "2": { "name": "entity.name.function.macro.alder" }
-      },
-      "end": "$",
+    "expression": {
       "patterns": [
-        { "include": "#string" },
-        { "include": "#number" },
-        { "include": "#boolean" },
-        { "include": "#builtin" },
-        { "include": "#operator" },
         {
-          "name": "variable.other.alder",
-          "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*\\b"
+          "include": "#comment"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "include": "#invalid"
+        },
+        {
+          "include": "#number"
+        },
+        {
+          "include": "#sized-type"
+        },
+        {
+          "include": "#attribute"
+        },
+        {
+          "include": "#with-threads"
+        },
+        {
+          "include": "#keyword"
+        },
+        {
+          "include": "#language-variable"
+        },
+        {
+          "include": "#builtin-type"
+        },
+        {
+          "include": "#function-call"
+        },
+        {
+          "include": "#member"
+        },
+        {
+          "include": "#constant"
+        },
+        {
+          "include": "#type-name"
+        },
+        {
+          "include": "#operator"
+        },
+        {
+          "include": "#punctuation"
         }
       ]
     }

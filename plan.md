@@ -249,4 +249,5 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
 - [ ] `-g` with `DIBuilder` (lines, locals, class types)
 - [ ] Port remaining legacy behaviours; delete `legacy/`
 - [ ] Update `README.md`, `Alder.md`, VS Code grammar (`alder-vscode/syntaxes/alder.tmLanguage.json`)
+  - *Note:* the VS Code grammar was rewritten for the new syntax after §3 (v0.2.0): every keyword, types in all annotation positions (`int{32}`, `list[T]`, `T?`, generics and constraints, class headers, `raises`, `except`), attributes, and the literal forms. Here it only needs a final pass for anything added later.
 - [ ] Tests: full suite identical at `-O0` and `-O2`

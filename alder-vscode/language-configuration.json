@@ -4,20 +4,33 @@
   },
   "brackets": [
     ["(", ")"],
-    ["[", "]"]
+    ["[", "]"],
+    ["{", "}"]
   ],
   "autoClosingPairs": [
     { "open": "(", "close": ")" },
     { "open": "[", "close": "]" },
-    { "open": "\"", "close": "\"" }
+    { "open": "{", "close": "}" },
+    { "open": "\"", "close": "\"", "notIn": ["string", "comment"] }
   ],
   "surroundingPairs": [
     ["(", ")"],
     ["[", "]"],
+    ["{", "}"],
     ["\"", "\""]
   ],
+  "wordPattern": "[A-Za-z_][A-Za-z0-9_]*|-?\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+)?",
+  "folding": {
+    "offSide": true
+  },
   "indentationRules": {
-    "increaseIndentPattern": ":\\s*$",
-    "decreaseIndentPattern": "^\\s*(elif|else)\\b"
-  }
+    "increaseIndentPattern": "^.*:\\s*(#.*)?$",
+    "decreaseIndentPattern": "^\\s*(elif|else|except|finally)\\b.*:\\s*(#.*)?$"
+  },
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*(?:return|pass|break|continue|raise)\\b.*$",
+      "action": { "indent": "outdent" }
+    }
+  ]
 }

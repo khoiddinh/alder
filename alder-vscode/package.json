@@ -1,8 +1,8 @@
 {
   "name": "alder-language",
   "displayName": "Alder Language",
-  "description": "Syntax highlighting for the Alder language (.adr files)",
-  "version": "0.1.0",
+  "description": "Syntax highlighting for the Alder language (.adr files): keywords, types, generics, classes, and literals",
+  "version": "0.2.0",
   "engines": { "vscode": "^1.75.0" },
   "categories": ["Programming Languages"],
   "contributes": {
@@ -14,6 +14,16 @@
         "configuration": "./language-configuration.json"
       }
     ],
+    "configurationDefaults": {
+      "editor.tokenColorCustomizations": {
+        "textMateRules": [
+          {
+            "scope": "variable.language.self.alder",
+            "settings": { "foreground": "#B267E6", "fontStyle": "italic" }
+          }
+        ]
+      }
+    },
     "grammars": [
       {
         "language": "alder",

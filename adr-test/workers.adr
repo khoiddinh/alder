@@ -1,0 +1,8 @@
+interface Worker:
+    fn work(self) -> void
+
+class Job{Worker}:
+    fn __init__(self, n: int) -> void:
+        self.n = n
+    
+    fn work(self)
