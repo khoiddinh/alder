@@ -26,7 +26,10 @@ llvm::Value* IRGen::emitPrint(CallExpr* call) {
 }
 
 llvm::Value* IRGen::emitStr(llvm::Value* value, const Type* type, SourceSpan at) {
-    if (type->is(TypeKind::String)) return value;
+    if (type->is(TypeKind::String)) { // str(s) is s, with a count of its own
+        emitRetain(value, type);
+        return value;
+    }
     llvm::Value* buf = createSlot(bufTy_, "str.buf");
     builder_.CreateCall(runtime(Runtime::BufInit), {buf});
     emitFormat(buf, value, type, /*quoted=*/false, location(at));

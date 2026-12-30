@@ -141,16 +141,25 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
   - *Note:* `tests/lit/run/{strings,lists,views,input}.adr`; `tests/lit/run/panic/{index,index-store,string-index,pop-empty,view-shrunk,min-empty,assert-message}.adr`.
 
 ## §8. Reference counting
-- [ ] `rt_retain`/`rt_release` with inlinable non-atomic fast path + `SHARED` atomic branch
-- [ ] Cleanup stack: scope exit, `return`, `break`/`continue`, overwrite
-- [ ] Ownership conventions: +1 new/returned values, borrowed params, retain on store (var/list/field/global)
-- [ ] Recursive release via `typeinfo`
-- [ ] Views hold a counted reference to their list
-- [ ] Assignment through a `ref` to a heap-typed slot: retain the new value, release the old one
-- [ ] `--rc-stats`
-- [ ] Deep copy in the runtime (`rt_deep_copy` via `typeinfo`, with a memo table that preserves sharing and cycles); `copy` params and `copy(x)` hand the object over instead of copying when the argument is unique (temporary or last use)
-- [ ] `final` initialisation: freeze in place when the object is uniquely referenced (rc == 1, or last use), otherwise deep-copy then freeze; sets `FROZEN` recursively
-- [ ] Tests: `allocs == frees` across loops, early returns, nested lists, reassignment; `final x = y` copies only when `y` is still used; `copy` params copy only when the argument is still used; deep copy preserves sharing (two slots → one copied object) and nested lists; full suite under `--sanitize=address`
+- [x] `rt_retain`/`rt_release` with inlinable non-atomic fast path + `SHARED` atomic branch
+  - *Note:* the fast path is generated once per program as `alder.retain`/`alder.release` (always inlined). An immortal object (string literal, `const` list) returns at once; those are read-only globals, so at -O1+ the optimiser removes their counting entirely. A plain object's count changes inline. `SHARED` objects (§22) go to `alder_retain_slow`/`alder_release_slow`, which use atomics, and a count reaching zero calls `alder_free`. Release accepts null (a moved-from variable).
+- [x] Cleanup stack: scope exit, `return`, `break`/`continue`, overwrite
+  - *Note:* each block is a scope that owns the counted variables declared in it. Normal exit releases them; `break`/`continue` release the scopes inside the loop, and `return` releases all of them. Temporaries belong to their full expression (`IRGen::FullExpr`) and are released before the statement branches or ends. The paths that are only sometimes evaluated (the right side of `and`/`or`, later operands of a comparison chain) clean up after themselves. A loop's sequence and a string `match` subject are held in a hidden scope variable unless they're a variable no statement can replace.
+- [x] Ownership conventions: +1 new/returned values, borrowed params, retain on store (var/list/field/global)
+  - *Note:* every store goes through `storeValue`, which stores the new value and then releases the old one. A parameter the function reassigns takes a count of its own at entry; `copy` parameters arrive owned. To make borrowing safe, the caller retains an argument for the call's duration when the callee could replace it: a global, a `ref` parameter, a variable passed as `ref` anywhere in the function, or an element (elements are always read with a count of their own). Globals are released at exit (`alder.drop_globals`), so `--rc-stats` balances.
+- [x] Recursive release via `typeinfo`
+  - *Note:* a list's typeinfo says whether its elements hold references. Each such element starts with its object pointer: a string, a list, or a view's list (views stored in lists have typeinfo kind `VIEW`).
+- [x] Views hold a counted reference to their list
+- [x] Assignment through a `ref` to a heap-typed slot: retain the new value, release the old one
+  - *Note:* `ref xs[i]` write-back takes a count for the temporary and hands it back to the list on store.
+- [x] `--rc-stats`
+  - *Note:* prints `rc-stats: N allocated, M freed, K live` to stderr at exit. Also added `--sanitize=address`. It instruments the program with LLVM's AddressSanitizer and links with LLVM's own clang, because Apple's `cc` ships an older ASan runtime. The runtime library itself isn't instrumented yet.
+- [x] Deep copy in the runtime (`rt_deep_copy` via `typeinfo`, with a memo table that preserves sharing and cycles); `copy` params and `copy(x)` hand the object over instead of copying when the argument is unique (temporary or last use)
+  - *Note:* `alder_deep_copy` shares strings (they're immutable) and memoises every list it reaches through another, so a row held twice is copied once. Hand-over is `alder_take_or_copy`, which still copies if the runtime finds anything inside shared (a count above 1). The last-use analysis (`IRGen::analyzeLifetimes`) treats a use as last if no use follows it in the source and it isn't inside a loop that the variable was declared outside of. `return x` always moves a local.
+- [x] `final` initialisation: freeze in place when the object is uniquely referenced (rc == 1, or last use), otherwise deep-copy then freeze; sets `FROZEN` recursively
+  - *Note:* `alder_freeze` uses the same uniqueness check, so `final f = rows` still copies if one of the rows is referenced elsewhere.
+- [x] Tests: `allocs == frees` across loops, early returns, nested lists, reassignment; `final x = y` copies only when `y` is still used; `copy` params copy only when the argument is still used; deep copy preserves sharing (two slots → one copied object) and nested lists; full suite under `--sanitize=address`
+  - *Note:* `tests/lit/run/rc/{scopes,borrowing,copy,final}.adr` check `--rc-stats`, including exact allocation counts where copies are avoided. The `lit-asan` ctest reruns the whole lit suite with `--param sanitize=address`. Tests that check IR text are marked `UNSUPPORTED: asan`.
 
 ## §8b. Maps and sets
 Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `{ordered}` makes them B-trees sorted by key; `{unordered}` is the explicit default.
@@ -301,3 +310,14 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
 - [ ] Update `README.md`, `Alder.md`, VS Code grammar (`alder-vscode/syntaxes/alder.tmLanguage.json`)
   - *Note:* the VS Code grammar was rewritten for the new syntax after §3 (v0.2.0): every keyword, types in all annotation positions (`int{32}`, `list[T]`, `T?`, generics and constraints, class headers, `raises`, `except`), attributes, and the literal forms. Here it only needs a final pass for anything added later.
 - [ ] Tests: full suite identical at `-O0` and `-O2`
+
+## §25. Optional parameters
+- [ ] Syntax: `fn greet(name: string, greeting: string = "hello") -> void`. A default can be given only to trailing parameters (an error points at the first parameter without one after a default). Parser, AST (`Param::defaultValue`), `--dump-ast`.
+- [ ] Defaults are evaluated **at each call** that omits the argument, not once at definition. This avoids Python's shared mutable default (`def f(xs=[])`): every call gets a fresh `[]`. A default may refer to earlier parameters (`fn slice(xs: list[int], stop: int = len(xs))`) and to globals and constants.
+- [ ] Rules: `ref` parameters can't have a default (there's no caller variable to refer to). `final` and `copy` parameters can. A default must have the parameter's type (same inference as a variable's initialiser, so `x: float = 1` is fine).
+- [ ] Calls: fewer arguments than parameters is allowed down to the number without defaults. Errors name the missing parameter ("`greet` needs `name`") or the extra argument.
+- [ ] Keyword arguments: `greet("ann", greeting="hi")`, so a later default can be given without the ones before it. They come after positional arguments, each parameter at most once. They work for any parameter, not just ones with defaults.
+- [ ] Interaction with other features: methods (§10, incl. `self`), generics (§14, a default's type is checked per instantiation), `spawn f(...)` (§22), interfaces (a method's defaults must match the interface's), function values if added later.
+- [ ] Codegen: the caller fills in omitted arguments by emitting the default expression in the callee's parameter scope, so `ref`/borrowing/ownership rules apply to it as to any argument. No runtime cost when every argument is given.
+- [ ] Docs: `Alder.md` functions section (defaults, keyword arguments, per-call evaluation vs Python), VS Code grammar for `name=` in calls
+- [ ] Tests: parser (defaults, keyword args, errors for non-trailing defaults); type checker (default type mismatch, `ref` with default, missing/extra/duplicate/unknown keyword arguments, default referring to an earlier parameter); run tests (omitted args, keyword args out of order, mutable default is fresh per call with `--rc-stats` balanced)

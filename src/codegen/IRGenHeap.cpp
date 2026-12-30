@@ -21,7 +21,7 @@ namespace {
 constexpr unsigned kStringChars = 2;
 constexpr unsigned kListLen = 1, kListCap = 2, kListData = 3;
 constexpr unsigned kViewList = 0, kViewStart = 1, kViewLen = 2;
-constexpr uint32_t kKindList = 2, kObjImmortal = 8;
+constexpr uint32_t kKindList = 2, kKindView = 3, kObjImmortal = 8;
 
 int64_t countCodePoints(const std::string& text) {
     int64_t n = 0;
@@ -50,8 +50,9 @@ llvm::Constant* IRGen::stringLiteral(const std::string& text) {
     llvm::Constant* value = llvm::ConstantStruct::get(
         literalTy, {header, builder_.getInt64(text.size()), builder_.getInt64(countCodePoints(text)),
                     llvm::ConstantDataArray::getString(context_, text, /*AddNull=*/true)});
-    // Not marked constant: §8's reference counting may still touch the header of any object.
-    auto* g = new llvm::GlobalVariable(*module_, literalTy, /*isConstant=*/false, llvm::GlobalValue::PrivateLinkage,
+    // Read-only: counting never writes to an immortal object, and the optimiser can then see
+    // the flag and drop the counting altogether.
+    auto* g = new llvm::GlobalVariable(*module_, literalTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
                                        value, ".str.obj");
     g->setAlignment(llvm::Align(8));
     return stringLiterals_[text] = g;
@@ -66,12 +67,25 @@ llvm::Constant* IRGen::typeInfo(const Type* listType) {
         elemInfo = module_->getOrInsertGlobal("alder_string_type", typeInfoTy_);
     else if (elem->is(TypeKind::List))
         elemInfo = typeInfo(elem);
+    else if (elem->is(TypeKind::View)) // the runtime only needs to know it holds a list
+        elemInfo = viewTypeInfo(elem);
     llvm::Constant* value = llvm::ConstantStruct::get(typeInfoTy_, {cString(listType->str()),
                                                                     builder_.getInt32(kKindList), builder_.getInt32(0),
                                                                     builder_.getInt64(sizeOf(lower(elem))), elemInfo});
     auto* g = new llvm::GlobalVariable(*module_, typeInfoTy_, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
                                        value, "alder.type." + listType->str());
     return typeInfos_[listType] = g;
+}
+
+llvm::Constant* IRGen::viewTypeInfo(const Type* viewType) {
+    auto it = typeInfos_.find(viewType);
+    if (it != typeInfos_.end()) return it->second;
+    llvm::Constant* value = llvm::ConstantStruct::get(
+        typeInfoTy_, {cString(viewType->str()), builder_.getInt32(kKindView), builder_.getInt32(0),
+                      builder_.getInt64(sizeOf(viewTy_)), llvm::ConstantPointerNull::get(builder_.getPtrTy())});
+    auto* g = new llvm::GlobalVariable(*module_, typeInfoTy_, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+                                       value, "alder.type." + viewType->str());
+    return typeInfos_[viewType] = g;
 }
 
 // ============================================================================
@@ -81,7 +95,7 @@ llvm::Constant* IRGen::typeInfo(const Type* listType) {
 llvm::Value* IRGen::emitListLiteral(ListLiteralExpr* list) {
     const Type* type = list->type;
     std::vector<llvm::Value*> items;
-    for (Expr* e : list->elements) items.push_back(emitExprAs(e, type->elem));
+    for (Expr* e : list->elements) items.push_back(emitOwned(e, type->elem)); // the list keeps them
     llvm::Value* result = builder_.CreateCall(
         runtime(Runtime::ListNew), {typeInfo(type), builder_.getInt64(static_cast<int64_t>(items.size()))}, "list");
     if (!items.empty()) {
@@ -89,7 +103,7 @@ llvm::Value* IRGen::emitListLiteral(ListLiteralExpr* list) {
         llvm::Value* data =
             builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, result, kListData));
         for (size_t i = 0; i < items.size(); ++i)
-            storeValue(items[i], builder_.CreateConstInBoundsGEP1_64(elemTy, data, i), type->elem);
+            builder_.CreateStore(items[i], builder_.CreateConstInBoundsGEP1_64(elemTy, data, i));
         builder_.CreateStore(builder_.getInt64(static_cast<int64_t>(items.size())),
                              builder_.CreateStructGEP(listTy_, result, kListLen));
     }
@@ -183,7 +197,10 @@ llvm::Value* IRGen::emitIndex(IndexExpr* index) {
         return builder_.CreateCall(runtime(Runtime::StrIndex),
                                    {baseValue, toIndex(indexValue, i->type), location(index->span)}, "char");
     llvm::Value* address = elementAddress(baseValue, base->type, indexValue, i->type, index->span);
-    return builder_.CreateLoad(lower(base->type->elem), address, "item");
+    llvm::Value* item = builder_.CreateLoad(lower(base->type->elem), address, "item");
+    // An element is read with a count of its own: the list could drop it while it's in use.
+    if (isCounted(index->type)) emitRetain(item, index->type);
+    return item;
 }
 
 std::pair<llvm::Value*, llvm::Value*> IRGen::sliceBounds(llvm::Value* len, SliceExpr* slice) {
@@ -227,7 +244,8 @@ llvm::Value* IRGen::emitSlice(SliceExpr* slice) {
     auto [start, count] = sliceBounds(len, slice);
     llvm::Value* first = builder_.CreateAdd(offset, start);
 
-    if (slice->isView) { // xs{a:b}: a window, nothing copied
+    if (slice->isView) { // xs{a:b}: a window, nothing copied; it counts its list
+        builder_.CreateCall(refCountFunction(true), {list});
         llvm::Value* view = llvm::PoisonValue::get(viewTy_);
         view = builder_.CreateInsertValue(view, list, kViewList);
         view = builder_.CreateInsertValue(view, first, kViewStart);
@@ -238,22 +256,8 @@ llvm::Value* IRGen::emitSlice(SliceExpr* slice) {
 }
 
 llvm::Value* IRGen::emitCopy(CopyExpr* copy) {
-    Expr* operand = copy->operand;
-    llvm::Value* value = emitExpr(operand);
-    const Type* type = operand->type;
-    if (!type->is(TypeKind::List) && !type->is(TypeKind::View)) return value; // plain values and strings
-    // One level deep: the elements are plain values or strings (the support check sends nested
-    // lists to §8's deep copy).
-    if (type->is(TypeKind::List)) {
-        llvm::Value* len = emitLen(value, type);
-        return builder_.CreateCall(runtime(Runtime::ListCopyRange), {value, builder_.getInt64(0), len}, "copy");
-    }
-    sequence(value, type, location(copy->span));
-    return builder_.CreateCall(runtime(Runtime::ListCopyRange),
-                               {builder_.CreateExtractValue(value, kViewList),
-                                builder_.CreateExtractValue(value, kViewStart),
-                                builder_.CreateExtractValue(value, kViewLen)},
-                               "copy");
+    if (!isCounted(copy->type)) return emitExpr(copy->operand); // a plain value
+    return emitCopyOf(copy->operand, copy->type);
 }
 
 llvm::Value* IRGen::emitLen(llvm::Value* value, const Type* type) {
@@ -277,7 +281,7 @@ void IRGen::emitAppend(llvm::Value* list, llvm::Value* element, const Type* list
     builder_.CreateBr(store);
     enter(store);
     llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, list, kListData));
-    storeValue(element, builder_.CreateInBoundsGEP(lower(listType->elem), data, len), listType->elem);
+    builder_.CreateStore(element, builder_.CreateInBoundsGEP(lower(listType->elem), data, len)); // takes its count
     builder_.CreateStore(builder_.CreateAdd(len, builder_.getInt64(1)), lenPtr);
 }
 
@@ -329,12 +333,6 @@ llvm::Value* IRGen::emitConcat(llvm::Value* lhs, llvm::Value* rhs, const Type* t
     return builder_.CreateCall(runtime(Runtime::ListConcat), {lhs, rhs}, "concat");
 }
 
-void IRGen::storeValue(llvm::Value* value, llvm::Value* address, const Type* type) {
-    // §8 retains `value` and releases what `address` held before, for heap types.
-    (void)type;
-    builder_.CreateStore(value, address);
-}
-
 // ============================================================================
 // Loops over strings, lists and views
 // ============================================================================
@@ -360,15 +358,19 @@ void IRGen::emitSequenceLoop(llvm::Value* seqValue, const Type* seqType, SourceS
     builder_.CreateCondBr(builder_.CreateICmpSLT(i, len), bodyBlock, end);
 
     enter(bodyBlock);
-    llvm::Value* element;
-    if (seqType->is(TypeKind::String))
+    llvm::Value* element; // with a count of its own, for the loop variable
+    if (seqType->is(TypeKind::String)) {
         element = builder_.CreateCall(runtime(Runtime::StrIndex), {seqValue, i, location(at)}, "char");
-    else
+    } else {
         element = builder_.CreateLoad(lower(seqType->elem), elementAddress(seqValue, seqType, i, nullptr, at), "item");
+        if (isCounted(seqType->elem)) emitRetain(element, seqType->elem);
+    }
     {
-        LoopTargets targets{end, inc};
+        LoopTargets targets{end, inc, fn_->scopes.size()};
         llvm::SaveAndRestore inLoop(fn_->loop, &targets);
+        pushScope(); // one iteration's: the loop variable and the body's variables
         body(i, element);
+        popScope();
     }
     if (blockOpen()) builder_.CreateBr(inc);
 

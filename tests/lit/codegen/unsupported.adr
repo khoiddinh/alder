@@ -14,13 +14,9 @@ fn first(xs: list[int?]) -> void:
 # CHECK: note: code generation for this is planned in §11 of plan.md
 
 fn main() -> void:
-    grid = [[1, 2], [3]]
-    snapshot = copy(grid)
-    again = copy(grid)
     n = int("42")
-# CHECK: unsupported.adr:[[@LINE-3]]:16: error: copying nested lists can't be compiled yet
-# CHECK: note: code generation for this is planned in §8 of plan.md
-# CHECK-NOT: copying nested lists
-# CHECK: unsupported.adr:[[@LINE-4]]:9: error: converting strings to numbers (it can raise `ValueError`) can't be compiled yet
+    m = int("7")
+# CHECK: unsupported.adr:[[@LINE-2]]:9: error: converting strings to numbers (it can raise `ValueError`) can't be compiled yet
 # CHECK: note: code generation for this is planned in §12 of plan.md
-# CHECK: 4 errors and 3 warnings generated.
+# CHECK-NOT: converting strings
+# CHECK: 3 errors and 2 warnings generated.

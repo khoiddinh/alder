@@ -1,6 +1,8 @@
 # Globals are internal LLVM globals set by an initialiser that the C `main` calls first;
 # constants are folded into their uses and get no storage.
 #
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
 # RUN: %alderc %s --emit-llvm -o - | %FileCheck %s
 
 const LIMIT = 10

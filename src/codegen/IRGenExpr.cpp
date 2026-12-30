@@ -34,7 +34,7 @@ double floatLiteralValue(const FloatLiteralExpr* lit) {
 
 } // namespace
 
-llvm::Value* IRGen::emitExpr(Expr* expr) {
+llvm::Value* IRGen::emitRaw(Expr* expr) {
     switch (expr->kind()) {
     case NodeKind::IntLiteral:
     case NodeKind::FloatLiteral:
@@ -55,12 +55,6 @@ llvm::Value* IRGen::emitExpr(Expr* expr) {
     case NodeKind::Call: return emitCall(cast<CallExpr>(expr));
     default: llvm_unreachable("expression rejected by checkSupported");
     }
-}
-
-llvm::Value* IRGen::emitExprAs(Expr* expr, const Type* target) {
-    llvm::Value* value = emitExpr(expr);
-    if (target && target->is(TypeKind::View) && expr->type->is(TypeKind::List)) return listToView(value);
-    return value;
 }
 
 llvm::Value* IRGen::emitLiteral(Expr* expr) {
@@ -98,9 +92,8 @@ llvm::Constant* IRGen::emitConstant(const ConstValue& value, const Type* type) {
                         llvm::ConstantPointerNull::get(builder_.getPtrTy()), typeInfo(type),
                         builder_.getInt32(8 /* ALDER_OBJ_IMMORTAL */), builder_.getInt32(0)});
         llvm::Constant* n = builder_.getInt64(items.size());
-        auto* list =
-            new llvm::GlobalVariable(*module_, listTy_, /*isConstant=*/false, llvm::GlobalValue::PrivateLinkage,
-                                     llvm::ConstantStruct::get(listTy_, {header, n, n, data}), ".const.list");
+        auto* list = new llvm::GlobalVariable(*module_, listTy_, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+                                              llvm::ConstantStruct::get(listTy_, {header, n, n, data}), ".const.list");
         return list;
     }
     }
@@ -201,7 +194,7 @@ llvm::Value* IRGen::emitLogical(BinaryExpr* bin) {
     else
         builder_.CreateCondBr(lhs, end, rhsBlock);
     enter(rhsBlock);
-    llvm::Value* rhs = emitExpr(bin->rhs);
+    llvm::Value* rhs = emitCondition(bin->rhs); // its temporaries only exist on this path
     llvm::BasicBlock* rhsEnd = builder_.GetInsertBlock();
     builder_.CreateBr(end);
     enter(end);
@@ -250,16 +243,34 @@ llvm::Value* IRGen::emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs,
 
 llvm::Value* IRGen::emitCompareChain(CompareChainExpr* chain) {
     // `a < b < c` is `a < b and b < c`, with `b` evaluated once.
+    std::vector<Expr*>& operands = chain->operands;
+    bool counted = isCounted(operands[0]->type);
     llvm::BasicBlock* end = newBlock("chain.end");
     std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> results;
-    // Each operand is evaluated once; a list compared with a view is viewed for that comparison.
-    std::vector<Expr*>& operands = chain->operands;
+    // Counted operands after the first are only evaluated on some paths, so each is held in a
+    // slot (null until evaluated) and all are released where the paths meet.
+    std::vector<Counted> held;
+    if (counted)
+        for (size_t k = 1; k < operands.size(); ++k) {
+            llvm::Type* type = lower(operands[k]->type);
+            llvm::AllocaInst* slot = createSlot(type, "chain.operand");
+            builder_.CreateStore(llvm::Constant::getNullValue(type), slot);
+            held.push_back({slot, operands[k]->type});
+        }
     llvm::Value* left = emitExpr(operands[0]);
     for (size_t k = 0; k < chain->ops.size(); ++k) {
-        llvm::Value* right = emitExpr(operands[k + 1]);
-        const Type* type = comparedType(operands[k]->type, operands[k + 1]->type);
+        Expr* rightExpr = operands[k + 1];
+        llvm::Value* right;
+        if (counted) {
+            FullExpr full(*this);
+            right = emitOwned(rightExpr, nullptr);
+            builder_.CreateStore(right, held[k].value);
+        } else {
+            right = emitExpr(rightExpr);
+        }
+        const Type* type = comparedType(operands[k]->type, rightExpr->type);
         llvm::Value* l = type != operands[k]->type ? listToView(left) : left;
-        llvm::Value* r = type != operands[k + 1]->type ? listToView(right) : right;
+        llvm::Value* r = type != rightExpr->type ? listToView(right) : right;
         llvm::Value* holds = emitCompare(chain->ops[k], l, r, type, chain->span);
         if (k + 1 == chain->ops.size()) {
             results.emplace_back(holds, builder_.GetInsertBlock());
@@ -275,6 +286,7 @@ llvm::Value* IRGen::emitCompareChain(CompareChainExpr* chain) {
     enter(end);
     llvm::PHINode* phi = builder_.CreatePHI(builder_.getInt1Ty(), static_cast<unsigned>(results.size()), "chain");
     for (auto [value, block] : results) phi->addIncoming(value, block);
+    for (Counted& h : held) emitRelease(builder_.CreateLoad(lower(h.type), h.value), h.type);
     return phi;
 }
 
@@ -288,7 +300,7 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
     if (auto* member = dyn_cast<MemberExpr>(call->callee)) { // xs.append(v), xs.pop(), xs.pop(i)
         if (member->member == "append") {
             llvm::Value* list = emitExpr(member->base);
-            emitAppend(list, emitExprAs(call->args[0].value, member->base->type->elem), member->base->type);
+            emitAppend(list, emitOwned(call->args[0].value, member->base->type->elem), member->base->type);
             return nullptr;
         }
         return emitPop(call);
@@ -329,24 +341,19 @@ llvm::Value* IRGen::emitUserCall(CallExpr* call, FuncDecl* fn) {
                 llvm::Value* i = emitExpr(index->indices[0]);
                 llvm::Value* address = elementAddress(base, seqType, i, index->indices[0]->type, index->span);
                 llvm::Value* temp = createSlot(lower(seqType->elem), "ref.temp");
-                builder_.CreateStore(builder_.CreateLoad(lower(seqType->elem), address), temp);
+                llvm::Value* element = builder_.CreateLoad(lower(seqType->elem), address);
+                if (isCounted(seqType->elem)) emitRetain(element, seqType->elem); // the temporary's count
+                builder_.CreateStore(element, temp);
                 writeBacks.push_back({temp, base, i, index});
                 args.push_back(temp);
             } else {
                 args.push_back(slotFor(cast<NameExpr>(arg)->symbol)); // the variable's own storage
             }
             break;
-        case ParamMode::Copy: {
-            // The callee gets its own copy of a list (one level deep; nested lists need §8).
-            llvm::Value* value = emitExprAs(arg, paramType);
-            if (paramType->is(TypeKind::List)) {
-                Sequence seq = sequence(value, paramType, location(arg->span));
-                value = builder_.CreateCall(runtime(Runtime::ListCopyRange), {value, builder_.getInt64(0), seq.len},
-                                            "copy");
-            }
-            args.push_back(value);
+        case ParamMode::Copy:
+            // The callee gets a deep copy it owns, or the object itself if nothing else can see it.
+            args.push_back(isCounted(paramType) ? emitCopyOf(arg, paramType) : emitExpr(arg));
             break;
-        }
         case ParamMode::Default:
         case ParamMode::Final: args.push_back(emitExprAs(arg, paramType)); break;
         }
@@ -455,10 +462,13 @@ llvm::Value* IRGen::emitMinMax(CallExpr* call, bool isMin) {
         builder_.CreateStore(builder_.CreateAdd(i, builder_.getInt64(1)), counter);
         builder_.CreateBr(cond);
         enter(end);
-        return builder_.CreateLoad(elemTy, best, fname);
+        llvm::Value* result = builder_.CreateLoad(elemTy, best, fname);
+        if (isCounted(type)) emitRetain(result, type); // an element: take a count of its own
+        return result;
     }
     llvm::Value* result = emitExpr(first);
     for (size_t i = 1; i < call->args.size(); ++i) result = pick(result, emitExpr(call->args[i].value));
+    if (isCounted(type)) emitRetain(result, type); // one of the arguments, which are borrowed
     return result;
 }
 

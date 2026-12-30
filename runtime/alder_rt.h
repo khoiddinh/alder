@@ -12,6 +12,7 @@
 enum {
     ALDER_KIND_STRING = 1,
     ALDER_KIND_LIST = 2,
+    ALDER_KIND_VIEW = 3, // only as a list's element type: {list*, start, len}
 };
 
 /// Describes one heap type. Every object points at its type's info. Generated code emits one
@@ -21,7 +22,9 @@ typedef struct AlderTypeInfo {
     uint32_t kind;                     // ALDER_KIND_*
     uint32_t reserved;
     int64_t elem_size;                 // lists: bytes per element
-    const struct AlderTypeInfo* elem;  // lists: the element type when elements are heap objects, else NULL
+    // Lists: the element type when elements hold a counted reference, else NULL. Such an element
+    // starts with its object pointer (a string, a list, or a view's list).
+    const struct AlderTypeInfo* elem;
 } AlderTypeInfo;
 
 // ---- objects ----
@@ -100,6 +103,25 @@ AlderList* alder_list_concat(const AlderList* a, const AlderList* b);
 void alder_list_extend(AlderList* dst, const AlderList* src, int64_t start, int64_t count);
 void alder_list_remove(AlderList* list, int64_t index);
 
+// ---- reference counting (§8) ----
+// Generated code counts plain objects inline (see IRGen::retainFunction) and calls these for
+// the rest: shared or immortal objects, and objects whose count reaches zero.
+void alder_retain_slow(AlderObject* obj);
+void alder_release_slow(AlderObject* obj);
+/// Free an object whose count reached zero, releasing everything it holds.
+void alder_free(AlderObject* obj);
+/// A deep copy (+1), preserving sharing inside the copied structure. Strings are immutable,
+/// so they're shared rather than copied.
+AlderObject* alder_deep_copy(AlderObject* obj);
+/// Takes one count on `obj`. Returns it if nothing else can see it or anything inside it,
+/// else a deep copy (releasing `obj`). This is how `copy` hands an object over for free.
+AlderObject* alder_take_or_copy(AlderObject* obj);
+/// Takes one count on `obj` and returns it frozen: in place if nothing else can see it, else
+/// a frozen deep copy.
+AlderObject* alder_freeze(AlderObject* obj);
+/// `--rc-stats`: print the allocation and free counts to stderr.
+void alder_rc_stats(void);
+
 // ---- formatting (print and str) ----
 void alder_buf_init(AlderBuf* buf);
 void alder_buf_lit(AlderBuf* buf, const char* s, int64_t len);
@@ -115,5 +137,6 @@ AlderString* alder_buf_to_string(AlderBuf* buf);
 
 // ---- statistics ----
 int64_t alder_alloc_count(void);
+int64_t alder_free_count(void);
 
 #endif

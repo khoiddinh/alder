@@ -57,15 +57,11 @@ CallExpr* builtinCall(Expr* expr, const char* name) {
     return callee && isBuiltin(callee->symbol, name) ? call : nullptr;
 }
 
-bool isSequence(const Type* t) { return t->is(TypeKind::List) || t->is(TypeKind::View); }
-
-/// Whether copying a value of this type needs a deep copy (§8) rather than copying one level.
-bool needsDeepCopy(const Type* t) { return isSequence(t) && isSequence(t->elem); }
-
 } // namespace
 
-IRGen::IRGen(llvm::LLVMContext& context, DiagnosticEngine& diags, const SourceManager& sources, TypeChecker& checker)
-    : context_(context), diags_(diags), sources_(sources), checker_(checker), builder_(context) {}
+IRGen::IRGen(llvm::LLVMContext& context, DiagnosticEngine& diags, const SourceManager& sources, TypeChecker& checker,
+             Options options)
+    : context_(context), diags_(diags), sources_(sources), checker_(checker), options_(options), builder_(context) {}
 
 // ============================================================================
 // Support check
@@ -143,10 +139,7 @@ bool IRGen::supportedFunction(FuncDecl* fn) {
     size_t i = 0;
     for (const Param& p : fn->params) {
         if (p.isSelf) continue;
-        const Type* t = sig.params[i];
-        ok &= supportedType(t, p.span);
-        if (sig.modes[i] == ParamMode::Copy && needsDeepCopy(t))
-            ok &= unsupported(p.span, "`copy` parameters of nested lists", "§8");
+        ok &= supportedType(sig.params[i], p.span);
         ++i;
     }
     ok &= supportedType(sig.ret, fn->returnType ? fn->returnType->span : fn->nameSpan);
@@ -309,12 +302,7 @@ bool IRGen::supportedExpr(Expr* expr) {
         return unsupported(expr->span, "fields", "§10");
     }
     case NodeKind::Try: return unsupported(expr->span, "errors (`raise`, `try`)", "§12");
-    case NodeKind::Copy: {
-        Expr* operand = cast<CopyExpr>(expr)->operand;
-        if (!supportedExpr(operand)) return false;
-        if (needsDeepCopy(operand->type)) return unsupported(expr->span, "copying nested lists", "§8");
-        return true;
-    }
+    case NodeKind::Copy: return supportedExpr(cast<CopyExpr>(expr)->operand);
     case NodeKind::Spawn: return unsupported(expr->span, "threads", "§22");
     case NodeKind::Sized:
     case NodeKind::ErrorExpr: return false; // the type checker reported it
@@ -377,14 +365,9 @@ bool IRGen::supportedCall(CallExpr* call) {
     switch (sym->kind) {
     case SymbolKind::Function: {
         bool ok = true;
-        const Signature& sig = checker_.signature(cast<FuncDecl>(sym->decl));
-        for (size_t i = 0; i < call->args.size(); ++i) {
-            Expr* v = call->args[i].value;
-            if (call->args[i].isRef && isa<MemberExpr>(v))
-                ok &= unsupported(v->span, "passing a field as `ref`", "§10");
-            if (sig.modes[i] == ParamMode::Copy && needsDeepCopy(sig.params[i]))
-                ok &= unsupported(v->span, "`copy` parameters of nested lists", "§8");
-        }
+        for (CallArg& a : call->args)
+            if (a.isRef && isa<MemberExpr>(a.value))
+                ok &= unsupported(a.value->span, "passing a field as `ref`", "§10");
         return args() && ok;
     }
     case SymbolKind::Class: return unsupported(call->span, "classes", "§10");
@@ -427,7 +410,8 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* module, std::unique_pt
     emitGlobalInitializer(module);
     for (Node* item : module->items)
         if (auto* fn = dyn_cast<FuncDecl>(item)) emitFunction(fn);
-    emitEntryPoint(userMain);
+    llvm::Function* dropGlobals = emitDropGlobals(module);
+    emitEntryPoint(userMain, dropGlobals);
     return std::move(module_);
 }
 
@@ -493,48 +477,91 @@ void IRGen::emitGlobalInitializer(ModuleNode* module) {
     llvm::SaveAndRestore current(fn_, &state);
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", globalInit_));
     // In file order: a global's initializer may only use globals above it.
-    for (auto [sym, init] : globals) storeValue(emitExprAs(init, sym->type), slotFor(sym), sym->type);
+    for (auto [sym, init] : globals) {
+        FullExpr full(*this);
+        llvm::Value* value = emitOwned(init, sym->type);
+        if (sym->storage == Storage::Final) value = emitFreeze(value, sym->type);
+        builder_.CreateStore(value, slotFor(sym));
+    }
     builder_.CreateRetVoid();
+}
+
+llvm::Function* IRGen::emitDropGlobals(ModuleNode* module) {
+    std::vector<Symbol*> counted;
+    for (Node* item : module->items) {
+        Symbol* sym = nullptr;
+        if (auto* decl = dyn_cast<VarDeclStmt>(item); decl && decl->storage != Storage::Const)
+            sym = decl->symbol;
+        else if (auto* assign = dyn_cast<AssignStmt>(item))
+            sym = assign->declared;
+        if (sym && isCounted(sym->type)) counted.push_back(sym);
+    }
+    if (counted.empty()) return nullptr;
+    auto* f = llvm::Function::Create(llvm::FunctionType::get(builder_.getVoidTy(), false),
+                                     llvm::Function::InternalLinkage, "alder.drop_globals", module_.get());
+    FunctionState state{f, "the global variables", nullptr};
+    llvm::SaveAndRestore current(fn_, &state);
+    builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
+    for (auto it = counted.rbegin(); it != counted.rend(); ++it) // in reverse order of creation
+        emitRelease(builder_.CreateLoad(lower((*it)->type), slotFor(*it)), (*it)->type);
+    builder_.CreateRetVoid();
+    return f;
 }
 
 void IRGen::emitFunction(FuncDecl* fn) {
     llvm::Function* f = functions_.at(fn);
     const Signature& sig = checker_.signature(fn);
     FunctionState state{f, fn->name, sig.ret};
+    state.lifetimes = analyzeLifetimes(fn);
     llvm::SaveAndRestore current(fn_, &state);
 
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
+    pushScope(); // the parameters the function owns
     size_t i = 0;
     for (const Param& p : fn->params) {
         llvm::Argument* arg = f->getArg(i);
-        if (sig.modes[i] == ParamMode::Ref) {
+        ParamMode mode = sig.modes[i++];
+        if (mode == ParamMode::Ref) {
             slots_[p.symbol] = arg; // already the address of the caller's variable
-        } else {
-            llvm::AllocaInst* slot = createSlot(arg->getType(), p.name + ".addr");
-            builder_.CreateStore(arg, slot);
-            slots_[p.symbol] = slot;
+            continue;
         }
-        ++i;
+        llvm::AllocaInst* slot = createSlot(arg->getType(), p.name + ".addr");
+        slots_[p.symbol] = slot;
+        const Type* type = p.symbol->type;
+        // Arguments are borrowed from the caller, except `copy` ones, which are handed over.
+        // A parameter the function assigns to takes a count of its own first, since
+        // assigning releases the old value.
+        if (isCounted(type) && mode != ParamMode::Copy && state.lifetimes.reassigned.count(p.symbol))
+            emitRetain(arg, type);
+        if (isCounted(type) && (mode == ParamMode::Copy || state.lifetimes.reassigned.count(p.symbol)))
+            initVariable(p.symbol, arg);
+        else
+            builder_.CreateStore(arg, slot);
     }
 
     emitBlock(fn->body);
     if (blockOpen()) {
         // The type checker made sure non-void functions return on every path.
-        if (sig.ret->is(TypeKind::Void))
+        if (sig.ret->is(TypeKind::Void)) {
+            popScope();
             builder_.CreateRetVoid();
-        else
+        } else {
             builder_.CreateUnreachable();
+        }
     }
     llvm::EliminateUnreachableBlocks(*f);
 }
 
-void IRGen::emitEntryPoint(FuncDecl* userMain) {
-    // The C entry point: initialise globals, run the program's `main`, return its exit code.
+void IRGen::emitEntryPoint(FuncDecl* userMain, llvm::Function* dropGlobals) {
+    // The C entry point: initialise globals, run the program's `main`, release the globals,
+    // return the exit code.
     auto* f = llvm::Function::Create(llvm::FunctionType::get(builder_.getInt32Ty(), false),
                                      llvm::Function::ExternalLinkage, "main", module_.get());
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
     if (globalInit_) builder_.CreateCall(globalInit_);
     llvm::Value* result = builder_.CreateCall(functions_.at(userMain));
+    if (dropGlobals) builder_.CreateCall(dropGlobals);
+    if (options_.rcStats) builder_.CreateCall(runtime(Runtime::RcStats));
     const Type* ret = checker_.signature(userMain).ret;
     if (ret->isInteger())
         builder_.CreateRet(builder_.CreateIntCast(result, builder_.getInt32Ty(), ret->isSigned, "exit_code"));
@@ -548,29 +575,48 @@ void IRGen::emitEntryPoint(FuncDecl* userMain) {
 
 void IRGen::emitBlock(BlockStmt* block) {
     if (!block) return;
+    pushScope(); // a block's variables end with it
     for (Stmt* s : block->stmts) {
         ensureInsertPoint();
         emitStmt(s);
     }
+    popScope();
 }
 
 void IRGen::emitStmt(Stmt* stmt) {
     switch (stmt->kind()) {
     case NodeKind::Block: return emitBlock(cast<BlockStmt>(stmt));
-    case NodeKind::ExprStmt: emitExpr(cast<ExprStmt>(stmt)->expr); return;
+    case NodeKind::ExprStmt: {
+        FullExpr full(*this); // a discarded result is a temporary
+        emitExpr(cast<ExprStmt>(stmt)->expr);
+        return;
+    }
     case NodeKind::AssignStmt: return emitAssign(cast<AssignStmt>(stmt));
     case NodeKind::VarDeclStmt: {
         auto* d = cast<VarDeclStmt>(stmt);
         if (d->storage == Storage::Const) return; // uses become constants
-        storeValue(emitExprAs(d->init, d->symbol->type), slotFor(d->symbol), d->symbol->type);
+        FullExpr full(*this);
+        llvm::Value* value;
+        if (d->storage == Storage::Final)
+            value = emitFreeze(emitMovable(d->init, d->symbol->type, false), d->symbol->type);
+        else
+            value = emitOwned(d->init, d->symbol->type);
+        full.finish();
+        initVariable(d->symbol, value);
         return;
     }
     case NodeKind::IfStmt: return emitIf(cast<IfStmt>(stmt));
     case NodeKind::WhileStmt: return emitWhile(cast<WhileStmt>(stmt));
     case NodeKind::ForStmt: return emitFor(cast<ForStmt>(stmt));
     case NodeKind::ReturnStmt: return emitReturn(cast<ReturnStmt>(stmt));
-    case NodeKind::BreakStmt: builder_.CreateBr(fn_->loop->breakTo); return;
-    case NodeKind::ContinueStmt: builder_.CreateBr(fn_->loop->continueTo); return;
+    case NodeKind::BreakStmt:
+        releaseScopes(fn_->loop->scopeDepth);
+        builder_.CreateBr(fn_->loop->breakTo);
+        return;
+    case NodeKind::ContinueStmt:
+        releaseScopes(fn_->loop->scopeDepth);
+        builder_.CreateBr(fn_->loop->continueTo);
+        return;
     case NodeKind::PassStmt: return;
     case NodeKind::MatchStmt: return emitMatch(cast<MatchStmt>(stmt));
     case NodeKind::AssertStmt: return emitAssert(cast<AssertStmt>(stmt));
@@ -579,6 +625,7 @@ void IRGen::emitStmt(Stmt* stmt) {
 }
 
 void IRGen::emitAssign(AssignStmt* assign) {
+    FullExpr full(*this);
     // The target's storage: a variable, or a list or view element (bounds-checked once, so
     // `xs[f()] += 1` calls `f` once).
     llvm::Value* address;
@@ -590,7 +637,7 @@ void IRGen::emitAssign(AssignStmt* assign) {
         llvm::Value* indexValue = emitExpr(i);
         // For plain assignment the value is evaluated before the bounds check, as in Python.
         if (!assign->op) {
-            llvm::Value* value = emitExprAs(assign->value, base->type->elem);
+            llvm::Value* value = emitOwned(assign->value, base->type->elem);
             address = elementAddress(baseValue, base->type, indexValue, i->type, index->span);
             storeValue(value, address, base->type->elem);
             return;
@@ -599,12 +646,17 @@ void IRGen::emitAssign(AssignStmt* assign) {
         type = base->type->elem;
     } else {
         Symbol* sym = assign->declares ? assign->declared : cast<NameExpr>(assign->target)->symbol;
-        address = slotFor(sym);
         type = sym->type;
         if (!assign->op) {
-            storeValue(emitExprAs(assign->value, type), address, type);
+            llvm::Value* value = emitOwned(assign->value, type);
+            full.finish();
+            if (assign->declares)
+                initVariable(sym, value);
+            else
+                storeValue(value, slotFor(sym), type);
             return;
         }
+        address = slotFor(sym);
     }
 
     llvm::Value* current = builder_.CreateLoad(lower(type), address, "current");
@@ -618,6 +670,13 @@ void IRGen::emitAssign(AssignStmt* assign) {
     storeValue(result, address, type);
 }
 
+llvm::Value* IRGen::emitCondition(Expr* cond) {
+    FullExpr full(*this);
+    llvm::Value* value = emitExpr(cond);
+    full.finish(); // before branching
+    return value;
+}
+
 void IRGen::emitIf(IfStmt* stmt) {
     llvm::BasicBlock* end = newBlock("if.end");
     for (size_t i = 0; i < stmt->branches.size(); ++i) {
@@ -625,7 +684,7 @@ void IRGen::emitIf(IfStmt* stmt) {
         bool last = i + 1 == stmt->branches.size();
         llvm::BasicBlock* then = newBlock("if.then");
         llvm::BasicBlock* next = last ? (stmt->elseBody ? newBlock("if.else") : end) : newBlock("if.elif");
-        builder_.CreateCondBr(emitExpr(branch.cond), then, next);
+        builder_.CreateCondBr(emitCondition(branch.cond), then, next);
         enter(then);
         emitBlock(branch.body);
         if (blockOpen()) builder_.CreateBr(end);
@@ -644,10 +703,10 @@ void IRGen::emitWhile(WhileStmt* stmt) {
     llvm::BasicBlock* end = newBlock("while.end");
     builder_.CreateBr(cond);
     enter(cond);
-    builder_.CreateCondBr(emitExpr(stmt->cond), body, end);
+    builder_.CreateCondBr(emitCondition(stmt->cond), body, end);
     enter(body);
     {
-        LoopTargets targets{end, cond};
+        LoopTargets targets{end, cond, fn_->scopes.size()};
         llvm::SaveAndRestore inLoop(fn_->loop, &targets);
         emitBlock(stmt->body);
     }
@@ -664,9 +723,13 @@ void IRGen::emitForRange(ForStmt* stmt, CallExpr* range) {
     // range(stop), range(start, stop) or range(start, stop, step), each evaluated once.
     llvm::Type* i64 = builder_.getInt64Ty();
     size_t n = range->args.size();
-    llvm::Value* start = n >= 2 ? emitExpr(range->args[0].value) : llvm::ConstantInt::get(i64, 0);
-    llvm::Value* stop = emitExpr(range->args[n >= 2 ? 1 : 0].value);
-    llvm::Value* step = n == 3 ? emitExpr(range->args[2].value) : llvm::ConstantInt::get(i64, 1);
+    llvm::Value *start, *stop, *step;
+    {
+        FullExpr full(*this);
+        start = n >= 2 ? emitExpr(range->args[0].value) : llvm::ConstantInt::get(i64, 0);
+        stop = emitExpr(range->args[n >= 2 ? 1 : 0].value);
+        step = n == 3 ? emitExpr(range->args[2].value) : llvm::ConstantInt::get(i64, 1);
+    }
 
     auto* constStep = dyn_cast<llvm::ConstantInt>(step);
     if (!constStep || constStep->isZero())
@@ -700,7 +763,7 @@ void IRGen::emitForRange(ForStmt* stmt, CallExpr* range) {
     enter(body);
     builder_.CreateStore(i, slotFor(stmt->bindings[0].symbol));
     {
-        LoopTargets targets{end, inc};
+        LoopTargets targets{end, inc, fn_->scopes.size()};
         llvm::SaveAndRestore inLoop(fn_->loop, &targets);
         emitBlock(stmt->body);
     }
@@ -713,24 +776,51 @@ void IRGen::emitForRange(ForStmt* stmt, CallExpr* range) {
     enter(end);
 }
 
+llvm::Value* IRGen::emitHeld(Expr* expr, const std::string& name) {
+    // A value a loop or `match` uses past its first statement: a variable nothing reassigns can
+    // be borrowed; anything else is kept, with a count of its own, in a hidden variable of the
+    // current scope.
+    auto* var = dyn_cast<NameExpr>(expr);
+    if (!isCounted(expr->type) || (var && stable(var, /*acrossStatements=*/true))) {
+        FullExpr full(*this);
+        return emitExpr(expr);
+    }
+    llvm::Value* value;
+    {
+        FullExpr full(*this);
+        value = emitOwned(expr, nullptr);
+    }
+    llvm::AllocaInst* slot = createSlot(lower(expr->type), name);
+    builder_.CreateStore(value, slot);
+    fn_->scopes.back().slots.push_back({slot, expr->type});
+    return value;
+}
+
 void IRGen::emitForEach(ForStmt* stmt) {
     // `for x in xs`, `for i, x in enumerate(xs)`, and the same over views and strings.
     CallExpr* enumerate = builtinCall(stmt->iterable, "enumerate");
     Expr* source = enumerate ? enumerate->args[0].value : stmt->iterable;
-    llvm::Value* value = emitExpr(source);
+    pushScope(); // holds the sequence for the whole loop
+    llvm::Value* value = emitHeld(source, "for.seq");
     Symbol* indexVar = enumerate ? stmt->bindings[0].symbol : nullptr;
     Symbol* elementVar = stmt->bindings[enumerate ? 1 : 0].symbol;
     emitSequenceLoop(value, source->type, source->span, [&](llvm::Value* index, llvm::Value* element) {
         if (indexVar) builder_.CreateStore(index, slotFor(indexVar));
-        storeValue(element, slotFor(elementVar), elementVar->type);
+        initVariable(elementVar, element); // owned; released at the end of each iteration
         emitBlock(stmt->body);
     });
+    popScope();
 }
 
 void IRGen::emitMatch(MatchStmt* stmt) {
-    llvm::Value* subject = emitExpr(stmt->subject);
     const Type* type = stmt->subject->type;
-    if (type->is(TypeKind::String)) return emitMatchString(stmt, subject);
+    if (type->is(TypeKind::String)) {
+        pushScope(); // holds the subject while the cases run
+        emitMatchString(stmt, emitHeld(stmt->subject, "match.subject"));
+        popScope();
+        return;
+    }
+    llvm::Value* subject = emitCondition(stmt->subject);
     llvm::BasicBlock* end = newBlock("match.end");
 
     // Constant cases become a `switch`; the first `_` or binding is its default. Cases after
@@ -750,7 +840,7 @@ void IRGen::emitMatch(MatchStmt* stmt) {
         if (&c == catchAll) break;
         llvm::Value* value;
         if (auto* lit = dyn_cast<LiteralPattern>(c.pattern))
-            value = emitExpr(lit->value);
+            value = emitRaw(lit->value);
         else
             value = emitConstant(*checker_.constValue(cast<NamePattern>(c.pattern)->symbol), type);
         llvm::BasicBlock* body = newBlock("match.case");
@@ -775,21 +865,27 @@ void IRGen::emitMatch(MatchStmt* stmt) {
 void IRGen::emitMatchString(MatchStmt* stmt, llvm::Value* subject) {
     // Strings are compared case by case, in order. A string match always ends with `_` or a
     // binding (the type checker requires it), so some case always runs.
+    const Type* type = stmt->subject->type;
     llvm::BasicBlock* end = newBlock("match.end");
     for (const MatchCase& c : stmt->cases) {
         auto* name = dyn_cast<NamePattern>(c.pattern);
         bool catchAll = isa<WildcardPattern>(c.pattern) || (name && !name->isConstant);
         if (catchAll) {
-            if (name) storeValue(subject, slotFor(name->symbol), stmt->subject->type);
+            pushScope(); // the binding's
+            if (name) {
+                emitRetain(subject, type);
+                initVariable(name->symbol, subject);
+            }
             emitBlock(c.body);
+            popScope();
             if (blockOpen()) builder_.CreateBr(end);
             break;
         }
-        llvm::Value* value;
+        llvm::Value* value; // a literal or a constant: static data, no counting
         if (auto* lit = dyn_cast<LiteralPattern>(c.pattern))
-            value = emitExpr(lit->value);
+            value = emitRaw(lit->value);
         else
-            value = emitConstant(*checker_.constValue(name->symbol), stmt->subject->type);
+            value = emitConstant(*checker_.constValue(name->symbol), type);
         llvm::BasicBlock* body = newBlock("match.case");
         llvm::BasicBlock* next = newBlock("match.next");
         llvm::Value* equal = builder_.CreateCall(runtime(Runtime::StrEq), {subject, value});
@@ -804,8 +900,14 @@ void IRGen::emitMatchString(MatchStmt* stmt, llvm::Value* subject) {
 }
 
 void IRGen::emitReturn(ReturnStmt* stmt) {
-    if (stmt->value)
-        builder_.CreateRet(emitExprAs(stmt->value, fn_->ret));
+    llvm::Value* value = nullptr;
+    if (stmt->value) {
+        FullExpr full(*this);
+        value = emitMovable(stmt->value, fn_->ret, /*returning=*/true); // the caller gets the count
+    }
+    releaseScopes(0);
+    if (value)
+        builder_.CreateRet(value);
     else
         builder_.CreateRetVoid();
 }
@@ -813,14 +915,16 @@ void IRGen::emitReturn(ReturnStmt* stmt) {
 void IRGen::emitAssert(AssertStmt* stmt) {
     llvm::BasicBlock* fail = newBlock("assert.fail");
     llvm::BasicBlock* ok = newBlock("assert.ok");
-    builder_.CreateCondBr(emitExpr(stmt->cond), ok, fail);
+    builder_.CreateCondBr(emitCondition(stmt->cond), ok, fail);
     enter(fail);
     if (!stmt->message) {
         emitPanic("assertion failed", stmt->span);
     } else if (auto* text = dyn_cast<StringLiteralExpr>(stmt->message)) {
         emitPanic("assertion failed: " + text->value, stmt->span);
     } else {
-        // The message is only evaluated when the assertion fails.
+        // The message is only evaluated when the assertion fails. Nothing is released: the
+        // program ends here.
+        FullExpr full(*this);
         llvm::Value* buf = createSlot(bufTy_, "assert.buf");
         builder_.CreateCall(runtime(Runtime::BufInit), {buf});
         std::string prefix = "assertion failed: ";
@@ -960,6 +1064,13 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::BufStrRepr: return declare("alder_buf_str_repr", voidTy, {ptr, ptr});
     case Runtime::BufPrintLine: return declare("alder_buf_print_line", voidTy, {ptr});
     case Runtime::BufToString: return declare("alder_buf_to_string", ptr, {ptr});
+    case Runtime::RetainSlow: return declare("alder_retain_slow", voidTy, {ptr});
+    case Runtime::ReleaseSlow: return declare("alder_release_slow", voidTy, {ptr});
+    case Runtime::Free: return declare("alder_free", voidTy, {ptr});
+    case Runtime::DeepCopy: return declare("alder_deep_copy", ptr, {ptr});
+    case Runtime::TakeOrCopy: return declare("alder_take_or_copy", ptr, {ptr});
+    case Runtime::Freeze: return declare("alder_freeze", ptr, {ptr});
+    case Runtime::RcStats: return declare("alder_rc_stats", voidTy, {});
     }
     llvm_unreachable("unknown runtime function");
 }

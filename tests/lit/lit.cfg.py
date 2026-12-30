@@ -7,6 +7,7 @@
 #
 # CMake passes the tool paths with --param; run by hand with:
 #   lit -sv tests/lit --param alderc=build/alderc --param filecheck=FileCheck --param split-file=split-file
+# and add --param sanitize=address to run them all under AddressSanitizer.
 # (FileCheck and split-file come with LLVM; with Homebrew they're in $(brew --prefix llvm)/bin.)
 
 import os
@@ -25,6 +26,12 @@ if not alderc:
 alderc = os.path.abspath(alderc)  # tests run from their own directory
 filecheck = lit_config.params.get("filecheck", "FileCheck")
 split_file = lit_config.params.get("split-file", "split-file")
+
+# --param sanitize=address builds every test program with AddressSanitizer. Tests that check
+# the generated IR or assembly text say `UNSUPPORTED: asan`, since instrumentation changes it.
+if lit_config.params.get("sanitize") == "address":
+    alderc += " --sanitize=address"
+    config.available_features.add("asan")
 
 config.substitutions.append(("%alderc", alderc))
 config.substitutions.append(("%FileCheck", filecheck))

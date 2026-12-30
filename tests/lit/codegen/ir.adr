@@ -2,6 +2,8 @@
 # pointers, short-circuit `and` as a branch and a phi, checked division, and the C `main`
 # wrapper that returns the program's `main` result as an i32.
 #
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
 # RUN: %alderc %s --emit-llvm -o - | %FileCheck %s
 
 fn swap(ref x: int, ref y: int) -> void:

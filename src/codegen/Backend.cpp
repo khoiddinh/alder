@@ -17,6 +17,7 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
 
 #include <memory>
 
@@ -98,6 +99,12 @@ void Backend::optimize(llvm::Module& module) const {
                                                : llvm::OptimizationLevel::O3;
     llvm::ModulePassManager pipeline =
         opt == 0 ? builder.buildO0DefaultPipeline(level) : builder.buildPerModuleDefaultPipeline(level);
+    if (options_.sanitizeAddress) {
+        // Instrument after optimising, as clang does, so checks aren't optimised away early.
+        for (llvm::Function& f : module)
+            if (!f.isDeclaration()) f.addFnAttr(llvm::Attribute::SanitizeAddress);
+        pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
+    }
     pipeline.run(module, modules);
 }
 
@@ -117,7 +124,10 @@ Status Backend::emitMachineCode(llvm::Module& module, const std::string& path, l
 
 Status Backend::link(const std::string& objectPath) const {
     // The system C compiler knows where this machine's C library and startup files are.
-    llvm::ErrorOr<std::string> cc = llvm::sys::findProgramByName("cc");
+    llvm::ErrorOr<std::string> cc = std::make_error_code(std::errc::no_such_file_or_directory);
+    if (options_.sanitizeAddress && !options_.llvmBinDir.empty())
+        cc = llvm::sys::findProgramByName("clang", {options_.llvmBinDir});
+    if (!cc) cc = llvm::sys::findProgramByName("cc");
     if (!cc) cc = llvm::sys::findProgramByName("clang");
     if (!cc) return std::unexpected("cannot find a C compiler (`cc` or `clang`) to link with");
 
@@ -125,6 +135,7 @@ Status Backend::link(const std::string& objectPath) const {
 #ifndef __APPLE__
     args.push_back("-lm"); // sqrt, pow and friends; part of libSystem on macOS
 #endif
+    if (options_.sanitizeAddress) args.push_back("-fsanitize=address"); // links the ASan runtime
     std::string error;
     int code = llvm::sys::ExecuteAndWait(*cc, args, std::nullopt, {}, 0, 0, &error);
     if (code == 0) return {};

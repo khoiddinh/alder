@@ -61,8 +61,8 @@ Developer and debugging flags:
 | `--emit-llvm` | write LLVM IR (`.ll`) instead of a binary (available now) |
 | `-S` / `-c` | write assembly (`.s`) / an object file (`.o`) (available now); `-o -` writes IR or assembly to the terminal |
 | `-g` | include debug info |
-| `--sanitize=address\|thread` | build with AddressSanitizer / ThreadSanitizer |
-| `--rc-stats` | at exit, print how many heap objects were allocated and freed |
+| `--sanitize=address\|thread` | build with AddressSanitizer (available now) / ThreadSanitizer (§22) |
+| `--rc-stats` | at exit, print how many heap objects were allocated, freed and still live (available now) |
 | `-D NAME=value` | override a top-level `const` (see [Build configuration](#build-configuration-with--d)) |
 
 `alderc` needs no external C++ compiler. It uses LLVM to produce machine code, then links it with Alder's small runtime library using the system C compiler (`cc`) as the linker driver, since `cc` knows where the C library is. On macOS that's the Xcode command-line tools.
@@ -203,7 +203,7 @@ Alder has two keywords for values that don't change:
 
 ### `final`: unmodifiable values
 
-*(checks implemented, §4–5; freezing planned, §8)*
+*(checks implemented, §4–5; freezing available now, §8)*
 
 ```python
 final words = read_lines("dict.txt")   # computed at runtime, then frozen
@@ -436,7 +436,7 @@ Parameter and return types are always written out. Functions can be called befor
 
 ### Passing arguments: value, reference, `final`, `copy`, `ref`
 
-*(checks implemented, §5; runtime behaviour available now, §7, except copying nested lists, §8)*
+*(checks implemented, §5; runtime behaviour available now, §7–8)*
 
 **Plain values** (`int`, `float`, `bool`, and sized numbers) are always passed **by value**: the function gets its own copy of the number and can never change the caller's variable. **Heap objects** (lists, class instances) are passed **by reference**: the function sees the caller's object, and changes it makes are visible to the caller, just like Python. Strings are heap objects but immutable, so it makes no difference for them.
 
@@ -1222,7 +1222,7 @@ f = try float("2.5")
 
 ## Memory model
 
-*(RC §8, classes §10, cycle collector §15, `region:` §20, `@nogc` §21, `unsafe` §18)*
+*(reference counting available now, §8; classes §10, cycle collector §15, `region:` §20, `@nogc` §21, `unsafe` §18)*
 
 **In short:** like Python, you don't free memory. Heap objects are **reference counted** and freed the moment nothing refers to them; a **cycle collector** cleans up objects that only refer to each other. For speed or control there are three opt-in tools: `region:` blocks, `@nogc` functions and `unsafe` code.
 
@@ -1288,7 +1288,7 @@ fn main() -> int:
     return 0
 ```
 
-- **Passing an argument costs nothing.** The caller's variable keeps the object alive for the whole call, so no count changes.
+- **Passing an argument costs nothing.** The caller's variable keeps the object alive for the whole call, so no count changes. (When the argument is something the call itself could replace, such as a global or a list element, the caller holds a count on it for the call's duration instead.)
 - **Returning hands over one count.** The new list from `xs[:2]` (rc=1) passes to `f`.
 - **Storing always counts.** If a function keeps a parameter by appending it to a list or setting a field, that store adds a count. This is what makes borrowing safe.
 - **`copy` parameters** take their own count on a private copy, or on the object itself when it was handed over because the caller wasn't using it any more.
@@ -1559,7 +1559,7 @@ Alder aims for C++-level speed. Most of it is automatic; the rest is opt-in.
 
 ### What the compiler does automatically
 
-*(planned, §7–8, §15, §23)*
+*(type-specialised lists, literals in the binary and last-use hand-over available now, §7–8; the rest planned, §15, §23)*
 
 - **Whole-program compilation.** Your program and the std library are compiled and optimised together by LLVM, so small functions (including std functions like `len` and list indexing) are inlined everywhere.
 - **Direct method calls.** Any method that isn't overridden anywhere in the program is called directly (and can be inlined) instead of through a method table.

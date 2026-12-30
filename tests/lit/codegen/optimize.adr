@@ -1,5 +1,7 @@
 # -O2 runs LLVM's optimiser: here the whole program folds to its answer.
 #
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
 # RUN: %alderc %s -O2 --emit-llvm -o - | %FileCheck %s
 
 fn square(n: int) -> int:

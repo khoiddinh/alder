@@ -30,6 +30,8 @@ struct Options {
     bool stopAfterParse = false;
     alder::OutputKind outputKind = alder::OutputKind::Executable;
     unsigned optLevel = 0;
+    bool rcStats = false;
+    bool sanitizeAddress = false;
 };
 
 void printUsage(std::ostream& os) {
@@ -42,6 +44,9 @@ void printUsage(std::ostream& os) {
           "  -c               write an object file instead of linking\n"
           "  -S               write assembly\n"
           "  --emit-llvm      write LLVM IR (text)\n"
+          "  --sanitize=address\n"
+          "                   build with AddressSanitizer (catches memory errors at run time)\n"
+          "  --rc-stats       at exit, print how many heap objects were allocated and freed\n"
           "\n"
           "debugging:\n"
           "  --dump-tokens    print the token stream and stop\n"
@@ -82,6 +87,10 @@ std::variant<Options, Exit> parseArgs(int argc, char* argv[]) {
             opts.outputKind = alder::OutputKind::Assembly;
         } else if (arg == "--emit-llvm") {
             opts.outputKind = alder::OutputKind::LLVMIR;
+        } else if (arg == "--rc-stats") {
+            opts.rcStats = true;
+        } else if (arg == "--sanitize=address") {
+            opts.sanitizeAddress = true;
         } else if (arg.size() == 3 && arg.starts_with("-O") && arg[2] >= '0' && arg[2] <= '3') {
             opts.optLevel = static_cast<unsigned>(arg[2] - '0');
         } else if (arg == "-o") {
@@ -182,6 +191,8 @@ int main(int argc, char* argv[]) {
     output.outputPath =
         opts.outputPath.empty() ? alder::defaultOutputPath(opts.inputPath, opts.outputKind) : opts.outputPath;
     output.runtimeLib = ALDER_RUNTIME_LIB;
+    output.sanitizeAddress = opts.sanitizeAddress;
+    output.llvmBinDir = ALDER_LLVM_BIN_DIR;
     if (output.outputPath == opts.inputPath) {
         std::cerr << "alderc: error: the output would overwrite the source file '" << opts.inputPath
                   << "' (choose another name with -o)\n";
@@ -194,8 +205,8 @@ int main(int argc, char* argv[]) {
     }
 
     llvm::LLVMContext context;
-    std::unique_ptr<llvm::Module> ir =
-        alder::IRGen(context, diags, sources, checker).generate(module, backend->createModule(opts.inputPath, context));
+    std::unique_ptr<llvm::Module> ir = alder::IRGen(context, diags, sources, checker, {.rcStats = opts.rcStats})
+                                           .generate(module, backend->createModule(opts.inputPath, context));
     diags.printAll(std::cerr);
     if (!ir) return 1;
     if (std::expected<void, std::string> done = backend->emit(*ir); !done) {

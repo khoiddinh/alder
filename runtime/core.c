@@ -2,7 +2,7 @@
 //
 // Until the standard library is written in Alder (§19), this holds what generated code calls
 // directly: heap objects (strings and lists), formatting for `print` and `str()`, `input`, and
-// panics. Objects are never freed yet; reference counting arrives in §8.
+// panics, and reference counting.
 #include "alder_rt.h"
 
 #include <math.h>
@@ -18,6 +18,7 @@
 /// lists and the current region later (§15, §20).
 typedef struct AlderThreadState {
     int64_t allocs;
+    int64_t frees;
 } AlderThreadState;
 
 static _Thread_local AlderThreadState alder_thread;
@@ -54,6 +55,185 @@ static void* alder_alloc(const AlderTypeInfo* type, size_t size) {
 }
 
 int64_t alder_alloc_count(void) { return alder_thread.allocs; }
+int64_t alder_free_count(void) { return alder_thread.frees; }
+
+void alder_rc_stats(void) {
+    fflush(stdout);
+    int64_t live = alder_thread.allocs - alder_thread.frees;
+    fprintf(stderr, "rc-stats: %lld allocated, %lld freed, %lld live\n", (long long)alder_thread.allocs,
+            (long long)alder_thread.frees, (long long)live);
+}
+
+// ============================================================================
+// Reference counting
+// ============================================================================
+
+enum { SLOW_FLAGS = ALDER_OBJ_SHARED | ALDER_OBJ_IMMORTAL };
+
+void alder_retain_slow(AlderObject* obj) {
+    if (obj->flags & ALDER_OBJ_IMMORTAL) return;
+    __atomic_fetch_add(&obj->rc, 1, __ATOMIC_RELAXED); // SHARED
+}
+
+void alder_release_slow(AlderObject* obj) {
+    if (obj->flags & ALDER_OBJ_IMMORTAL) return;
+    if (__atomic_fetch_sub(&obj->rc, 1, __ATOMIC_ACQ_REL) == 1) alder_free(obj); // SHARED
+}
+
+static inline void retain(AlderObject* obj) {
+    if (obj->flags & SLOW_FLAGS)
+        alder_retain_slow(obj);
+    else
+        ++obj->rc;
+}
+
+static inline void release(AlderObject* obj) {
+    if (!obj) return;
+    if (obj->flags & SLOW_FLAGS)
+        alder_release_slow(obj);
+    else if (--obj->rc == 0)
+        alder_free(obj);
+}
+
+/// The object a list element refers to, for lists whose elements hold references.
+static inline AlderObject* element_object(const AlderList* list, int64_t i) {
+    return *(AlderObject**)((char*)list->data + i * list->header.type->elem_size);
+}
+
+/// Retain the references held by `count` elements starting at `start` (after they've been
+/// copied into another list).
+static void retain_elements(const AlderList* list, int64_t start, int64_t count) {
+    if (!list->header.type->elem) return;
+    for (int64_t i = start; i < start + count; ++i) retain(element_object(list, i));
+}
+
+void alder_free(AlderObject* obj) {
+    ++alder_thread.frees;
+    if (obj->type->kind == ALDER_KIND_LIST) {
+        AlderList* list = (AlderList*)obj;
+        if (obj->type->elem)
+            for (int64_t i = 0; i < list->len; ++i) release(element_object(list, i));
+        free(list->data);
+    }
+    free(obj);
+}
+
+// ---- deep copy ----
+
+/// Maps objects already copied to their copies, so shared structure stays shared.
+typedef struct {
+    AlderObject** keys;
+    AlderObject** values;
+    size_t cap; // a power of two; 0 until first used
+    size_t count;
+} CopyMemo;
+
+static size_t memo_slot(const CopyMemo* memo, const AlderObject* key) {
+    size_t h = ((uintptr_t)key >> 4) * 0x9E3779B97F4A7C15ull;
+    size_t i = h & (memo->cap - 1);
+    while (memo->keys[i] && memo->keys[i] != key) i = (i + 1) & (memo->cap - 1);
+    return i;
+}
+
+static AlderObject* memo_get(const CopyMemo* memo, const AlderObject* key) {
+    if (!memo->cap) return NULL;
+    size_t i = memo_slot(memo, key);
+    return memo->keys[i] ? memo->values[i] : NULL;
+}
+
+static void memo_put(CopyMemo* memo, AlderObject* key, AlderObject* value) {
+    if ((memo->count + 1) * 2 > memo->cap) {
+        CopyMemo bigger = {NULL, NULL, memo->cap ? memo->cap * 2 : 16, 0};
+        bigger.keys = calloc(bigger.cap, sizeof(AlderObject*));
+        bigger.values = calloc(bigger.cap, sizeof(AlderObject*));
+        if (!bigger.keys || !bigger.values) out_of_memory();
+        for (size_t i = 0; i < memo->cap; ++i)
+            if (memo->keys[i]) memo_put(&bigger, memo->keys[i], memo->values[i]);
+        free(memo->keys);
+        free(memo->values);
+        *memo = bigger;
+    }
+    size_t i = memo_slot(memo, key);
+    memo->keys[i] = key;
+    memo->values[i] = value;
+    ++memo->count;
+}
+
+/// `nested` is set for objects reached through another one: those may be reached twice, so
+/// they go in the memo. (A flat list copied on its own doesn't need it.)
+static AlderObject* deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
+    if (obj->type->kind == ALDER_KIND_STRING) { // immutable: share it
+        retain(obj);
+        return obj;
+    }
+    AlderObject* seen = memo_get(memo, obj);
+    if (seen) {
+        retain(seen);
+        return seen;
+    }
+    AlderList* list = (AlderList*)obj;
+    const AlderTypeInfo* elem = obj->type->elem;
+    int64_t size = obj->type->elem_size;
+    AlderList* copy = alder_list_new(obj->type, list->len);
+    memcpy(copy->data, list->data, (size_t)(list->len * size));
+    copy->len = list->len;
+    int has_lists = elem && elem->kind != ALDER_KIND_STRING;
+    // Remember this copy before copying what it holds, so a list reached twice is copied once.
+    if (nested || has_lists) memo_put(memo, obj, &copy->header);
+    if (has_lists) {
+        for (int64_t i = 0; i < list->len; ++i) {
+            AlderObject** slot = (AlderObject**)((char*)copy->data + i * size);
+            *slot = deep_copy(*slot, memo, 1); // a view's start and length are kept as they are
+        }
+    } else {
+        retain_elements(copy, 0, copy->len);
+    }
+    return &copy->header;
+}
+
+AlderObject* alder_deep_copy(AlderObject* obj) {
+    CopyMemo memo = {NULL, NULL, 0, 0};
+    AlderObject* copy = deep_copy(obj, &memo, 0);
+    free(memo.keys);
+    free(memo.values);
+    return copy;
+}
+
+/// Whether nothing but the caller's one reference can reach `obj` or anything it holds that
+/// could be modified (strings can't be, so they don't count).
+static int deeply_unique(const AlderObject* obj) {
+    if (obj->type->kind == ALDER_KIND_STRING) return 1;
+    if (obj->rc != 1 || (obj->flags & (SLOW_FLAGS | ALDER_OBJ_FROZEN))) return 0;
+    const AlderList* list = (const AlderList*)obj;
+    const AlderTypeInfo* elem = obj->type->elem;
+    if (elem && elem->kind != ALDER_KIND_STRING)
+        for (int64_t i = 0; i < list->len; ++i)
+            if (!deeply_unique(element_object(list, i))) return 0;
+    return 1;
+}
+
+AlderObject* alder_take_or_copy(AlderObject* obj) {
+    if (deeply_unique(obj)) return obj;
+    AlderObject* copy = alder_deep_copy(obj);
+    release(obj);
+    return copy;
+}
+
+static void freeze(AlderObject* obj) {
+    if (obj->type->kind == ALDER_KIND_STRING) return; // already unmodifiable
+    obj->flags |= ALDER_OBJ_FROZEN;
+    const AlderList* list = (const AlderList*)obj;
+    const AlderTypeInfo* elem = obj->type->elem;
+    if (elem && elem->kind != ALDER_KIND_STRING)
+        for (int64_t i = 0; i < list->len; ++i) freeze(element_object(list, i));
+}
+
+AlderObject* alder_freeze(AlderObject* obj) {
+    if (obj->flags & ALDER_OBJ_IMMORTAL) return obj; // a constant: never modified anyway
+    obj = alder_take_or_copy(obj);
+    freeze(obj);
+    return obj;
+}
 
 // ============================================================================
 // Panics
@@ -242,6 +422,7 @@ AlderList* alder_list_copy_range(const AlderList* list, int64_t start, int64_t c
     AlderList* copy = alder_list_new(list->header.type, count);
     memcpy(copy->data, (const char*)list->data + start * size, (size_t)(count * size));
     copy->len = count;
+    retain_elements(copy, 0, count);
     return copy;
 }
 
@@ -251,6 +432,7 @@ AlderList* alder_list_concat(const AlderList* a, const AlderList* b) {
     memcpy(list->data, a->data, (size_t)(a->len * size));
     memcpy((char*)list->data + a->len * size, b->data, (size_t)(b->len * size));
     list->len = a->len + b->len;
+    retain_elements(list, 0, list->len);
     return list;
 }
 
@@ -259,10 +441,12 @@ void alder_list_extend(AlderList* dst, const AlderList* src, int64_t start, int6
     int64_t size = dst->header.type->elem_size;
     alder_list_grow(dst, dst->len + count); // may move src's data when src == dst, so read it after
     memmove((char*)dst->data + dst->len * size, (const char*)src->data + start * size, (size_t)(count * size));
+    retain_elements(dst, dst->len, count);
     dst->len += count;
 }
 
-/// Remove the element at `index` (already checked), moving the rest down.
+/// Remove the element at `index` (already checked), moving the rest down. The caller takes over
+/// the removed element's reference.
 void alder_list_remove(AlderList* list, int64_t index) {
     int64_t size = list->header.type->elem_size;
     char* at = (char*)list->data + index * size;

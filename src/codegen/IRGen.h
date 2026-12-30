@@ -18,6 +18,10 @@
 
 namespace alder {
 
+struct IRGenOptions {
+    bool rcStats = false; // --rc-stats: report allocations and frees at exit
+};
+
 /// Generates LLVM IR from a type-checked module (§6 onward).
 ///
 /// A separate pass over the AST, like the resolver and the type checker: it reads the types
@@ -35,12 +39,25 @@ namespace alder {
 /// element access is generated inline for each element type; the runtime only allocates,
 /// grows and copies.
 ///
+/// Strings, lists and views are reference counted (see IRGenRefCount.cpp for the rules).
+///
 /// The code is split by topic: IRGen.cpp (support check, declarations, statements),
 /// IRGenExpr.cpp (scalar expressions and calls), IRGenHeap.cpp (strings, lists, views, loops
-/// over them), IRGenFormat.cpp (`print`, `str`, equality of lists).
+/// over them), IRGenFormat.cpp (`print`, `str`, equality of lists), IRGenRefCount.cpp
+/// (ownership, cleanup and copying).
 class IRGen {
 public:
-    IRGen(llvm::LLVMContext& context, DiagnosticEngine& diags, const SourceManager& sources, TypeChecker& checker);
+    using Options = IRGenOptions;
+
+    /// What one pass over a function's body found out about its variables.
+    struct Lifetimes {
+        std::unordered_set<const Symbol*> reassigned; // assigned again after being declared
+        std::unordered_set<const Symbol*> refPassed;  // passed as a `ref` argument somewhere
+        std::unordered_set<const NameExpr*> lastUses; // uses after which the variable is never read
+    };
+
+    IRGen(llvm::LLVMContext& context, DiagnosticEngine& diags, const SourceManager& sources, TypeChecker& checker,
+          Options options = {});
 
     /// Fills `into` (an empty module set up for the target) with the program's IR. Returns null
     /// when the program uses something code generation doesn't support yet (each use is
@@ -52,14 +69,50 @@ private:
     struct LoopTargets {
         llvm::BasicBlock* breakTo;
         llvm::BasicBlock* continueTo;
+        size_t scopeDepth; // scopes from this index on end when leaving the loop's body
+    };
+
+    /// A counted value (string, list or view) and its type.
+    struct Counted {
+        llvm::Value* value;
+        const Type* type;
+    };
+
+    /// The counted variables of one block, released when the block is left. Each entry's
+    /// `value` is the variable's slot.
+    struct Scope {
+        std::vector<Counted> slots;
     };
 
     /// State for the function being generated.
     struct FunctionState {
+        FunctionState(llvm::Function* fn, std::string name, const Type* ret)
+            : fn(fn), name(std::move(name)), ret(ret) {}
         llvm::Function* fn = nullptr;
         std::string name;          // as shown in panic messages
         const Type* ret = nullptr; // the declared return type
         LoopTargets* loop = nullptr;
+        std::vector<Scope> scopes;
+        std::vector<Counted>* temps = nullptr; // the current full expression's temporaries
+        Lifetimes lifetimes;
+        std::unordered_set<const Symbol*> owned; // variables whose slot holds a count of its own
+    };
+
+    /// The temporaries of one full expression: counted values made while evaluating it, which
+    /// are released once it's done, before the statement branches, returns or ends.
+    class FullExpr {
+    public:
+        explicit FullExpr(IRGen& gen);
+        ~FullExpr(); // finishes, if `finish` wasn't called and the block is still open
+        FullExpr(const FullExpr&) = delete;
+        FullExpr& operator=(const FullExpr&) = delete;
+        void finish();
+
+    private:
+        IRGen& gen_;
+        std::vector<Counted> temps_;
+        std::vector<Counted>* outer_;
+        bool finished_ = false;
     };
 
     /// The elements of a list or view, checked to be in bounds of the list right now.
@@ -97,6 +150,13 @@ private:
         BufStrRepr,
         BufPrintLine,
         BufToString,
+        RetainSlow,
+        ReleaseSlow,
+        Free,
+        DeepCopy,
+        TakeOrCopy,
+        Freeze,
+        RcStats,
     };
 
     // ---- support check (before any IR is made) ----
@@ -116,7 +176,9 @@ private:
     void declareGlobal(Symbol* sym);
     void emitFunction(FuncDecl* fn);
     void emitGlobalInitializer(ModuleNode* module);
-    void emitEntryPoint(FuncDecl* userMain);
+    void emitEntryPoint(FuncDecl* userMain, llvm::Function* dropGlobals);
+    /// `alder.drop_globals`, which releases the counted globals at exit (null when there are none).
+    llvm::Function* emitDropGlobals(ModuleNode* module);
 
     // ---- statements ----
     void emitBlock(BlockStmt* block);
@@ -130,16 +192,27 @@ private:
     void emitMatch(MatchStmt* stmt);
     void emitMatchString(MatchStmt* stmt, llvm::Value* subject);
     void emitReturn(ReturnStmt* stmt);
+    /// A condition (or `match` subject) as its own full expression, finished before branching.
+    llvm::Value* emitCondition(Expr* cond);
+    /// A value a loop or `match` keeps using: borrowed if no statement can replace it, else
+    /// held with a count of its own in a hidden variable of the current scope.
+    llvm::Value* emitHeld(Expr* expr, const std::string& name);
     void emitAssert(AssertStmt* stmt);
-    /// Run `body` once per element of a sequence, with the loop's break/continue targets set.
+    /// Run `body` once per element of a sequence, with the loop's break/continue targets set
+    /// and a scope of its own. The element passed to `body` has a count of its own.
     void emitSequenceLoop(llvm::Value* seqValue, const Type* seqType, SourceSpan at,
                           const std::function<void(llvm::Value* index, llvm::Value* element)>& body);
 
     // ---- expressions ----
+    /// `expr`'s value, borrowed: valid until the current full expression ends (a value made
+    /// for it, or one that could change meanwhile, is kept alive as a temporary).
     llvm::Value* emitExpr(Expr* expr);
-    /// `expr` converted to `target` where the language converts implicitly (a list passed as
-    /// a view).
+    /// The same, converted to `target` where the language converts implicitly (a list passed
+    /// as a view).
     llvm::Value* emitExprAs(Expr* expr, const Type* target);
+    /// The value itself, without any reference counting: borrowed or owned as
+    /// `producesOwned` says.
+    llvm::Value* emitRaw(Expr* expr);
     llvm::Value* emitLiteral(Expr* expr);
     llvm::Constant* emitConstant(const ConstValue& value, const Type* type);
     llvm::Value* emitUnary(UnaryExpr* un);
@@ -159,6 +232,8 @@ private:
     // ---- strings, lists and views (IRGenHeap.cpp) ----
     llvm::Constant* stringLiteral(const std::string& text);
     llvm::Constant* typeInfo(const Type* listType);
+    /// The type info of a view stored in a list: it tells the runtime the element holds a list.
+    llvm::Constant* viewTypeInfo(const Type* viewType);
     llvm::Value* emitListLiteral(ListLiteralExpr* list);
     llvm::Value* emitIndex(IndexExpr* index);
     llvm::Value* emitSlice(SliceExpr* slice);
@@ -179,8 +254,8 @@ private:
     /// Python's slice rules: missing bounds default to the ends, negative bounds count from the
     /// end, and both are clamped, so a slice is never out of range. Returns {start, count}.
     std::pair<llvm::Value*, llvm::Value*> sliceBounds(llvm::Value* len, SliceExpr* slice);
-    /// Store a heap reference into memory. Reference counting (§8) will retain the new value
-    /// and release the old one here; for now it's a plain store.
+    /// Replace what `address` holds with `value` (owned): store it, then release the old value
+    /// (in that order, so `a = a` is safe).
     void storeValue(llvm::Value* value, llvm::Value* address, const Type* type);
 
     // ---- formatting and equality (IRGenFormat.cpp) ----
@@ -191,6 +266,40 @@ private:
     llvm::Function* formatFunction(const Type* seqType);
     llvm::Value* emitEquals(llvm::Value* lhs, llvm::Value* rhs, const Type* type, llvm::Value* loc);
     llvm::Function* equalsFunction(const Type* seqType);
+
+    // ---- reference counting (IRGenRefCount.cpp) ----
+    static bool isCounted(const Type* type);
+    void emitRetain(llvm::Value* value, const Type* type);
+    /// Accepts null (a variable that was moved from).
+    void emitRelease(llvm::Value* value, const Type* type);
+    llvm::Function* refCountFunction(bool retain);
+    /// Whether `emitRaw(expr)` gives a value with a count of its own (+1), like a call's result
+    /// or a new list, rather than one borrowed from a variable or a constant.
+    static bool producesOwned(const Expr* expr);
+    /// `expr` with a count of its own, for storing.
+    llvm::Value* emitOwned(Expr* expr, const Type* as);
+    /// Like `emitOwned`, but a variable's last use (or any use in `return`) moves its value
+    /// out instead of retaining it.
+    llvm::Value* emitMovable(Expr* expr, const Type* as, bool returning);
+    /// `copy(operand)`, and arguments to `copy` parameters: a deep copy, or the object itself
+    /// when nothing else can see it. Owned.
+    llvm::Value* emitCopyOf(Expr* operand, const Type* as);
+    /// An owned value for a `final` variable: lists are frozen (copied first if shared).
+    llvm::Value* emitFreeze(llvm::Value* value, const Type* type);
+    /// Whether a variable read can be borrowed without retaining: nothing can replace its
+    /// value during one statement (or, with `acrossStatements`, during a loop or `match`).
+    bool stable(const NameExpr* name, bool acrossStatements);
+    bool movable(const NameExpr* name, bool returning);
+    void addTemp(llvm::Value* value, const Type* type);
+    void pushScope();
+    /// Release the innermost scope's variables (if the block is still open) and drop it.
+    void popScope();
+    /// Release the variables of scopes `from` and deeper, for `break`, `continue`, `return`.
+    void releaseScopes(size_t from);
+    /// Store a variable's first value (owned) and, if it's counted, release it when its
+    /// scope ends.
+    void initVariable(Symbol* sym, llvm::Value* value);
+    Lifetimes analyzeLifetimes(FuncDecl* fn);
 
     // ---- helpers ----
     /// The address of a variable's storage: its stack slot, its global, or (for a `ref`
@@ -224,6 +333,7 @@ private:
     DiagnosticEngine& diags_;
     const SourceManager& sources_;
     TypeChecker& checker_;
+    Options options_;
     std::unique_ptr<llvm::Module> module_;
     llvm::IRBuilder<> builder_;
     FunctionState* fn_ = nullptr; // the function being generated (owned by emitFunction)
@@ -247,6 +357,8 @@ private:
     std::unordered_map<const Type*, llvm::Function*> equalsFunctions_;
     llvm::Function* globalInit_ = nullptr;
     std::unordered_set<std::string> reportedUnsupported_;
+    llvm::Function* retainFn_ = nullptr;
+    llvm::Function* releaseFn_ = nullptr;
 };
 
 } // namespace alder

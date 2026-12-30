@@ -43,6 +43,7 @@ add_library(alder_core STATIC
   src/codegen/IRGenExpr.cpp
   src/codegen/IRGenHeap.cpp
   src/codegen/IRGenFormat.cpp
+  src/codegen/IRGenRefCount.cpp
   src/codegen/Backend.cpp
 )
 target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})
@@ -51,7 +52,7 @@ target_compile_definitions(alder_core PUBLIC ALDER_VERSION="${PROJECT_VERSION}")
 if(LLVM_LINK_LLVM_DYLIB)
   target_link_libraries(alder_core PUBLIC LLVM)
 else()
-  llvm_map_components_to_libnames(ALDER_LLVM_LIBS support core transformutils passes target native)
+  llvm_map_components_to_libnames(ALDER_LLVM_LIBS support core transformutils passes target native instrumentation)
   target_link_libraries(alder_core PUBLIC ${ALDER_LLVM_LIBS})
 endif()
 target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
@@ -66,7 +67,7 @@ add_executable(alderc src/driver/main.cpp)
 target_link_libraries(alderc PRIVATE alder_core)
 add_dependencies(alderc alder_rt)
 # Where alderc finds the runtime when linking (overridable with ALDER_RUNTIME at run time).
-target_compile_definitions(alderc PRIVATE ALDER_RUNTIME_LIB="$<TARGET_FILE:alder_rt>")
+target_compile_definitions(alderc PRIVATE ALDER_RUNTIME_LIB="$<TARGET_FILE:alder_rt>" ALDER_LLVM_BIN_DIR="${LLVM_TOOLS_BINARY_DIR}")
 
 # ---- Unit tests (GoogleTest) ----
 include(FetchContent)
@@ -102,6 +103,16 @@ if(LIT_EXECUTABLE AND FILECHECK_EXECUTABLE AND SPLIT_FILE_EXECUTABLE)
       --param alderc=$<TARGET_FILE:alderc>
       --param filecheck=${FILECHECK_EXECUTABLE}
       --param split-file=${SPLIT_FILE_EXECUTABLE})
+  # The same tests with every program built under AddressSanitizer, to catch memory errors
+  # in generated code (a count released too often, an element read after its list is freed).
+  add_test(NAME lit-asan
+    COMMAND ${LIT_EXECUTABLE} -sv ${CMAKE_SOURCE_DIR}/tests/lit
+      --param alderc=$<TARGET_FILE:alderc>
+      --param filecheck=${FILECHECK_EXECUTABLE}
+      --param split-file=${SPLIT_FILE_EXECUTABLE}
+      --param sanitize=address)
+  # Both write test outputs to the same Output/ folders, so they must not run at once.
+  set_tests_properties(lit lit-asan PROPERTIES RESOURCE_LOCK lit-output)
 else()
   message(WARNING "lit, FileCheck or split-file not found: golden tests disabled (pip install lit)")
 endif()
