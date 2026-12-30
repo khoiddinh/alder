@@ -28,6 +28,25 @@
             }
           },
           {
+            "name": "Alder: attribute names (@inline, @nogc, @perftime, ...)",
+            "scope": [
+              "entity.name.function.decorator.alder"
+            ],
+            "settings": {
+              "foreground": "#F5A97F",
+              "fontStyle": "italic"
+            }
+          },
+          {
+            "name": "Alder: the @ of an attribute (a darker shade of the same peach)",
+            "scope": [
+              "punctuation.definition.decorator.alder"
+            ],
+            "settings": {
+              "foreground": "#B97A5C"
+            }
+          },
+          {
             "name": "Alder: control flow (if elif else match case while for in break continue return pass)",
             "scope": [
               "keyword.control.conditional.alder",
