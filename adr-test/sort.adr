@@ -16,10 +16,8 @@ fn merge(l1: list[int], l2: list[int]) -> list[int]:
 	elif j < len(l1):
 		while (j < len(l2)):
 			append(ret, l2[j])
-			j = j + 1
-	
+			j = j + 1	
 	return ret
-
 
 fn sort(l: list[int]) -> list[int]:
 	if len(l) == 0:

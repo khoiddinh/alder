@@ -1,17 +1,17 @@
-def W 0
+const EXIT = 0
 
 fn factorial(n: int) -> int:
 	result: int = 1
 	i: int = 1
 	while i <= n:
-			result = result * i
-			i = i + 1
+		result = result * i
+		i = i + 1
 	return result
 
 fn sum_list(nums: list[int]) -> int:
 	total: int = 0
 	for (x: int) in nums:
-			total = total + x
+		total = total + x
 	return total
 
 fn main() -> int:
@@ -21,10 +21,10 @@ fn main() -> int:
 	s: int = sum_list(nums)
 	msg: string = ""
 	if f > s:
-			msg = "factorial wins"
+		msg = "factorial wins"
 	elif f == s:
-			msg = "tie"
+		msg = "tie"
 	else:
-			msg = "sum wins"
+		msg = "sum wins"
 	print(msg)
-	return W
+	return EXIT

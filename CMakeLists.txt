@@ -1,50 +1,74 @@
 cmake_minimum_required(VERSION 3.20)
-project(alder LANGUAGES CXX)
+project(alder VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Core compiler library
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Debug)
+endif()
+
+# ---- LLVM ----
+# Homebrew installs LLVM keg-only; point CMake at it unless the caller already did.
+if(NOT LLVM_DIR AND EXISTS "/opt/homebrew/opt/llvm/lib/cmake/llvm")
+  set(LLVM_DIR "/opt/homebrew/opt/llvm/lib/cmake/llvm")
+endif()
+# LLVM's package config only accepts exact versions, so check the major version by hand.
+find_package(LLVM REQUIRED CONFIG)
+if(NOT LLVM_VERSION_MAJOR EQUAL 23)
+  message(FATAL_ERROR "Alder needs LLVM 23, found ${LLVM_PACKAGE_VERSION} at ${LLVM_DIR}")
+endif()
+message(STATUS "Using LLVM ${LLVM_PACKAGE_VERSION} from ${LLVM_DIR}")
+
+separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
+
+# ---- Compiler core library ----
 add_library(alder_core STATIC
-    src/frontend/lexer/lexer.cpp
-    src/frontend/parser/parser.cpp
-    src/frontend/parser/operator_precedence.cpp
-    src/frontend/semantic/semantic.cpp
-    src/frontend/codegen/transpiler.cpp
-    src/frontend/diagnostic/diagnostic.cpp
+  src/basic/Version.cpp
 )
-target_include_directories(alder_core PUBLIC
-    src/frontend/token
-    src/frontend/lexer
-    src/frontend/ast
-    src/frontend/parser
-    src/frontend/semantic
-    src/frontend/codegen
-    src/frontend/diagnostic
-)
+target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(alder_core PUBLIC ${LLVM_DEFINITIONS_LIST})
+target_compile_definitions(alder_core PUBLIC ALDER_VERSION="${PROJECT_VERSION}")
+if(LLVM_LINK_LLVM_DYLIB)
+  target_link_libraries(alder_core PUBLIC LLVM)
+else()
+  llvm_map_components_to_libnames(ALDER_LLVM_LIBS support core)
+  target_link_libraries(alder_core PUBLIC ${ALDER_LLVM_LIBS})
+endif()
+target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
-# Compiler executable
-add_executable(alder src/main.cpp)
-target_link_libraries(alder PRIVATE alder_core)
+# ---- Compiler executable ----
+add_executable(alderc src/driver/main.cpp)
+target_link_libraries(alderc PRIVATE alder_core)
 
-# ---- Catch2 (v3) via FetchContent ----
+# ---- Unit tests (GoogleTest) ----
 include(FetchContent)
 FetchContent_Declare(
-  Catch2
-  GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-  GIT_TAG v3.6.0
+  googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG v1.15.2
 )
-FetchContent_MakeAvailable(Catch2)
+set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(googletest)
 
-# ---- Tests ----
+enable_testing()
+add_executable(alder_unit_tests
+  tests/unit/VersionTest.cpp
+)
+target_link_libraries(alder_unit_tests PRIVATE alder_core GTest::gtest_main)
+include(GoogleTest)
+gtest_discover_tests(alder_unit_tests)
 
-#add_executable(alder_tests
-#    tests/<testfile>.cpp
-#)
-#target_link_libraries(alder_tests PRIVATE alder_core Catch2::Catch2WithMain)
-
-#include(CTest)
-#include(Catch)
-#catch_discover_tests(alder_tests)
-
+# ---- Golden tests (lit + FileCheck) ----
+find_program(LIT_EXECUTABLE NAMES lit llvm-lit)
+find_program(FILECHECK_EXECUTABLE NAMES FileCheck HINTS ${LLVM_TOOLS_BINARY_DIR})
+if(LIT_EXECUTABLE AND FILECHECK_EXECUTABLE)
+  add_test(NAME lit
+    COMMAND ${LIT_EXECUTABLE} -sv ${CMAKE_SOURCE_DIR}/tests/lit
+      --param alderc=$<TARGET_FILE:alderc>
+      --param filecheck=${FILECHECK_EXECUTABLE})
+else()
+  message(WARNING "lit or FileCheck not found: golden tests disabled (pip install lit)")
+endif()
