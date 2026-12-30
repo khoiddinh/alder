@@ -49,3 +49,6 @@ build
 # alder exec files
 out/
 
+
+# lit timing cache
+.lit_test_times.txt

@@ -51,8 +51,8 @@ Developer and debugging flags:
 
 | Flag | What it does |
 |---|---|
-| `--dump-tokens` | print the token stream |
-| `--dump-ast` | print the syntax tree (S-expressions) |
+| `--dump-tokens` | print the token stream (available now) |
+| `--dump-ast` | print the syntax tree: declarations and statements as an indented outline, expressions as S-expressions like `(+ 1 (* 2 3))` (available now) |
 | `--dump-types` | print the syntax tree with inferred types |
 | `--emit-llvm` | write LLVM IR (`.ll`) instead of a binary |
 | `-S` / `-c` | write assembly / an object file |
@@ -323,12 +323,17 @@ An `if` on a `const` is decided at compile time, and the unused branch produces 
 
 ```python
 42            # int
+1_000_000     # underscores between digits for readability
+0xFF  0b1010  0o17   # hex, binary, octal ints
 3.14          # float
-"hello\n"     # string (double quotes; escapes: \n \t \" \\)
+1e9  2.5e-3   # floats with exponents
+"hello\n"     # string (double quotes; escapes: \n \t \r \0 \" \\)
 true  false   # bool
 [1, 2, 3]     # list
 none          # the empty optional
 ```
+
+A `.` after an integer only starts a fraction when a digit follows, so `1.bits` is a member access and `nums[1:]` is a slice. Strings use double quotes only, and must close on the same line.
 
 ---
 
@@ -350,16 +355,19 @@ Classes can define these operators for their own types with [dunder methods](#du
 
 | Level | Operators |
 |---|---|
-| 9 | call `f()`, indexing `a[i]`, member `a.b` |
-| 8 | `not`, unary `-` |
+| 9 | call `f()`, indexing `a[i]`, views `a{i:j}`, member `a.b` |
+| 8 | unary `-` |
 | 7 | `*`, `/` |
 | 6 | `+`, `-` |
 | 5.5 | `<<`, `>>`, `>>>` |
 | 5 | `<`, `<=`, `>`, `>=` |
 | 4 | `==`, `!=` |
+| 3.5 | `not` |
 | 3 | `and` |
 | 2 | `or` |
 | 1 | `=` |
+
+Binary operators group left to right (`a - b - c` is `(a - b) - c`). As in Python, `not` binds more loosely than comparisons, so `not a == b` means `not (a == b)`. Comparisons can't be chained: `a < b < c` is an error, so write `a < b and b < c`. `try` and `try?` apply to the whole expression after them; `spawn` takes a single call (`spawn f(x)`, `spawn obj.run()`).
 
 ---
 

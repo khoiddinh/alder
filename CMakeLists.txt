@@ -29,6 +29,11 @@ add_library(alder_core STATIC
   src/basic/Diagnostic.cpp
   src/basic/SourceManager.cpp
   src/basic/Version.cpp
+  src/lex/Lexer.cpp
+  src/lex/Token.cpp
+  src/parse/AST.cpp
+  src/parse/ASTPrinter.cpp
+  src/parse/Parser.cpp
 )
 target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(alder_core PUBLIC ${LLVM_DEFINITIONS_LIST})
@@ -58,6 +63,8 @@ FetchContent_MakeAvailable(googletest)
 enable_testing()
 add_executable(alder_unit_tests
   tests/unit/DiagnosticTest.cpp
+  tests/unit/LexerTest.cpp
+  tests/unit/ParserTest.cpp
   tests/unit/SourceManagerTest.cpp
   tests/unit/VersionTest.cpp
 )

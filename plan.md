@@ -29,28 +29,30 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
   - *Note:* also added `help:` lines (used by `final`/`ref`/error messages in `Alder.md`), optional ANSI colour, and a clang-style `N errors and M warnings generated.` summary. Columns count bytes; UTF-8-aware columns can come later if needed.
 
 ## §2. Lexer
-- [ ] Tokens with spans; identifiers, keywords, int/float/string literals with escapes
-- [ ] Operators (greedy, incl. `>>>`), punctuation incl. `{ } @ . ?`
-- [ ] INDENT/DEDENT from an indent stack; error on mixed tabs and spaces or inconsistent dedent; newlines ignored inside brackets
-- [ ] Comments, blank and comment-only lines
-- [ ] Keywords: `fn return if elif else while for in final const and or not true false none class interface static match case region unsafe extern defer with spawn daemon break continue pass copy ref raise raises try except finally as assert struct`
-- [ ] `--dump-tokens`
-- [ ] Tests: golden dumps of `adr-test/*.adr`; indentation edge cases; lexer error tests
+- [x] Tokens with spans; identifiers, keywords, int/float/string literals with escapes
+- [x] Operators (greedy, incl. `>>>`), punctuation incl. `{ } @ . ?`
+- [x] INDENT/DEDENT from an indent stack; error on mixed tabs and spaces or inconsistent dedent; newlines ignored inside brackets
+- [x] Comments, blank and comment-only lines
+- [x] Keywords: `fn return if elif else while for in final const and or not true false none class interface static match case region unsafe extern defer with spawn daemon break continue pass copy ref raise raises try except finally as assert struct`
+- [x] `--dump-tokens`
+- [x] Tests: golden dumps of `adr-test/*.adr`; indentation edge cases; lexer error tests
+  - *Note:* number literals also support `_` separators, exponents (`1e9`), and `0x`/`0b`/`0o` prefixes (useful with `uint{8}`); a `.` only starts a fraction when a digit follows, so `1.bits` and `nums[1:]` lex as expected. Friendly errors for `!` (use `not`), single-quoted strings, and non-ASCII characters outside strings. A dedent to an unknown level is reported once and recovered with a "phantom" level so later lines don't cascade errors; a tabs/spaces error suppresses the dedent error on the same line. Columns are byte-based (see §1 note).
 
 ## §3. Parser + AST
-- [ ] AST with spans and a type slot; S-expression `ASTPrinter` + `--dump-ast`
-- [ ] Pratt expressions (precedence table) + member access + method calls + index/slice + view slices `x{a:b}` (`{` after a built-in number type name is a size modifier instead)
-- [ ] Type syntax: `int{32}`, `list[T]`, `ptr[T]`, `T?`, named types
-- [ ] Statements: decl/assign, `final`, if/elif/else, while, for (typed/untyped/multi binding, `for ref p in …`), return, break/continue, `pass`, expr stmt
-- [ ] `match`/`case` (patterns: `none`, binding, literal, `_`)
-- [ ] Errors: `raises A, B` in signatures, `raise expr`, `try expr`, `try? expr`, `try:`/`except A, B as e:`/`finally:`, `assert cond, msg`
-- [ ] `region:`, `unsafe:`, `defer`, `with …:` (incl. `with threads:`, `with buf = …:`, `with a, b:`), `spawn [daemon]`
-- [ ] Top level: `fn`, attributes (`@nogc @pure @perftime @inline @noinline @unchecked @fastmath @cold`), `extern fn`, `const` declarations, globals
-- [ ] Generic parameters `[T, U: A + B]` on `fn`, `class`, `struct`, `interface`; type arguments `Stack[int]` (parsed as indexing, resolved in sema)
-- [ ] Parameter modifiers: `final` (`xs: final list[int]`, `final self`), `copy` (`xs: copy list[int]`), `ref` (`n: ref int`); `copy(expr)` expression; call-site `ref expr` arguments
-- [ ] `class Name[T](Base){I1, I2}:` (every part optional, in that order) with fields, defaults, `static` fields, methods, `static fn`; `struct Name[T]{I}:`; `interface Name[T]:`
-- [ ] Error recovery (sync to NEWLINE/DEDENT)
-- [ ] Tests: golden AST dumps per construct; precedence/associativity; class/struct header forms; `x{a:b}` vs `int{32}`; recovery (3 errors → 3 diagnostics)
+- [x] AST with spans and a type slot; S-expression `ASTPrinter` + `--dump-ast`
+- [x] Pratt expressions (precedence table) + member access + method calls + index/slice + view slices `x{a:b}` (`{` after a built-in number type name is a size modifier instead)
+- [x] Type syntax: `int{32}`, `list[T]`, `ptr[T]`, `T?`, named types
+- [x] Statements: decl/assign, `final`, if/elif/else, while, for (typed/untyped/multi binding, `for ref p in …`), return, break/continue, `pass`, expr stmt
+- [x] `match`/`case` (patterns: `none`, binding, literal, `_`)
+- [x] Errors: `raises A, B` in signatures, `raise expr`, `try expr`, `try? expr`, `try:`/`except A, B as e:`/`finally:`, `assert cond, msg`
+- [x] `region:`, `unsafe:`, `defer`, `with …:` (incl. `with threads:`, `with buf = …:`, `with a, b:`), `spawn [daemon]`
+- [x] Top level: `fn`, attributes (`@nogc @pure @perftime @inline @noinline @unchecked @fastmath @cold`), `extern fn`, `const` declarations, globals
+- [x] Generic parameters `[T, U: A + B]` on `fn`, `class`, `struct`, `interface`; type arguments `Stack[int]` (parsed as indexing, resolved in sema)
+- [x] Parameter modifiers: `final` (`xs: final list[int]`, `final self`), `copy` (`xs: copy list[int]`), `ref` (`n: ref int`); `copy(expr)` expression; call-site `ref expr` arguments
+- [x] `class Name[T](Base){I1, I2}:` (every part optional, in that order) with fields, defaults, `static` fields, methods, `static fn`; `struct Name[T]{I}:`; `interface Name[T]:`
+- [x] Error recovery (sync to NEWLINE/DEDENT)
+- [x] Tests: golden AST dumps per construct; precedence/associativity; class/struct header forms; `x{a:b}` vs `int{32}`; recovery (3 errors → 3 diagnostics)
+  - *Note:* `--dump-ast` prints declarations and statements as an indented outline and expressions as S-expressions (fully parenthesised, so precedence is visible). `{…}` after any expression is decided by its contents: `{a:b}` is a view, `{n}` a size modifier (`SizedExpr`); sema checks the base is a number type. `x = 1` and `x: T = 1` stay distinct (`AssignStmt` vs `VarDeclStmt`); whether an assignment declares is decided in §4. Parameter modifiers go on the type (`xs: final list[int]`) except for `final self`/`ref self`; the other order gets a targeted error. Following Python, `not` binds more loosely than comparisons (Alder.md's precedence table was updated), and comparisons don't chain (error). Recovery: a failed statement is skipped to its end of line, including any block it opened, so a broken function header doesn't cascade into its body. The lexer also gained "'(' was never closed" recovery: a statement keyword at the start of a line inside brackets, or end of file, closes them, so one missing `)` doesn't swallow the rest of the file. Tests: 35 GoogleTest cases plus 6 lit tests (`constructs.adr` is a full golden diff against `constructs.ast`).
 
 ## §4. Name resolution
 - [ ] Scope tree; hoisting of functions, classes and interfaces
