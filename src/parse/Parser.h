@@ -89,6 +89,7 @@ private:
     Pattern* parsePattern();
     Stmt* parseTry();
     Stmt* parseWith();
+    Stmt* parseLock();
 
     // ---- types ----
     TypeExpr* parseType();

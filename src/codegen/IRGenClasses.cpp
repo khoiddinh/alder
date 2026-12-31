@@ -219,6 +219,7 @@ std::vector<Symbol*> IRGen::countedStaticFields(ModuleNode* module) {
 // ============================================================================
 
 llvm::Value* IRGen::fieldAddress(llvm::Value* obj, const ClassLayout& layout, const Symbol* field) {
+    lockIfShared(obj);
     return builder_.CreateStructGEP(layout.type, obj, layout.fieldIndex.at(field), field->name + ".addr");
 }
 
@@ -238,6 +239,7 @@ llvm::Value* IRGen::memberAddress(MemberExpr* member) {
 }
 
 llvm::Value* IRGen::emitMember(MemberExpr* member) {
+    if (!member->staticMember && member->base->type->is(TypeKind::Thread)) return emitThreadDone(member); // `t.done`
     // Owned, like a list element: the object could lose the field's value during the statement.
     llvm::Value* value = builder_.CreateLoad(lower(member->type), memberAddress(member), member->member);
     if (isCounted(member->type)) emitRetain(value, member->type);
@@ -276,6 +278,8 @@ llvm::Value* IRGen::emitConstruct(CallExpr* call, Symbol* cls) {
 }
 
 llvm::Value* IRGen::emitMethodCall(CallExpr* call, MemberExpr* member) {
+    if (!member->staticMember && member->base->type->is(TypeKind::Thread)) return emitJoin(call, member);
+    if (!member->staticMember && member->base->type->is(TypeKind::Channel)) return emitChannelMethod(call, member);
     if (Symbol* m = member->staticMember) { // `Class.static_method(...)`
         auto* fn = cast<FuncDecl>(m->decl);
         return emitCallWith(call, checker_.signature(fn), functions_.at(fn), nullptr, "call");
@@ -347,7 +351,9 @@ llvm::Value* IRGen::emitDunderCall(llvm::Value* self, const Type* type, const ch
         if (i < sig.params.size() && byPointer(sig.params[i], sig.modes[i])) arg = spill(arg, "arg");
         all.push_back(arg);
     }
+    releaseLock(); // the method takes the lock again if it needs it
     llvm::CallInst* result = builder_.CreateCall(llvm::FunctionCallee(functionType(sig, true), target), all);
+    if (threaded_ && fn_->writes) setLockWrite(true); // the method's statements cleared it
     if (!result->getType()->isVoidTy()) result->setName(name);
     return result;
 }

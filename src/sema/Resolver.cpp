@@ -743,10 +743,22 @@ void Resolver::resolveStmt(Stmt* stmt) {
         auto* s = cast<TryStmt>(stmt);
         resolveBlock(s->body, "the `try` block");
         for (ExceptClause& c : s->excepts) {
+            // `except e:`, where `e` isn't a type: every error that gets here, named `e`.
+            if (auto* named = c.types.size() == 1 && c.binding.empty() ? dyn_cast<NamedTypeExpr>(c.types[0]) : nullptr;
+                named && named->qualifier.empty() && named->args.empty() && !named->size && named->modifier.empty()) {
+                Symbol* existing = lookup(named->name);
+                if (!existing || !existing->isType()) {
+                    c.catchAll = true;
+                    c.binding = named->name;
+                    c.bindingSpan = named->span;
+                    c.types.clear();
+                }
+            }
             for (TypeExpr* t : c.types) resolveType(t);
             resolveBlock(c.body, "the `except` block", [&] {
                 if (!c.binding.empty())
                     c.symbol = declareLocal(SymbolKind::Local, c.binding, c.bindingSpan, s, "error variable");
+                if (c.catchAll && c.symbol) c.symbol->storage = Storage::Final; // it stands for what was raised
             });
         }
         if (s->finallyBody) resolveBlock(s->finallyBody, "the `finally` block");
@@ -903,7 +915,23 @@ void Resolver::resolvePattern(Pattern* pattern) {
     if (auto* lit = dyn_cast<LiteralPattern>(pattern)) return resolveExpr(lit->value);
     auto* name = dyn_cast<NamePattern>(pattern);
     if (!name) return;
-    if (Symbol* existing = lookup(name->name)) {
+    Symbol* named = lookup(name->name);
+    if (!name->binding.empty() && !(named && named->isType())) { // `case X as e:` needs a class
+        if (!named)
+            reportUndefined(name->name, name->span, /*wantType=*/true);
+        else
+            diags_.error(name->span, quoted(name->name) + " is a " + symbolKindName(named->kind) + ", not a class");
+        name->symbol = declareLocal(SymbolKind::Local, name->binding, name->bindingSpan, pattern, "`case` variable");
+        return;
+    }
+    if (named && named->isType()) { // `case PortError:` / `case PortError as e:`
+        name->typeSymbol = named;
+        if (!name->binding.empty())
+            name->symbol =
+                declareLocal(SymbolKind::Local, name->binding, name->bindingSpan, pattern, "`case` variable");
+        return;
+    }
+    if (Symbol* existing = named) {
         if (existing->storage == Storage::Const) { // `case MAX:` compares against a constant
             name->isConstant = true;
             name->symbol = existing;
@@ -1098,6 +1126,7 @@ void Resolver::resolveType(TypeExpr* type) {
     }
     auto* named = cast<NamedTypeExpr>(type);
     for (TypeExpr* arg : named->args) resolveType(arg);
+    for (TypeExpr* r : named->raises) resolveType(r);
     if (named->size) resolveExpr(named->size);
 
     if (named->name == "Self") {

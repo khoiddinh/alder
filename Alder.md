@@ -62,7 +62,7 @@ Developer and debugging flags:
 | `--emit-llvm` | write LLVM IR (`.ll`) instead of a binary (available now) |
 | `-S` / `-c` | write assembly (`.s`) / an object file (`.o`) (available now); `-o -` writes IR or assembly to the terminal |
 | `-g` | include debug info |
-| `--sanitize=address\|thread` | build with AddressSanitizer (available now) / ThreadSanitizer (§22) |
+| `--sanitize=address\|thread` | build with AddressSanitizer / ThreadSanitizer (catches data races in generated code) |
 | `--rc-stats` | at exit, print how many heap objects were allocated, freed and still live (available now) |
 | `--no-perftime` | compile `with perftime(...)` away (available now) |
 | `-D NAME=value` | override a top-level `const` (see [Build configuration](#build-configuration-with--d)) |
@@ -589,9 +589,11 @@ match answer:
         print("no")
 ```
 
-`match` works on `int`, `string`, `bool` and [optionals](#optionals).
+`match` works on `int`, `string`, `bool`, [optionals](#optionals) and class instances.
 
 Each `case` is a literal of the subject's type, a `const` (`case LIMIT:`), `_`, or a new name that binds the value. Handling the same value twice is an error, and a case after `_` (or after a binding, which also matches everything) is never reached, so the compiler warns about it. `float` can't be matched; use `if`/`elif`.
+
+On a class instance, a case names a class: `case Circle as c:` matches a `Circle` (or a subclass of it) and names it `c` as a `Circle`; `case Circle:` just tests. Cases are tried in order. The classes must be the subject's class or its subclasses, and since new subclasses can always be added, such a match needs `case _:` (or a case for the subject's own class) to be exhaustive. The exception is an [`except e:`](#handling-errors) variable, whose possible errors the compiler knows.
 
 ---
 
@@ -1142,6 +1144,20 @@ finally:
 ```
 
 - `except` clauses are checked in order; a clause for a base class also catches its subclasses. An `except` for an error nothing in the block can raise, or one an earlier clause already catches, is a compile error.
+- **`except e:` catches every error that gets to it**, as `e`. Its type is `Error`, but the compiler knows exactly which errors it can be (what the block raises that the clauses before it don't catch), so a `match` on it must handle each of them, and nothing else:
+  ```python
+  try:
+      connect(parse_port(text))
+  except e:
+      match e:                          # an error if a case is missing, or can't happen
+          case PortError as p:
+              print("bad port:", p.message)
+          case ValueError as v:
+              print("not a number:", v.message)
+          case IOError as io:
+              print("can't connect:", io.message)
+  ```
+  `raise e` passes it on as exactly those errors. `except e:` must be the last clause; it's chosen when `e` isn't the name of a type.
 - Without a `try` prefix, a call inside the block must have **all** of its errors caught by the clauses. Write `try` on a call to let the errors the clauses don't catch go on to the caller.
 - An error raised inside an `except` or `finally` block goes past its own `try` statement, to the handlers outside.
 - Errors the clauses don't catch must be handled further out, or listed in the function's `raises`.
@@ -1174,7 +1190,7 @@ fn main() -> int raises Error:
 ### Errors with classes, interfaces and threads
 
 - An overriding method, or a class method implementing an interface, may raise **the same or fewer** errors than the method it overrides, never more.
-- A spawned function's errors come back from `join()`: `result = try t.join()`. The compiler makes sure a thread that can raise is joined (so its errors can't be silently lost), and doesn't allow `spawn daemon` on a raising function.
+- A spawned function's errors come back from `join()`, as from a call: `result = try t.join()`, or `try:`/`except` around it, or `try?`. See [Threads](#threads-and-concurrency).
 - Raising while computing a `const` at compile time is a compile error. A global's value or a field's default can't pass an error anywhere, so a raising call there needs `try?`.
 - Operator methods (`__add__`, `__eq__`, `__str__`, `__len__` and the rest, but not `__init__`) can't raise: they run where no `try` could mark them.
 
@@ -1302,7 +1318,7 @@ The rest is in the `math` module (`from math import sqrt`, or `import math` and 
 | `math` | `sqrt`, `pow`, `floor`, `ceil`, `PI`, `E`, `TAU`, `gcd`, `lcm`, `clamp`, `radians`, `degrees` |
 | `gc` | `gc_collect()`: run the cycle collector now |
 | `perf` | `perftime("label")` for `with perftime(...):` |
-| `atomic` | *(planned, §22)* `load`, `store`, `swap`, `cas`, `add`, `sub` and the memory orders `RELAXED` … `SEQ_CST`, for lock-free code (`unsafe` only) |
+| `atomic` | *(planned)* `load`, `store`, `swap`, `cas`, `add`, `sub` and the memory orders `RELAXED` … `SEQ_CST`, for lock-free code (`unsafe` only) |
 
 Using one of these names without importing it is an error that says which module it's in.
 
@@ -1527,7 +1543,7 @@ unsafe fn first_square(n: int) -> int:
 
 ## Threads
 
-*(planned, §22)*
+*(available now, §22; spawning a function that raises, and atomics, are planned)*
 
 **In short:** start threads with `spawn`, group them with `with threads:`, and share whatever you like. Everything a thread touches **locks automatically**, so there are no data races and nothing to declare.
 
@@ -1554,17 +1570,36 @@ Methods can be spawned too: `spawn worker.run()`.
 fn main() -> int:
     words = read_lines()
     hits: list[int] = []
+    total = 0
     with threads:
         a = spawn count_long(words[:500], hits)
         b = spawn count_long(words[500:], hits)
         hits.append(0)                 # main can use hits too; still safe
+        total = a.join() + b.join()    # waits for each
     # every thread started in the block has finished by here,
     # even if the block was left early by return or break
-    print(a.join() + b.join())          # already finished, so this returns at once
+    print(total)
     return 0
 ```
 
-A spawned function that `raises` delivers its errors through `join()` (`r = try t.join()`), and the compiler makes sure such threads are joined. A [panic](#panics) in any thread stops the whole program.
+`a` and `b` exist only inside the block, like any variable first assigned in one; assign a variable before the block to keep a result.
+
+A spawned function that `raises` delivers its errors through `join()`, which raises them again as if the function had been called there (like C++'s `std::future::get`, but checked):
+
+```python
+t = spawn parse_port(text)        # thread[int raises ValueError, PortError]
+try:
+    port = t.join()
+except e:
+    match e:
+        case PortError as p: ...
+        case ValueError as v: ...
+```
+
+- **The thread's type carries its errors**, worked out from the function: `t` above is `thread[int raises ValueError, PortError]`. In a local variable you can just write `thread[int]`: `handles: list[thread[int]] = []` takes on the errors of every thread stored in it. Parameters, fields and return types say which errors they allow (`thread[int raises PortError]`, or `raises Error` for any), as a function's `raises` does.
+- **Errors can't be lost.** A raising thread can't be `daemon` or dropped (`spawn f()` as a statement); it must be kept and joined. A thread that raised and is dropped without `join()` panics.
+
+A [panic](#panics) in any thread stops the whole program.
 
 ### Threads outside a block, and daemons
 
@@ -1601,16 +1636,18 @@ Anything passed to `spawn`, plus every global variable and every `static` field,
   ```python
   counts[i] = counts[i] + 1      # can't lose updates, even with 8 threads doing it
   ```
-  Function calls inside the statement run first; the locks are held only for the reads and writes, so a lock is never held while other code runs.
-- **For multi-statement logic, use `with x:`** to hold the lock across the block:
+  The lock is held only for the statement's own reads and writes: it's given back while a function the statement calls runs, so a lock is never held while other code runs. A statement is atomic up to and between its calls (in `counts[i] = counts[i] + f()`, another thread can change `counts[i]` while `f` runs); use `lock x:` to make it all one step. The list methods (`append`, `pop`, `insert` and the rest) are each one step.
+- **Many threads can read an object at once.** A statement that only reads a shared object takes its *read* lock, which other readers share; a statement that writes to an element, a field or a global takes the objects it touches for writing, and has them alone. Readers don't slow each other down: 8 threads reading one list run about 4× faster than one.
+- **For multi-statement logic, use `lock x:`** to hold `x` for writing across the block:
   ```python
-  with stock:
+  lock stock:
       if stock[i] > 0:
           stock[i] = stock[i] - 1    # nobody can change stock between the check and the update
-  with a, b:                         # lock several at once (always in a safe order)
+  lock a, b:                         # several at once
       ...
   ```
-- **Channels** (from the std library) connect producers and consumers:
+  `lock x:` locks only when `x` is shared; on an object no other thread can see, it costs one check. `lock` takes objects that can change (class instances, lists, maps, sets); `with` doesn't lock.
+- **Channels** connect producers and consumers. They grow as needed, so `send` never waits; `recv()` waits for a value and returns `none` once the channel is closed and empty, and sending on a closed channel panics:
   ```python
   ch = channel[int]()
   spawn producer(ch)               # producer calls ch.send(x), then ch.close()
@@ -1628,15 +1665,17 @@ with threads:
     a = spawn crunch(data)        # data is copied for this thread; data itself stays unshared
 ```
 
-**Atomics** for building lock-free structures in `unsafe` code come from the std's `atomic` module (`import atomic`, or `from atomic import load, cas`): `atomic.load(x, order)`, `atomic.store(x, v, order)`, `atomic.swap(x, v, order)`, `atomic.cas(x, expected, new, order)` (returns whether it swapped), `atomic.add`/`atomic.sub` (return the old value). They work on `int`, `bool` and `ptr[T]` fields and pointer targets. `order` is one of the module's constants `RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST`; it may be left out, meaning `SEQ_CST`. A misspelled order is a compile error, and so is an order that makes no sense for the operation (`RELEASE` on a `load`). (Turning automatic locking off for a lock-free structure needs a way to mark it; that waits for attributes, see the plan's TODO.)
+**Atomics** *(planned)* for building lock-free structures in `unsafe` code come from the std's `atomic` module (`import atomic`, or `from atomic import load, cas`): `atomic.load(x, order)`, `atomic.store(x, v, order)`, `atomic.swap(x, v, order)`, `atomic.cas(x, expected, new, order)` (returns whether it swapped), `atomic.add`/`atomic.sub` (return the old value). They work on `int`, `bool` and `ptr[T]` fields and pointer targets. `order` is one of the module's constants `RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST`; it may be left out, meaning `SEQ_CST`. A misspelled order is a compile error, and so is an order that makes no sense for the operation (`RELEASE` on a `load`). (Turning automatic locking off for a lock-free structure needs a way to mark it; that waits for attributes, see the plan's TODO.)
 
 **Rules the compiler enforces:** objects from a `region:` can't be passed to `spawn` (regions belong to one thread) unless the parameter is `copy`.
 
 ### What it costs
 
-- Objects that **never** reach another thread are counted and accessed exactly as in a single-threaded program, with no locks and no atomics. A function that never touches shared data contains no lock calls at all.
-- When an object is passed to `spawn`, it (and everything it holds) is marked **shared** before the thread starts. Shared objects use atomic counting and a lock, and from then on every access to them pays that cost, including from the thread that created them.
-- Per-statement locking can't prevent *logic* races that span several statements (check now, act later); use `with x:` for those. Taking `with a:` and `with b:` in opposite nested orders in two threads can deadlock; `with a, b:` avoids this.
+- A program that never uses `spawn` compiles exactly as if threads didn't exist. In one that does, objects that **never** reach another thread are counted as before, with no locks and no atomics; each access to an object's contents first checks one flag (a load and a branch), and calls give back a lock the statement may hold.
+- When an object is passed to `spawn` or stored in something shared, it (and everything it holds) is marked **shared** before another thread can see it. Shared objects use atomic counting and a lock, and from then on every access to them pays that cost, including from the thread that created them.
+- Per-statement locking can't prevent *logic* races that span several statements (check now, act later); use `lock x:` for those.
+- Each read of a shared object costs a lock and an unlock: a few nanoseconds, with no waiting while other threads only read. A loop that reads a shared list is several times slower than one reading private data (a `copy` parameter, or a `final` global, which needs no lock), though it still speeds up with more threads. Writes wait for readers and for each other.
+- Locks are taken in address order, so statements can't deadlock. In the rare case a statement needs, in the opposite order, two objects another thread's statement is using, it gives its locks back and takes them again in order; another thread may change them in between. `lock a, b:` takes both in order and can't deadlock; nested `lock` blocks taking the same objects in opposite orders can.
 
 > **Design note.** Threads are *structured* (they always belong to a block or to the program), so none can leak or be forgotten, and *shared by default with automatic locking*, so you get Python's "just share it" feel without data races. You never meet Rust-style move or borrow rules. The cost falls only on objects that are actually shared.
 
@@ -1668,7 +1707,7 @@ Alder aims for C++-level speed. Most of it is automatic; the rest is opt-in.
 
 ### Timing code: `perftime`
 
-*(available now, §9; threads §22)*
+*(available now, §9)*
 
 Wrap a block in `with perftime("label"):` to time it. A summary is printed to stderr when the program exits:
 

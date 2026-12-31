@@ -161,6 +161,7 @@ TypeExpr* Cloner::type(TypeExpr* t) {
         auto* n = cast<NamedTypeExpr>(t);
         auto* c = ast_.make<NamedTypeExpr>(n->span, n->name);
         for (TypeExpr* a : n->args) c->args.push_back(type(a));
+        for (TypeExpr* r : n->raises) c->raises.push_back(type(r));
         c->size = n->size ? expr(n->size) : nullptr;
         c->modifier = n->modifier;
         c->modifierSpan = n->modifierSpan;
@@ -295,8 +296,11 @@ Pattern* Cloner::pattern(Pattern* p) {
     case NodeKind::NamePattern: {
         auto* n = cast<NamePattern>(p);
         auto* c = ast_.make<NamePattern>(p->span, n->name);
-        c->symbol = local(n->symbol);
         c->isConstant = n->isConstant;
+        c->symbol = local(n->symbol);
+        c->typeSymbol = map(n->typeSymbol);
+        c->binding = n->binding;
+        c->bindingSpan = n->bindingSpan;
         return c;
     }
     case NodeKind::LiteralPattern: return ast_.make<LiteralPattern>(p->span, expr(cast<LiteralPattern>(p)->value));
@@ -398,6 +402,7 @@ Stmt* Cloner::stmt(Stmt* s) {
             for (TypeExpr* ty : ec.types) copy.types.push_back(type(ty));
             copy.binding = ec.binding;
             copy.bindingSpan = ec.bindingSpan;
+            copy.catchAll = ec.catchAll;
             copy.body = block(ec.body);
             copy.symbol = local(ec.symbol);
             c->excepts.push_back(copy);
@@ -414,6 +419,7 @@ Stmt* Cloner::stmt(Stmt* s) {
     case NodeKind::WithStmt: {
         auto* w = cast<WithStmt>(s);
         auto* c = ast_.make<WithStmt>(s->span);
+        c->isLock = w->isLock;
         for (const WithItem& item : w->items) {
             WithItem copy = item;
             copy.value = expr(item.value);

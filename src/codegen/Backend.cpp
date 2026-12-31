@@ -18,6 +18,7 @@
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
+#include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 
 #include <memory>
 
@@ -110,6 +111,12 @@ void Backend::optimize(llvm::Module& module) const {
             if (!f.isDeclaration()) f.addFnAttr(llvm::Attribute::SanitizeAddress);
         pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
     }
+    if (options_.sanitizeThread) { // the generated code's reads and writes; the runtime isn't instrumented
+        for (llvm::Function& f : module)
+            if (!f.isDeclaration()) f.addFnAttr(llvm::Attribute::SanitizeThread);
+        pipeline.addPass(llvm::ModuleThreadSanitizerPass());
+        pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
+    }
     pipeline.run(module, modules);
 }
 
@@ -130,7 +137,7 @@ Status Backend::emitMachineCode(llvm::Module& module, const std::string& path, l
 Status Backend::link(const std::string& objectPath) const {
     // The system C compiler knows where this machine's C library and startup files are.
     llvm::ErrorOr<std::string> cc = std::make_error_code(std::errc::no_such_file_or_directory);
-    if (options_.sanitizeAddress && !options_.llvmBinDir.empty())
+    if ((options_.sanitizeAddress || options_.sanitizeThread) && !options_.llvmBinDir.empty())
         cc = llvm::sys::findProgramByName("clang", {options_.llvmBinDir});
     if (!cc) cc = llvm::sys::findProgramByName("cc");
     if (!cc) cc = llvm::sys::findProgramByName("clang");
@@ -141,6 +148,7 @@ Status Backend::link(const std::string& objectPath) const {
     args.push_back("-lm"); // sqrt, pow and friends; part of libSystem on macOS
 #endif
     if (options_.sanitizeAddress) args.push_back("-fsanitize=address"); // links the ASan runtime
+    if (options_.sanitizeThread) args.push_back("-fsanitize=thread");   // links the TSan runtime
     std::string error;
     int code = llvm::sys::ExecuteAndWait(*cc, args, std::nullopt, {}, 0, 0, &error);
     if (code == 0) return {};

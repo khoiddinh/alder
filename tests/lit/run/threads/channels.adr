@@ -1,0 +1,36 @@
+# Channels: `send` from producers, `for x in ch` until it's closed and empty, `recv()` giving
+# `none` after that. Values sent move in and out with their counts.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+fn produce(ch: channel[string], start: int, n: int):
+    for i in range(n):
+        ch.send("item " + str(start + i))
+
+fn main() -> void:
+    ch = channel[string]()
+    with threads:
+        spawn produce(ch, 0, 50)
+        spawn produce(ch, 100, 50)
+    ch.close()
+    count = 0
+    for item in ch:
+        if item.startswith("item "):
+            count += 1
+    print(count, ch.recv())
+
+    results = channel[list[int]]()
+    spawn squares(results)
+    total = 0
+    for xs in results:
+        total += xs[0] + xs[1]
+    print(total)
+
+fn squares(out: channel[list[int]]):
+    for i in range(4):
+        out.send([i, i * i])
+    out.close()
+
+# CHECK: 100 none
+# CHECK: 20
+# CHECK: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

@@ -609,6 +609,11 @@ ConstEvaluator::Flow ConstEvaluator::exec(Stmt* stmt) {
         return execBlock(s->finallyBody);
     }
     case NodeKind::RegionStmt: return execBlock(cast<RegionStmt>(stmt)->body);
+    case NodeKind::WithStmt: { // `with x:`: there's one thread at compile time, so nothing to lock
+        auto* s = cast<WithStmt>(stmt);
+        for (WithItem& item : s->items) eval(item.value);
+        return execBlock(s->body);
+    }
     default: fail(stmt->span, "this statement can't run at compile time");
     }
 }
@@ -736,7 +741,9 @@ ConstEvaluator::Flow ConstEvaluator::execMatch(MatchStmt* stmt) {
         } else if (isa<NonePattern>(c.pattern)) {
             hit = subject.k == CtValue::K::None;
         } else if (auto* name = dyn_cast<NamePattern>(c.pattern)) {
-            if (name->isConstant) {
+            if (name->typeSymbol) { // class values aren't made at compile time
+                throw CtFail{};
+            } else if (name->isConstant) {
                 const ConstValue* v = tc_.constValue(name->symbol);
                 if (!v) throw CtFail{};
                 hit = equal(subject, fromConst(*v, name->symbol->type), type, c.pattern->span);
@@ -1374,7 +1381,7 @@ CtValue& ConstEvaluator::place(Expr* expr) {
 }
 
 // ============================================================================
-// The type checker's side: evaluating constants, purity, `@pure`
+// The type checker's side: evaluating constants and purity
 // ============================================================================
 
 std::vector<const Type*> TypeChecker::recordFieldTypes(const Type* type) {

@@ -248,7 +248,9 @@ void IRGen::forEachRef(llvm::Value* value, const Type* type, bool maybeNull,
     case TypeKind::String:
     case TypeKind::List:
     case TypeKind::Map:
-    case TypeKind::Set: fn(value, maybeNull); return;
+    case TypeKind::Set:
+    case TypeKind::Thread:
+    case TypeKind::Channel: fn(value, maybeNull); return;
     case TypeKind::View:
     case TypeKind::Interface: fn(builder_.CreateExtractValue(value, 0), maybeNull); return;
     case TypeKind::Class:
@@ -279,6 +281,8 @@ void IRGen::refOffsets(const Type* type, int64_t base, std::vector<int64_t>& out
     case TypeKind::List:
     case TypeKind::Map:
     case TypeKind::Set:
+    case TypeKind::Thread:
+    case TypeKind::Channel:
     case TypeKind::View:      // its list
     case TypeKind::Interface: // its object
         out.push_back(base);
@@ -350,7 +354,9 @@ llvm::Value* IRGen::copyValue(llvm::Value* value, const Type* type) {
     if (!isCounted(type)) return value;
     switch (type->kind) {
     case TypeKind::String:
-    case TypeKind::View: // a view field shares its list, like a view variable would
+    case TypeKind::Thread:  // the same thread
+    case TypeKind::Channel: // the same channel
+    case TypeKind::View:    // a view field shares its list, like a view variable would
         emitRetain(value, type);
         return value;
     case TypeKind::List:

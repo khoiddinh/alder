@@ -1,0 +1,53 @@
+# What can be spawned: functions, generic functions, methods (looked up on the receiver when
+# spawning, so an override runs), interface methods, struct methods (the struct is copied
+# into the thread), static methods; `void` functions, and default arguments.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+class Shape:
+    fn area(self) -> int:
+        return 0
+
+class Square(Shape):
+    side: int = 3
+    fn area(self) -> int:
+        return self.side * self.side
+    static fn unit() -> int:
+        return 1
+
+interface Named:
+    fn name(self) -> string
+
+class Dog{Named}:
+    fn name(self) -> string:
+        return "dog"
+
+struct Point:
+    x: int
+    y: int
+    fn sum(self) -> int:
+        return self.x + self.y
+
+fn twice[T](x: T) -> list[T]:
+    return [x, x]
+
+fn greet(who: string, punct: string = "!"):
+    print("hi " + who + punct)
+
+fn main() -> void:
+    s: Shape = Square()
+    n: Named = Dog()
+    p = Point(4, 5)
+    with threads:
+        a = spawn s.area()
+        b = spawn n.name()
+        c = spawn p.sum()
+        d = spawn Square.unit()
+        e = spawn twice("x")
+        print(a.join(), b.join(), c.join(), d.join(), e.join())
+    t = spawn greet("there")
+    t.join()
+
+# CHECK: 9 dog 9 1 ['x', 'x']
+# CHECK: hi there!
+# CHECK: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

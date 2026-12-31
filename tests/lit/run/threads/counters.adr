@@ -1,0 +1,47 @@
+# Statements on shared objects are atomic: N threads each adding M to a list element, a
+# field, a global, a static field and a map entry lose no updates, and `append` (std code
+# under `with self:`) loses no elements. `join()` gives each thread's result, `t.done` says
+# whether it finished. Everything is freed (`--rc-stats` counts every thread's objects).
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+# RUN: %alderc -O2 %s -o %t2 && %t2 | %FileCheck %s --check-prefix=OUT
+
+total = 0
+
+class Tally:
+    n: int = 0
+    seen: map[string, int] = {}
+    static calls: int = 0
+
+fn work(id: int, slots: list[int], tally: Tally, log: list[string]) -> int:
+    for i in range(1000):
+        slots[0] += 1
+        tally.n = tally.n + 1
+        tally.seen["k" + str(i % 3)] = tally.seen.get("k" + str(i % 3), 0) + 1
+        total += 1
+        Tally.calls += 1
+    log.append("worker " + str(id))
+    return id * 10
+
+fn main() -> int:
+    slots = [0]
+    tally = Tally()
+    log: list[string] = []
+    sum = 0
+    with threads:
+        handles: list[thread[int]] = []
+        for id in range(8):
+            handles.append(spawn work(id, slots, tally, log))
+        for t in handles:
+            sum += t.join()
+            print(t.done)
+    seen = 0
+    for v in tally.seen.values():
+        seen += v
+    print(slots[0], tally.n, total, Tally.calls, seen, len(log), sum)
+    return 0
+
+# CHECK-COUNT-8: true
+# CHECK: 8000 8000 8000 8000 8000 8 280
+# CHECK: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live
+# OUT: 8000 8000 8000 8000 8000 8 280

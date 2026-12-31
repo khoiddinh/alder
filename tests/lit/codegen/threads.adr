@@ -1,0 +1,67 @@
+# Locking costs nothing in a program that never spawns: no lock, share or flag checks. In one
+# that does, a `final` global is read without a lock, a statement that writes a global takes
+# the globals' lock for writing and one that reads it for reading, and the statement's locks
+# are given back before calling other code.
+#
+# Instrumentation changes the IR text this checks:
+# UNSUPPORTED: asan, tsan
+# RUN: split-file %s %t
+# RUN: %alderc --emit-llvm %t/plain.adr -o - | %FileCheck %s --check-prefix=PLAIN
+# RUN: %alderc --emit-llvm %t/threaded.adr -o - | %FileCheck %s
+
+#--- plain.adr
+count = 0
+
+class Box:
+    n: int = 0
+
+fn bump(b: Box, xs: list[int]):
+    b.n += 1
+    xs[0] += 1
+    xs.append(2)
+    count += 1
+
+fn main() -> void:
+    b = Box()
+    xs = [1]
+    lock b:
+        bump(b, xs)
+    print(b.n, xs, count)
+
+# PLAIN-NOT: alder_lock
+# PLAIN-NOT: alder_share
+# PLAIN-NOT: alder_spawn
+
+#--- threaded.adr
+final LIMIT = 5
+count = 0
+
+fn limit() -> int:
+    return LIMIT
+
+fn bump():
+    count += 1
+
+fn read() -> int:
+    return count
+
+fn twice() -> int:
+    return limit() + limit()
+
+fn main() -> void:
+    t = spawn bump()
+    t.join()
+    print(twice(), read())
+
+# CHECK-LABEL: define internal i64 @alder.limit(
+# CHECK-NOT:   call void @alder_lock{{(_globals)?}}(
+# CHECK:       ret i64
+# CHECK-LABEL: define internal void @alder.bump(
+# CHECK:       call void @alder_lock_globals(i32 1)
+# CHECK:       ret void
+# CHECK-LABEL: define internal i64 @alder.read(
+# CHECK:       call void @alder_lock_globals(i32 0)
+# CHECK:       ret i64
+# CHECK-LABEL: define internal i64 @alder.twice(
+# CHECK:       call void @alder_lock_release_to
+# CHECK:       call i64 @alder.limit()

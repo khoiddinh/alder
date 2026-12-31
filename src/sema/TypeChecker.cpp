@@ -117,9 +117,10 @@ void TypeChecker::check(ModuleNode* module) {
     for (Node* item : module->items)
         if (auto* cls = dyn_cast<ClassDecl>(item)) resolveInterfaceArgs(cls);
     for (Node* item : module->items) {
-        if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->symbol)
-            typeOfSymbol(cls->symbol);
-        else if (auto* iface = dyn_cast<InterfaceDecl>(item); iface && iface->symbol)
+        if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->symbol) {
+            const Type* t = typeOfSymbol(cls->symbol);
+            if (cls->builtin && cls->name == "Error") errorClass_ = t;
+        } else if (auto* iface = dyn_cast<InterfaceDecl>(item); iface && iface->symbol)
             typeOfSymbol(iface->symbol);
     }
 
@@ -145,6 +146,7 @@ void TypeChecker::check(ModuleNode* module) {
     newItems_.clear();
     for (auto& [cls, fn] : newMethods_) cls->methods.push_back(fn);
     newMethods_.clear();
+    resolveInferredThreads();
     checkRaisesOfModule(module); // needs every expression's type
 }
 
@@ -264,6 +266,8 @@ const Type* TypeChecker::typeFrom(TypeExpr* type) {
             return types_.voidType();
         }
         // list, view, ptr, thread, channel
+        if (!named->raises.empty() && n != "thread")
+            diags_.error(named->raises[0]->span, "only a `thread` type lists errors (`raises`)");
         if (named->args.size() != 1) {
             diags_.error(named->span, quoted(n) + " needs one type argument, like `" + n + "[int]`");
             return types_.errorType();
@@ -276,7 +280,24 @@ const Type* TypeChecker::typeFrom(TypeExpr* type) {
         if (n == "list") return types_.list(elem);
         if (n == "view") return types_.view(elem);
         if (n == "ptr") return types_.ptr(elem);
-        if (n == "thread") return types_.thread(elem);
+        if (n == "thread") {
+            std::vector<const Type*> errors;
+            for (TypeExpr* r : named->raises) {
+                const Type* t = typeFrom(r);
+                if (!t->isError() && !isErrorClass(t)) {
+                    diags_.error(r->span,
+                                 "`raises` lists error classes (based on `Error`), but " + quoted(t) + " isn't one");
+                    return types_.errorType();
+                }
+                errors.push_back(t);
+            }
+            if (errors.empty() && inferThreadErrors_ && !elem->isError()) {
+                const Type* t = types_.inferredThread(elem);
+                inferredThreads_[t].span = named->span;
+                return t;
+            }
+            return types_.thread(elem, errors);
+        }
         return types_.channel(elem);
     }
 
@@ -663,7 +684,11 @@ void TypeChecker::checkVarDecl(VarDeclStmt* decl, bool topLevel) {
 
     const Type* t;
     if (decl->type) {
-        t = typeFrom(decl->type);
+        {
+            // In a local's type, `thread[int]` takes its errors from the threads stored in it.
+            llvm::SaveAndRestore infer(inferThreadErrors_, !topLevel);
+            t = typeFrom(decl->type);
+        }
         if (t->is(TypeKind::Void)) {
             diags_.error(decl->type->span, "a variable can't have type `void`");
             t = types_.errorType();
@@ -971,8 +996,10 @@ void TypeChecker::checkMatch(MatchStmt* match) {
     const Type* subject = synth(match->subject);
     bool subjectReadOnly = readOnlyReason(match->subject).has_value();
 
-    enum class Shape { Optional, Bool, Int, String, Other } shape = Shape::Other;
-    if (subject->is(TypeKind::Optional))
+    enum class Shape { Optional, Bool, Int, String, Class, Other } shape = Shape::Other;
+    if (subject->isClass())
+        shape = Shape::Class;
+    else if (subject->is(TypeKind::Optional))
         shape = Shape::Optional;
     else if (subject->is(TypeKind::Bool))
         shape = Shape::Bool;
@@ -982,12 +1009,14 @@ void TypeChecker::checkMatch(MatchStmt* match) {
         shape = Shape::String;
     else if (!subject->isError()) {
         auto d = diags_.error(match->subject->span,
-                              "`match` works on `int`, `string`, `bool` and optionals, not " + quoted(subject));
+                              "`match` works on `int`, `string`, `bool`, optionals and class instances, not " +
+                                  quoted(subject));
         if (subject->is(TypeKind::Float)) d.help("compare floats with `if`/`elif` instead");
     }
 
     bool sawNone = false, sawValue = false, sawTrue = false, sawFalse = false;
     const Pattern* catchAll = nullptr;
+    std::vector<std::pair<const Type*, SourceSpan>> classCases; // `case PortError:`
     std::vector<std::pair<ConstValue, SourceSpan>> seen;
 
     for (MatchCase& c : match->cases) {
@@ -1002,6 +1031,33 @@ void TypeChecker::checkMatch(MatchStmt* match) {
             if (shape != Shape::Optional && !subject->isError())
                 diags_.error(p->span, "`case none` only makes sense for an optional, and this is " + quoted(subject));
             sawNone = true;
+        } else if (auto* np = dyn_cast<NamePattern>(p); np && np->typeSymbol) {
+            // `case PortError as e:`: instances of a class (and its subclasses).
+            const Type* t = typeOfSymbol(np->typeSymbol);
+            if (shape != Shape::Class) {
+                if (!subject->isError())
+                    diags_.error(p->span, "a class case like `case " + np->name +
+                                              ":` matches class instances, and this is " + quoted(subject));
+            } else if (!t->isClass()) {
+                if (!t->isError()) diags_.error(p->span, quoted(t) + " isn't a class, so it can't be a case here");
+            } else if (!isSubclass(t->decl, subject->decl)) {
+                diags_.error(p->span, quoted(t) + " isn't " + quoted(subject) +
+                                          " or a subclass of it, so this case "
+                                          "never matches");
+            } else {
+                for (auto& [prev, at] : classCases)
+                    if (isSubclass(t->decl, prev->decl)) {
+                        diags_.warning(p->span, "this case is never reached")
+                            .note(at, quoted(prev) + " is matched here first");
+                        break;
+                    }
+                classCases.push_back({t, p->span});
+                if (t == subject) catchAll = catchAll ? catchAll : p;
+            }
+            if (np->symbol) {
+                np->symbol->type = t->isClass() ? t : types_.errorType();
+                np->symbol->readOnly = subjectReadOnly;
+            }
         } else if (auto* np = dyn_cast<NamePattern>(p)) {
             if (np->isConstant && np->symbol) {
                 // `case LIMIT:` compares against a constant.
@@ -1031,7 +1087,11 @@ void TypeChecker::checkMatch(MatchStmt* match) {
                     catchAll = catchAll ? catchAll : p;
             }
         } else if (auto* lp = dyn_cast<LiteralPattern>(p)) {
-            if (shape == Shape::Optional) {
+            if (shape == Shape::Class) {
+                synth(lp->value);
+                diags_.error(p->span, "a class instance is matched by its class, like `case " +
+                                          (subject->decl ? subject->decl->name : std::string("Error")) + " as x:`");
+            } else if (shape == Shape::Optional) {
                 synth(lp->value);
                 diags_.error(p->span, "an optional is matched with `case none:` and `case name:`")
                     .help("bind the value with `case x:`, then compare `x` inside that case");
@@ -1056,6 +1116,16 @@ void TypeChecker::checkMatch(MatchStmt* match) {
         return;
     }
     bool exhaustive = catchAll != nullptr;
+    if (shape == Shape::Class && !exhaustive) {
+        // On an `except e:` variable the cases need only cover the errors that can get there,
+        // which are known once the raised errors are (TypeCheckerErrors.cpp).
+        auto* name = dyn_cast<NameExpr>(match->subject);
+        if (name && name->symbol && catchAllErrors_.count(name->symbol)) {
+            errorMatches_[match] = classCases;
+            exhaustiveMatches_.insert(match);
+            return;
+        }
+    }
     if (shape == Shape::Bool) exhaustive = exhaustive || (sawTrue && sawFalse);
     if (shape == Shape::Optional) exhaustive = exhaustive || (sawNone && sawValue);
     if (exhaustive) {
@@ -1069,6 +1139,9 @@ void TypeChecker::checkMatch(MatchStmt* match) {
         d.help("add `case none:`");
     else if (shape == Shape::Optional)
         d.help("add a case for the value, like `case x:`");
+    else if (shape == Shape::Class)
+        d.help("add `case _:` for the other " + quoted(subject) + " values")
+            .note("only a match on an `except e:` variable can list each error instead");
     else
         d.help("add `case _:` to handle the remaining values");
 }
@@ -1076,6 +1149,18 @@ void TypeChecker::checkMatch(MatchStmt* match) {
 void TypeChecker::checkTry(TryStmt* stmt) {
     checkBlock(stmt->body);
     for (ExceptClause& c : stmt->excepts) {
+        if (c.catchAll) { // `except e:`: its type is `Error`; the raise check works out what it can be
+            if (&c != &stmt->excepts.back())
+                diags_.error(c.span,
+                             "`except " + c.binding + ":` catches every error, so it must be the last `except`");
+            if (errorClass_) c.caught.push_back(errorClass_);
+            if (c.symbol) {
+                c.symbol->type = errorClass_ ? errorClass_ : types_.errorType();
+                catchAllErrors_[c.symbol];
+            }
+            checkBlock(c.body);
+            continue;
+        }
         const Type* common = nullptr;
         for (TypeExpr* te : c.types) {
             const Type* t = typeFrom(te);
@@ -1106,6 +1191,19 @@ void TypeChecker::checkTry(TryStmt* stmt) {
 }
 
 void TypeChecker::checkWith(WithStmt* stmt) {
+    if (stmt->isLock) { // `lock a, b:`: objects that can change
+        for (WithItem& item : stmt->items) {
+            const Type* t = synth(item.value);
+            if (t->isError() || t->isModifiableHeap()) continue;
+            diags_
+                .error(item.value->span, "`lock` takes objects that can change (a class instance, list, map or "
+                                         "set), but this is " +
+                                             quoted(t))
+                .help("values such as numbers and structs are copied, so other threads never see this one");
+        }
+        checkBlock(stmt->body);
+        return;
+    }
     for (WithItem& item : stmt->items) {
         Expr* v = item.value;
         // `with threads:` and `with perftime("label"):`
@@ -1133,14 +1231,13 @@ void TypeChecker::checkWith(WithStmt* stmt) {
             continue;
         }
         if (t->isError()) continue;
-        if (t->isModifiableHeap()) { // `with a, b:` locks the objects
-            if (!item.binding.empty())
-                diags_.error(item.bindingSpan, "`with x:` locks `x`; it doesn't bind a new name")
-                    .help("write `with " + item.binding + ":` after assigning it");
+        if (t->isModifiableHeap()) {
+            diags_.error(v->span, "`with` doesn't lock objects")
+                .help("write `lock " + std::string(sources_.text(v->span)) + ":` to hold it for the block");
             continue;
         }
-        diags_.error(v->span, "`with` takes `threads`, `perftime(\"label\")`, an allocation (`buf = alloc[T](n)`), "
-                              "or objects to lock, but this is " +
+        diags_.error(v->span, "`with` takes `threads`, `perftime(\"label\")` or an allocation (`buf = alloc[T](n)`), "
+                              "but this is " +
                                   quoted(t));
     }
     checkBlock(stmt->body);

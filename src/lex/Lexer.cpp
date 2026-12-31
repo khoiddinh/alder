@@ -236,6 +236,7 @@ bool Lexer::startsStatement() const {
     case TokenKind::KwExcept:
     case TokenKind::KwFinally:
     case TokenKind::KwWith:
+    case TokenKind::KwLock:
     case TokenKind::KwRegion:
     case TokenKind::KwDefer:
     case TokenKind::KwRaise:

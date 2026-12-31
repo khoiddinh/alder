@@ -1,0 +1,84 @@
+# `except e:` and class cases in `match`: the match must handle every error `e` can be (what
+# the `try` block raises that earlier clauses don't catch), a case for an error it can't be is
+# an error, `except e:` comes last and must have something to catch, and `raise e` raises
+# again just what `e` can be. Class cases match class instances only.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+class PortError(Error):
+    pass
+
+class Other(Error):
+    pass
+
+fn parse(n: int) -> int raises PortError, ValueError:
+    if n < 0:
+        raise PortError("neg")
+    return n
+
+fn quiet() -> int:
+    return 1
+
+fn again(n: int) -> int raises PortError:
+    try:
+        return parse(n)
+    except e:
+        raise e
+
+fn fine(n: int) -> int raises PortError, ValueError:
+    try:
+        return parse(n)
+    except e:
+        raise e
+
+fn main() -> void:
+    try:
+        print(parse(1))
+    except e:
+        match e:
+            case PortError as p:
+                print(p.message)
+    try:
+        print(parse(2))
+    except e:
+        match e:
+            case PortError:
+                print("p")
+            case ValueError:
+                print("v")
+            case Other:
+                print("o")
+    try:
+        print(parse(3))
+    except e:
+        print(e)
+    except PortError:
+        print("x")
+    try:
+        print(quiet())
+    except e:
+        print(e)
+    try:
+        print(parse(4))
+    except ValueError:
+        print("v")
+    except e:
+        match e:
+            case PortError as p:
+                print(p.message)
+    x = 3
+    match x:
+        case PortError:
+            pass
+        case _:
+            pass
+    print(try? fine(1))
+
+# CHECK: except-match.adr:26:9: error: this raises `ValueError`, which isn't handled
+# CHECK: except-match.adr:38:9: error: this `match` doesn't handle every error `e` can be: `ValueError` isn't handled
+# CHECK: except-match.adr:49:18: error: `e` can't be `Other`
+# CHECK: except-match.adr:53:5: error: `except e:` catches every error, so it must be the last `except`
+# CHECK: except-match.adr:59:5: error: nothing in the `try` block can raise an error that gets to this `except`
+# CHECK: except-match.adr:71:14: error: a class case like `case PortError:` matches class instances, and this is `int`
+# CHECK-NOT: error:
+# CHECK: 6 errors generated.

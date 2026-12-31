@@ -1,0 +1,19 @@
+# Sending on a closed channel panics, and a panic on any thread stops the whole program.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+fn late(ch: channel[int]):
+    ch.send(1)
+
+fn main() -> void:
+    ch = channel[int]()
+    ch.close()
+    t = spawn late(ch)
+    t.join()
+    print("not reached")
+
+# CHECK:      panic: send on a closed channel
+# CHECK-NEXT:   at late ({{.*}}channel-closed.adr:7)
+# CHECK-NOT:  not reached
+# CHECK:      exit code: 101

@@ -38,13 +38,17 @@ enum class TypeKind {
 class Type {
 public:
     TypeKind kind;
-    unsigned bits = 0;              // Int, Float
-    bool isSigned = true;           // Int
-    const Type* elem = nullptr;     // List, View, Ptr, Thread, Channel, Optional; a Map's values; a Set's elements
-    const Type* key = nullptr;      // Map
-    bool ordered = false;           // Map, Set: a B-tree sorted by key rather than a hash table
+    unsigned bits = 0;          // Int, Float
+    bool isSigned = true;       // Int
+    const Type* elem = nullptr; // List, View, Ptr, Thread, Channel, Optional; a Map's values; a Set's elements
+    const Type* key = nullptr;  // Map
+    bool ordered = false;       // Map, Set: a B-tree sorted by key rather than a hash table
+    /// Thread: written in a local variable's type without `raises`, so its errors are what the
+    /// threads stored in it raise (worked out after the function is checked, into `elems`).
+    bool inferred = false;
     Symbol* decl = nullptr;         // Class, Interface, TypeParam
-    std::vector<const Type*> elems; // Tuple; a generic Class or Interface's type arguments (`Stack[T]`)
+    std::vector<const Type*> elems; // Tuple; a generic Class or Interface's type arguments (`Stack[T]`); the
+                                    // errors a Thread's function can raise (`thread[int raises IOError]`)
 
     bool is(TypeKind k) const { return kind == k; }
     bool isInteger() const { return kind == TypeKind::Int; }
@@ -89,7 +93,12 @@ public:
     const Type* list(const Type* elem) { return wrap(TypeKind::List, elem); }
     const Type* view(const Type* elem) { return wrap(TypeKind::View, elem); }
     const Type* ptr(const Type* elem) { return wrap(TypeKind::Ptr, elem); }
-    const Type* thread(const Type* elem) { return wrap(TypeKind::Thread, elem); }
+    /// A thread whose function returns `elem` and can raise `errors` (error classes). Errors
+    /// another one in the list covers are left out, and the rest are sorted by name, so the
+    /// same set always makes the same type.
+    const Type* thread(const Type* elem, const std::vector<const Type*>& errors = {});
+    /// A new thread type whose errors are inferred (each one distinct; see `Type::inferred`).
+    const Type* inferredThread(const Type* elem);
     const Type* channel(const Type* elem) { return wrap(TypeKind::Channel, elem); }
     const Type* optional(const Type* elem);
     const Type* map(const Type* key, const Type* value, bool ordered);
@@ -110,6 +119,7 @@ private:
     std::map<std::pair<int, Symbol*>, const Type*> named_;
     std::map<std::tuple<int, const Type*, const Type*, bool>, const Type*> keyed_; // maps and sets
     std::map<std::vector<const Type*>, const Type*> tuples_;
+    std::map<std::pair<const Type*, std::vector<const Type*>>, const Type*> threads_;
     std::map<std::tuple<int, Symbol*, std::vector<const Type*>>, const Type*> applied_;
     const Type *int64_, *float64_, *bool_, *string_, *void_, *none_, *range_, *error_;
 };

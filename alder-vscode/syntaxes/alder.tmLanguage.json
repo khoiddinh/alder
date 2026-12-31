@@ -153,7 +153,7 @@
         },
         {
           "name": "entity.name.type.alder",
-          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
         }
       ]
     },
@@ -485,7 +485,7 @@
       ]
     },
     "variable-annotation": {
-      "begin": "^\\s*(?:(final|const|static)\\s+)?(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?=\\s*[A-Za-z_])",
+      "begin": "^\\s*(?:(final|const|static)\\s+)?(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?=\\s*[A-Za-z_])",
       "beginCaptures": {
         "1": {
           "name": "storage.modifier.alder"
@@ -544,7 +544,7 @@
         },
         {
           "name": "variable.other.declaration.alder",
-          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
         },
         {
           "name": "punctuation.separator.comma.alder",
@@ -612,7 +612,7 @@
         },
         {
           "name": "keyword.control.block.alder",
-          "match": "\\b(?:with|region|unsafe|defer)\\b"
+          "match": "\\b(?:with|lock|region|unsafe|defer)\\b"
         },
         {
           "name": "storage.type.alder",
@@ -686,7 +686,7 @@
         },
         {
           "name": "entity.name.function.call.alder",
-          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b(?=\\s*\\()"
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b(?=\\s*\\()"
         }
       ]
     },

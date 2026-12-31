@@ -58,6 +58,7 @@ add_library(alder_core STATIC
     src/codegen/IRGenOptionals.cpp
     src/codegen/IRGenErrors.cpp
     src/codegen/IRGenStructs.cpp
+    src/codegen/IRGenThreads.cpp
     src/codegen/IRGenUnsafe.cpp
   src/codegen/IRGenFormat.cpp
   src/codegen/IRGenRefCount.cpp
@@ -83,16 +84,24 @@ endif()
 target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 # ---- Runtime library (linked into every compiled Alder program) ----
-add_library(alder_rt STATIC runtime/core.c runtime/gc.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c runtime/raw.c runtime/region.c)
+set(ALDER_RT_SOURCES runtime/core.c runtime/gc.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c
+    runtime/raw.c runtime/region.c runtime/thread.c)
+add_library(alder_rt STATIC ${ALDER_RT_SOURCES})
 set_target_properties(alder_rt PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
+# The same, built with ThreadSanitizer, for `alderc --sanitize=thread`: the runtime's own
+# atomics (the object locks) are then visible to it.
+add_library(alder_rt_tsan STATIC ${ALDER_RT_SOURCES})
+set_target_properties(alder_rt_tsan PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(alder_rt_tsan PRIVATE -O1 -g -fsanitize=thread -Wall -Wextra)
 
 # ---- Compiler executable ----
 add_executable(alderc src/driver/main.cpp)
 target_link_libraries(alderc PRIVATE alder_core)
-add_dependencies(alderc alder_rt)
+add_dependencies(alderc alder_rt alder_rt_tsan)
 # Where alderc finds the runtime when linking (overridable with ALDER_RUNTIME at run time).
-target_compile_definitions(alderc PRIVATE ALDER_RUNTIME_LIB="$<TARGET_FILE:alder_rt>" ALDER_LLVM_BIN_DIR="${LLVM_TOOLS_BINARY_DIR}"
+target_compile_definitions(alderc PRIVATE ALDER_RUNTIME_LIB="$<TARGET_FILE:alder_rt>"
+                                          ALDER_RUNTIME_TSAN_LIB="$<TARGET_FILE:alder_rt_tsan>" ALDER_LLVM_BIN_DIR="${LLVM_TOOLS_BINARY_DIR}"
                                           ALDER_STD_DIR="${CMAKE_SOURCE_DIR}/std")
 
 # ---- Unit tests (GoogleTest) ----
@@ -148,8 +157,15 @@ if(LIT_EXECUTABLE AND FILECHECK_EXECUTABLE AND SPLIT_FILE_EXECUTABLE)
       --param filecheck=${FILECHECK_EXECUTABLE}
       --param split-file=${SPLIT_FILE_EXECUTABLE}
       --param sanitize=address)
-  # Both write test outputs to the same Output/ folders, so they must not run at once.
-  set_tests_properties(lit lit-asan PROPERTIES RESOURCE_LOCK lit-output)
+  # The thread tests under ThreadSanitizer, to catch data races in generated code.
+  add_test(NAME lit-tsan
+    COMMAND ${LIT_EXECUTABLE} -sv ${CMAKE_SOURCE_DIR}/tests/lit/run/threads
+      --param alderc=$<TARGET_FILE:alderc>
+      --param filecheck=${FILECHECK_EXECUTABLE}
+      --param split-file=${SPLIT_FILE_EXECUTABLE}
+      --param sanitize=thread)
+  # They write test outputs to the same Output/ folders, so they must not run at once.
+  set_tests_properties(lit lit-asan lit-tsan PROPERTIES RESOURCE_LOCK lit-output)
 else()
   message(WARNING "lit, FileCheck or split-file not found: golden tests disabled (pip install lit)")
 endif()

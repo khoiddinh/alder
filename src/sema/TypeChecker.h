@@ -270,6 +270,24 @@ private:
     size_t depth = 0;                               // the depth of the copy being checked
     std::string chainStart_;                        // the first copy of the chain being checked
     const Type* valueError_ = nullptr;              // the prelude's, raised by int(s) and float(s)
+    const Type* errorClass_ = nullptr;              // the prelude's `Error`, the base of every error
+    /// Thread types whose errors are inferred: what's stored in each, and where it's written.
+    struct InferredThread {
+        std::vector<const Type*> sources;
+        SourceSpan span;
+    };
+    mutable std::unordered_map<const Type*, InferredThread> inferredThreads_;
+    mutable std::vector<std::pair<const Type*, const Type*>> inferredFlows_; // into types that list errors
+    bool inferThreadErrors_ = false;                                         // a local variable's type is being read
+    /// The same type, where an inferred thread type stands for any thread type with the same
+    /// result (and is tied to it: see InferredThread).
+    bool sameUpToInferred(const Type* a, const Type* b) const;
+    /// Work out the inferred thread types' errors, then check where they went.
+    void resolveInferredThreads();
+    /// `except e:` variables, and (once the errors are worked out) what each can be.
+    std::unordered_map<const Symbol*, std::vector<const Type*>> catchAllErrors_;
+    /// Matches on an `except e:` variable, checked against what it can be once that's known.
+    std::unordered_map<const MatchStmt*, std::vector<std::pair<const Type*, SourceSpan>>> errorMatches_;
 
     // ---- compile-time evaluation and purity (ConstEval.cpp) ----
     struct ImpureStep {
@@ -336,6 +354,8 @@ private:
     bool escape(const Type* error);
     void explainUnhandled(DiagnosticBuilder& d, const std::vector<const Type*>& errors, const std::string& passOn = "");
     void checkExcepts(TryStmt* stmt, const std::vector<const Type*>& raised);
+    /// A `match` on an `except e:` variable handles every error it can be.
+    void checkErrorMatch(MatchStmt* match, const std::vector<std::pair<const Type*, SourceSpan>>& cases);
     const Expr* forIterable_ = nullptr; // the `for` iterable being checked: only it may be `range(...)`
     std::unordered_map<const CallExpr*, std::string> perftimeLabels_;
     const Expr* withItem_ = nullptr; // the `with` item being checked: only it may be `perftime(...)`

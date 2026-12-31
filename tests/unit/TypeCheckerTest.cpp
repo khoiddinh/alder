@@ -372,7 +372,7 @@ TEST(TypeCheckerTest, MatchUnreachableAfterWildcard) {
 
 TEST(TypeCheckerTest, MatchOnFloatIsAnError) {
     auto c = body("    match 1.5:\n        case _:\n            pass\n");
-    EXPECT_ERROR(c, "`match` works on `int`, `string`, `bool` and optionals, not `float`");
+    EXPECT_ERROR(c, "`match` works on `int`, `string`, `bool`, optionals and class instances, not `float`");
 }
 
 TEST(TypeCheckerTest, MatchOptional) {

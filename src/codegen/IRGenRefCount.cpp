@@ -42,7 +42,8 @@ constexpr unsigned kHeaderFlags = 4;                 // field number in alder.he
 
 bool IRGen::isCounted(const Type* type) {
     return type->is(TypeKind::String) || type->is(TypeKind::List) || type->is(TypeKind::View) || type->isMapOrSet() ||
-           type->is(TypeKind::Interface) || (type->is(TypeKind::Optional) && isCounted(type->elem)) ||
+           type->is(TypeKind::Thread) || type->is(TypeKind::Channel) || type->is(TypeKind::Interface) ||
+           (type->is(TypeKind::Optional) && isCounted(type->elem)) ||
            (type->is(TypeKind::Class) && (!type->isStruct() || structCounted(type))) ||
            (type->is(TypeKind::Tuple) && structCounted(type));
 }
@@ -317,6 +318,7 @@ IRGen::FullExpr::~FullExpr() {
 
 void IRGen::FullExpr::emitReleases() {
     for (auto it = temps_.rbegin(); it != temps_.rend(); ++it) gen_.emitRelease(it->value, it->type);
+    if (gen_.fn_->fullExprs.front() == this) gen_.releaseLock(); // the statement is left
 }
 
 void IRGen::FullExpr::finish() {
@@ -324,6 +326,7 @@ void IRGen::FullExpr::finish() {
     if (gen_.blockOpen())
         for (auto it = temps_.rbegin(); it != temps_.rend(); ++it) gen_.emitRelease(it->value, it->type);
     temps_.clear();
+    if (gen_.fn_->fullExprs.front() == this) gen_.releaseLock(); // the statement is done
 }
 
 void IRGen::pushScope() { fn_->scopes.emplace_back(); }
@@ -335,7 +338,11 @@ void IRGen::popScope() {
 
 void IRGen::releaseScopes(size_t from) {
     for (size_t i = fn_->scopes.size(); i-- > from;) {
-        if (!blockOpen()) return; // a `finally` returned, raised or left a loop
+        if (!blockOpen()) return;                      // a `finally` returned, raised or left a loop
+        if (llvm::Value* group = fn_->scopes[i].group) // wait for the block's threads first
+            builder_.CreateCall(runtime(Runtime::GroupExit), {group});
+        if (llvm::Value* mark = fn_->scopes[i].lockedFrom) // a `lock` block's: before its objects go
+            builder_.CreateCall(runtime(Runtime::LockReleaseTo), {mark});
         emitScopeExits(i);
         std::vector<Counted>& slots = fn_->scopes[i].slots;
         for (auto it = slots.rbegin(); it != slots.rend(); ++it)

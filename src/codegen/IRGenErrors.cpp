@@ -72,6 +72,7 @@ void IRGen::emitRaise(llvm::Value* err) {
     }
     releaseScopes(0);
     if (!blockOpen()) return;
+    releaseLock();
     llvm::Type* ret = fn_->fn->getReturnType();
     if (ret->isStructTy())
         builder_.CreateRet(builder_.CreateInsertValue(llvm::PoisonValue::get(ret), err, 1));
@@ -80,6 +81,7 @@ void IRGen::emitRaise(llvm::Value* err) {
 }
 
 void IRGen::emitRet(llvm::Value* value) {
+    releaseLock();
     llvm::Type* ret = fn_->fn->getReturnType();
     if (!fn_->raises) {
         if (value)
@@ -142,8 +144,9 @@ void IRGen::emitTry(TryStmt* stmt) {
         enter(dispatch);
         llvm::Value* err = builder_.CreateLoad(builder_.getPtrTy(), errSlot, "err");
         for (ExceptClause& c : stmt->excepts) {
-            llvm::Value* matches = builder_.getFalse();
-            for (const Type* t : c.caught) matches = builder_.CreateOr(matches, isInstance(err, t->decl));
+            llvm::Value* matches = c.catchAll ? builder_.getTrue() : builder_.getFalse(); // `except e:` takes any
+            if (!c.catchAll)
+                for (const Type* t : c.caught) matches = builder_.CreateOr(matches, isInstance(err, t->decl));
             llvm::BasicBlock* body = newBlock("except");
             llvm::BasicBlock* next = newBlock("except.next");
             builder_.CreateCondBr(matches, body, next);

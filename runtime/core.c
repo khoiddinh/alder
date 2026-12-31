@@ -77,9 +77,12 @@ int64_t alder_free_count(void) { return rt_thread.frees; }
 void alder_rc_stats(void) {
     alder_gc_collect(); // cycles left at exit aren't leaks
     fflush(stdout);
-    int64_t live = rt_thread.allocs - rt_thread.frees;
-    fprintf(stderr, "rc-stats: %lld allocated, %lld freed, %lld live\n", (long long)rt_thread.allocs,
-            (long long)rt_thread.frees, (long long)live);
+    int64_t allocs, frees; // this thread's, and those of threads that have ended
+    rt_thread_totals(&allocs, &frees);
+    allocs += rt_thread.allocs;
+    frees += rt_thread.frees;
+    fprintf(stderr, "rc-stats: %lld allocated, %lld freed, %lld live\n", (long long)allocs, (long long)frees,
+            (long long)(allocs - frees));
 }
 
 // ============================================================================
@@ -126,7 +129,11 @@ void alder_free(AlderObject* obj) {
 }
 
 void rt_free_contents(AlderObject* obj) {
-    if (rt_is_object(obj)) {
+    if (obj->type->kind == ALDER_KIND_THREAD) {
+        rt_thread_free_contents((AlderThread*)obj);
+    } else if (obj->type->kind == ALDER_KIND_CHANNEL) {
+        rt_channel_free_contents((AlderChannel*)obj);
+    } else if (rt_is_object(obj)) {
         rt_object_free_fields(obj);
     } else if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET) {
         rt_map_free_contents((AlderMap*)obj);
@@ -186,6 +193,10 @@ void rt_memo_put(CopyMemo* memo, AlderObject* key, AlderObject* value) {
 AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
     if (!obj) return NULL;                                          // `none`
     if (obj->type->kind == ALDER_KIND_STRING) return rt_share(obj); // immutable: shared
+    if (obj->type->kind == ALDER_KIND_THREAD || obj->type->kind == ALDER_KIND_CHANNEL) {
+        retain(obj); // a thread or a channel is one thing: a copy refers to the same one
+        return obj;
+    }
     AlderObject* seen = memo_get(memo, obj);
     if (seen) {
         retain(seen);
@@ -246,6 +257,7 @@ AlderObject* alder_deep_copy(AlderObject* obj) {
 int rt_deeply_unique(const AlderObject* obj) {
     if (!obj) return 1; // `none`
     if (obj->type->kind == ALDER_KIND_STRING) return 1;
+    if (obj->type->kind == ALDER_KIND_THREAD || obj->type->kind == ALDER_KIND_CHANNEL) return 0;
     if (obj->rc != 1 || (obj->flags & (RT_SLOW_FLAGS | ALDER_OBJ_FROZEN))) return 0;
     if (rt_is_object(obj)) return rt_object_deeply_unique(obj);
     if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET)
@@ -269,7 +281,8 @@ AlderObject* alder_take_or_copy(AlderObject* obj) {
 void rt_freeze(AlderObject* obj) {
     if (!obj) return;                                 // `none`
     if (obj->type->kind == ALDER_KIND_STRING) return; // already unmodifiable
-    if (obj->flags & ALDER_OBJ_FROZEN) return;        // done already (objects can form cycles)
+    if (obj->type->kind == ALDER_KIND_THREAD || obj->type->kind == ALDER_KIND_CHANNEL) return;
+    if (obj->flags & ALDER_OBJ_FROZEN) return; // done already (objects can form cycles)
     obj->flags |= ALDER_OBJ_FROZEN;
     if (rt_is_object(obj)) {
         rt_object_freeze(obj);
@@ -302,6 +315,10 @@ _Thread_local const AlderLoc* alder_std_caller;
 
 _Noreturn void alder_panic(const char* msg, int64_t len, const AlderLoc* loc) {
     fflush(stdout);
+    if (!loc) { // found by the runtime, away from any line of the program
+        fprintf(stderr, "panic: %.*s\n", (int)len, msg);
+        exit(101);
+    }
     const AlderLoc* at = loc->std && alder_std_caller ? alder_std_caller : loc;
     fprintf(stderr, "panic: %.*s\n  at %s (%s:%d)\n", (int)len, msg, at->fn, at->file, at->line);
     if (at != loc) fprintf(stderr, "  in the standard library's %s (%s:%d)\n", loc->fn, loc->file, loc->line);
@@ -567,6 +584,7 @@ AlderList* alder_list_new(const AlderTypeInfo* type, int64_t cap) {
 
 /// Make room for at least `min_cap` elements (generated code calls this when a list is full).
 void alder_list_grow(AlderList* list, int64_t min_cap) {
+    rt_lock_if_shared((AlderObject*)list, 1);
     if (list->cap >= min_cap) return;
     int64_t cap = list->cap < 4 ? 4 : list->cap * 2;
     if (cap < min_cap) cap = min_cap;
@@ -585,6 +603,7 @@ void alder_list_grow(AlderList* list, int64_t min_cap) {
 }
 
 AlderList* alder_list_copy_range(const AlderList* list, int64_t start, int64_t count) {
+    rt_lock_if_shared((AlderObject*)list, 0);
     int64_t size = list->header.type->elem_size;
     AlderList* copy = alder_list_new(list->header.type, count);
     memcpy(copy->data, (const char*)list->data + start * size, (size_t)(count * size));
@@ -594,6 +613,8 @@ AlderList* alder_list_copy_range(const AlderList* list, int64_t start, int64_t c
 }
 
 AlderList* alder_list_concat(const AlderList* a, const AlderList* b) {
+    rt_lock_if_shared((AlderObject*)a, 0);
+    rt_lock_if_shared((AlderObject*)b, 0);
     int64_t size = a->header.type->elem_size;
     AlderList* list = alder_list_new(a->header.type, a->len + b->len);
     memcpy(list->data, a->data, (size_t)(a->len * size));
@@ -605,16 +626,25 @@ AlderList* alder_list_concat(const AlderList* a, const AlderList* b) {
 
 /// Append `count` elements of `src` starting at `start` (`xs += ys`). `src` may be `dst`.
 void alder_list_extend(AlderList* dst, const AlderList* src, int64_t start, int64_t count) {
+    rt_lock_if_shared((AlderObject*)dst, 1);
+    rt_lock_if_shared((AlderObject*)src, 0);
     int64_t size = dst->header.type->elem_size;
     alder_list_grow(dst, dst->len + count); // may move src's data when src == dst, so read it after
     memmove((char*)dst->data + dst->len * size, (const char*)src->data + start * size, (size_t)(count * size));
     retain_elements(dst, dst->len, count);
+    if (dst->header.flags & ALDER_OBJ_SHARED) { // what a shared list holds is shared too
+        const AlderTypeInfo* elem = dst->header.type->elem;
+        for (int64_t i = dst->len; i < dst->len + count; ++i)
+            for (int64_t k = 0; k < rt_ref_count(elem); ++k)
+                alder_share(*rt_ref_at(elem, (char*)dst->data + i * size, k));
+    }
     dst->len += count;
 }
 
 /// Remove the element at `index` (already checked), moving the rest down. The caller takes over
 /// the removed element's reference.
 void alder_list_truncate(AlderList* list, int64_t n) {
+    rt_lock_if_shared((AlderObject*)list, 1);
     const AlderTypeInfo* elem = list->header.type->elem;
     int64_t refs = rt_ref_count(elem);
     int64_t len = list->len;

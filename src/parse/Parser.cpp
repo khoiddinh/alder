@@ -576,6 +576,7 @@ Stmt* Parser::parseStatement() {
     case TokenKind::KwFor: return parseFor();
     case TokenKind::KwMatch: return parseMatch();
     case TokenKind::KwWith: return parseWith();
+    case TokenKind::KwLock: return parseLock();
     case TokenKind::KwTry:
         if (peekAhead(1).is(TokenKind::Colon)) return parseTry();
         break; // `try f()` as an expression statement
@@ -839,7 +840,14 @@ Pattern* Parser::parsePattern() {
     case TokenKind::Identifier: {
         const Token& name = advance();
         if (name.text == "_") return ctx_.make<WildcardPattern>(name.span);
-        return ctx_.make<NamePattern>(name.span, std::string(name.text));
+        auto* p = ctx_.make<NamePattern>(name.span, std::string(name.text));
+        if (accept(TokenKind::KwAs)) { // `case PortError as e:`
+            const Token& binding = expect(TokenKind::Identifier, "a name after `as`");
+            p->binding = std::string(binding.text);
+            p->bindingSpan = binding.span;
+            p->span = spanFrom(start);
+        }
+        return p;
     }
     case TokenKind::KwNone: advance(); return ctx_.make<NonePattern>(start);
     case TokenKind::IntLiteral:
@@ -885,6 +893,21 @@ Stmt* Parser::parseTry() {
     stmt->span = spanFrom(start);
     if (stmt->excepts.empty() && !stmt->finallyBody)
         report(start, "`try:` needs at least one `except` clause or a `finally` block");
+    return stmt;
+}
+
+Stmt* Parser::parseLock() {
+    // `lock a, b:` holds the objects for the block (§22).
+    SourceSpan start = advance().span;
+    auto* stmt = ctx_.make<WithStmt>(start);
+    stmt->isLock = true;
+    do {
+        WithItem item;
+        item.value = parseExpr();
+        stmt->items.push_back(std::move(item));
+    } while (accept(TokenKind::Comma));
+    stmt->body = parseBlock();
+    stmt->span = spanFrom(start);
     return stmt;
 }
 
@@ -940,6 +963,10 @@ TypeExpr* Parser::parseType() {
     if (accept(TokenKind::LBracket)) {
         while (!check(TokenKind::RBracket)) {
             named->args.push_back(parseType());
+            if (accept(TokenKind::KwRaises)) {
+                named->raises = parseTypeList();
+                break;
+            }
             if (!accept(TokenKind::Comma)) break;
         }
         expect(TokenKind::RBracket, "']' to close the type arguments");

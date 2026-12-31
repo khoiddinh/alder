@@ -117,9 +117,11 @@ private:
         std::vector<ScopeExit> exits; // run first, last registered first
         std::vector<Counted> slots;
         std::vector<Timer> timers;
-        BlockStmt* finally = nullptr; // a `try` statement's: run whenever the scope is left
-        LoopTargets* loop = nullptr;  // the loop around that `try` (for `break` in `finally`)
-        bool region = false;          // a `region:`: its arena is freed when the scope is left
+        BlockStmt* finally = nullptr;      // a `try` statement's: run whenever the scope is left
+        LoopTargets* loop = nullptr;       // the loop around that `try` (for `break` in `finally`)
+        bool region = false;               // a `region:`: its arena is freed when the scope is left
+        llvm::Value* group = nullptr;      // a `with threads:` block's group: waited for when it's left
+        llvm::Value* lockedFrom = nullptr; // a `with x:` block's: the lock goes back to this mark
     };
 
     /// Where an error raised inside a `try:` block (or a `try?` operand) goes: its error is
@@ -162,6 +164,13 @@ private:
         bool raises = false;                     // returns its error with its value (§12)
         std::vector<Handler> handlers;           // innermost last
         std::vector<FullExpr*> fullExprs;        // the full expressions being evaluated, innermost last
+        /// In a program with threads: how many holds of the shared-access lock this thread has
+        /// at a statement's start. A statement that took the lock goes back to it at its end
+        /// (IRGenThreads.cpp).
+        llvm::Value* lockMark = nullptr;
+        /// Whether the statement being generated writes to the heap or a global: then the
+        /// shared objects it touches are locked for writing.
+        bool writes = false;
     };
 
     /// The temporaries of one full expression: counted values made while evaluating it, which
@@ -265,6 +274,26 @@ private:
         ParseInt,
         ParseFloat,
         ReportError,
+        SpawnBegin,
+        SpawnEnv,
+        SpawnCopyArg,
+        SpawnStart,
+        ThreadJoin,
+        ThreadError,
+        ThreadDone,
+        GroupEnter,
+        GroupExit,
+        JoinProgram,
+        Share,
+        ShareInto,
+        Lock,
+        LockGlobals,
+        LockBlock,
+        LockReleaseTo,
+        ChannelNew,
+        ChannelSend,
+        ChannelRecv,
+        ChannelClose,
     };
 
     // ---- support check (before any IR is made) ----
@@ -291,6 +320,7 @@ private:
     // ---- statements ----
     void emitBlock(BlockStmt* block);
     void emitStmt(Stmt* stmt);
+    void emitStmtKind(Stmt* stmt);
     void emitAssign(AssignStmt* assign);
     void emitIf(IfStmt* stmt);
     void emitWhile(WhileStmt* stmt);
@@ -300,6 +330,7 @@ private:
     void emitMatch(MatchStmt* stmt);
     void emitMatchString(MatchStmt* stmt, llvm::Value* subject);
     void emitMatchOptional(MatchStmt* stmt, llvm::Value* subject);
+    void emitMatchClass(MatchStmt* stmt, llvm::Value* subject);
 
     /// Type-based alias information: a list's length, capacity and data pointer are never
     /// the same memory as an element or a field, so storing to `pts[i].x` doesn't make the
@@ -439,6 +470,49 @@ private:
     llvm::Value* emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitCompareChain(CompareChainExpr* chain);
     llvm::Value* emitConditional(ConditionalExpr* c);
+
+    // ---- threads (IRGenThreads.cpp) ----
+    /// Whether the program spawns: only then is anything locked or shared.
+    bool threaded_ = false;
+    int spawnSites_ = 0; // for the trampolines' names
+    /// The type info of a thread handle or a channel: its kind, and its result or values.
+    llvm::Constant* threadTypeInfo(const Type* type);
+    llvm::Value* emitSpawn(SpawnExpr* spawn);
+    llvm::Value* emitJoin(CallExpr* call, MemberExpr* member);
+    llvm::Value* emitThreadDone(MemberExpr* member);
+    llvm::Value* emitChannelNew(const Type* type);
+    llvm::Value* emitChannelRecv(llvm::Value* ch, const Type* elem, llvm::Value** ok);
+    llvm::Value* emitChannelMethod(CallExpr* call, MemberExpr* member);
+    void emitChannelLoop(ForStmt* stmt);
+    void emitWithThreads(WithStmt* stmt);
+    void emitLock(WithStmt* stmt);
+    /// This thread's lock depth (a thread-local the runtime keeps).
+    llvm::Value* lockDepth();
+    /// The lock mark for a function's statements, read on entry.
+    void startLocking();
+    /// Whether `stmt` writes to the heap or a global (an assignment to an element, a field or
+    /// a global), so its locks are taken for writing.
+    bool writesShared(Stmt* stmt);
+    /// Tell the runtime's functions whether the statement writes (`alder_lock_write`).
+    void setLockWrite(bool write);
+    /// Whether `obj` is shared and not frozen (false for null when `maybeNull`).
+    llvm::Value* sharedTest(llvm::Value* obj, bool maybeNull);
+    /// Before reading or writing `obj`'s contents: take the lock if it's shared and not frozen.
+    void lockIfShared(llvm::Value* obj);
+    /// Before reading or writing a global or a static field.
+    void lockGlobal(Symbol* sym);
+    /// Give the lock back to the current mark: at a statement's end, before calling code
+    /// (which takes it again if it needs it), and on return.
+    void releaseLock();
+    /// A list header's field, `index` (kListLen...), after `lockIfShared`.
+    llvm::Value* listField(llvm::Value* list, unsigned index);
+    /// The object a list or view value refers to (a view's list), or null for other types.
+    llvm::Value* heapObjectOf(llvm::Value* value, const Type* type);
+    /// Mark what `value` refers to shared.
+    void shareValue(llvm::Value* value, const Type* type);
+    /// Before storing `value` in `container`: shared too if the container is.
+    void shareInto(llvm::Value* container, llvm::Value* value, const Type* type);
+    bool isGlobalSlot(Symbol* sym);
     llvm::Value* emitDivide(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     /// `%` as in C: the result has the dividend's sign.
     llvm::Value* emitRemainder(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);

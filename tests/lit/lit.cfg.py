@@ -32,6 +32,10 @@ split_file = lit_config.params.get("split-file", "split-file")
 if lit_config.params.get("sanitize") == "address":
     alderc += " --sanitize=address"
     config.available_features.add("asan")
+# --param sanitize=thread builds them with ThreadSanitizer (the thread tests run this way).
+if lit_config.params.get("sanitize") == "thread":
+    alderc += " --sanitize=thread"
+    config.available_features.add("tsan")
 
 config.substitutions.append(("%alderc", alderc))
 config.substitutions.append(("%FileCheck", filecheck))

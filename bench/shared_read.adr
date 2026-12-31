@@ -1,0 +1,26 @@
+# 8 threads sum the same shared list of 100,000 ints, 50 times each. Every read takes the
+# list's read lock, which readers on different threads take at once.
+const THREADS = 8
+const N = 100000
+const REPS = 50
+
+fn total(xs: list[int]) -> int:
+    s = 0
+    for _ in range(REPS):
+        for i in range(len(xs)):
+            s += xs[i]
+    return s
+
+fn main() -> int:
+    xs: list[int] = []
+    for i in range(N):
+        xs.append(i % 1000)
+    check = 0
+    with threads:
+        handles: list[thread[int]] = []
+        for _ in range(THREADS):
+            handles.append(spawn total(xs))
+        for h in handles:
+            check += h.join()
+    print(check)
+    return 0

@@ -47,6 +47,7 @@ namespace alder {
     KEYWORD(KwImport, "import")       \
     KEYWORD(KwIn, "in")               \
     KEYWORD(KwInterface, "interface") \
+    KEYWORD(KwLock, "lock")           \
     KEYWORD(KwMatch, "match")         \
     KEYWORD(KwNone, "none")           \
     KEYWORD(KwNot, "not")             \

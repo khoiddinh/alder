@@ -1,0 +1,34 @@
+# `lock x:` holds the lock across a block, so check-then-act on a shared object is safe: 8
+# threads each try to take 100 items from a stock of 500, and exactly 500 are taken. Leaving
+# the block early (`return`, `break`) gives the lock back.
+#
+# RUN: %alderc %s -o %t && %t | %FileCheck %s
+
+class Stock:
+    left: int = 500
+
+fn take(stock: Stock, n: int) -> int:
+    got = 0
+    for _ in range(n):
+        lock stock:
+            if stock.left == 0:
+                return got
+            stock.left -= 1
+            got += 1
+    return got
+
+fn main() -> void:
+    stock = Stock()
+    taken = 0
+    with threads:
+        handles: list[thread[int]] = []
+        for _ in range(8):
+            handles.append(spawn take(stock, 100))
+        for t in handles:
+            taken += t.join()
+    print(taken, stock.left)
+    lock stock: # not shared any more than before: still fine
+        print("held")
+
+# CHECK: 500 0
+# CHECK: held

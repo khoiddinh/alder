@@ -1,0 +1,94 @@
+# Threads whose function raises: `join()` raises the error again, so it's handled like any
+# call's (`try`, `try:`/`except`, `try?`). A thread's type carries its errors, inferred from
+# `spawn`, and a local's `thread[int]` takes on those of the threads stored in it. `except e:`
+# catches the rest, and a `match` on `e` with class cases handles each error it can be.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+class PortError(Error):
+    pass
+
+class BadPort(PortError):
+    pass
+
+fn parse(n: int) -> int raises PortError, ValueError:
+    if n < 0:
+        raise BadPort("negative: " + str(n))
+    if n == 0:
+        raise PortError("zero")
+    if n > 100:
+        raise ValueError("too big")
+    return n * 2
+
+fn run(n: int) -> int raises PortError:
+    t = spawn parse(n)
+    try:
+        return try t.join()
+    except ValueError:
+        return -1
+
+fn main() -> void:
+    for n in [5, -1, 0, 500]:
+        t = spawn parse(n)
+        try:
+            print(t.join())
+        except e:
+            match e:
+                case BadPort as b:
+                    print("bad port:", b.message)
+                case PortError as p:
+                    print("port:", p.message)
+                case ValueError as v:
+                    print("value:", v.message)
+    handles: list[thread[int raises PortError, ValueError]] = []
+    for n in [1, 2, 0]:
+        handles.append(spawn parse(n))
+    for h in handles:
+        try:
+            print(h.join())
+        except e:
+            print("failed:", e)
+    try:
+        print(run(0))
+    except PortError as p:
+        print("run:", p.message)
+    for h in handles2():
+        try:
+            print(h.join())
+        except e:
+            match e:
+                case PortError as p:
+                    print("port", p.message)
+                case ValueError as v:
+                    print("value", v.message)
+    q: list[thread[int]] = [spawn quiet(1)]
+    for h in q:
+        print(h.join())
+    one: thread[int] = spawn parse(3)
+    print(try? one.join(), try? (spawn parse(0)).join())
+
+fn quiet(n: int) -> int:
+    return n
+
+fn handles2() -> list[thread[int raises PortError, ValueError]]:
+    hs: list[thread[int]] = []
+    for n in [1, -2, 500]:
+        hs.append(spawn parse(n))
+    hs.append(spawn quiet(7))
+    return hs
+
+# CHECK:      10
+# CHECK-NEXT: bad port: negative: -1
+# CHECK-NEXT: port: zero
+# CHECK-NEXT: value: too big
+# CHECK-NEXT: 2
+# CHECK-NEXT: 4
+# CHECK-NEXT: failed: zero
+# CHECK-NEXT: run: zero
+# CHECK-NEXT: 2
+# CHECK-NEXT: port negative: -2
+# CHECK-NEXT: value too big
+# CHECK-NEXT: 7
+# CHECK-NEXT: 1
+# CHECK-NEXT: 6 none
+# CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

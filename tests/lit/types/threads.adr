@@ -1,0 +1,70 @@
+# What `spawn` can't take: `ref` arguments (the thread may outlive the variable), or a value
+# made in a `region:` for a parameter that isn't `copy` (the region may end first). A thread
+# whose function raises gives its errors to `join()`, so they must be handled there; it
+# can't be a daemon or be dropped unjoined, and a type it's stored in must allow its errors.
+# `lock` takes objects that can change; `with` doesn't lock.
+#
+# RUN: split-file %s %t
+# RUN: not %alderc --dump-types %t/errors.adr 2>&1 >/dev/null | %FileCheck %s
+# RUN: not %alderc --dump-types %t/region.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=REGION
+
+#--- errors.adr
+class Bad(Error):
+    pass
+
+fn bump(ref n: int):
+    n += 1
+
+fn risky() -> int raises Bad:
+    raise Bad("no")
+
+fn main() -> void:
+    n = 0
+    a = spawn bump(ref n)
+    d = spawn risky()
+    a.join()
+    print(d.join())
+    xs = [1]
+    lock n:
+        pass
+    with xs:
+        pass
+    spawn risky()
+    spawn daemon risky()
+    strict: thread[int] = spawn risky()
+    ok: thread[int raises Bad] = spawn risky()
+    print(try? ok.join(), try? strict.join())
+    narrow(strict)
+
+fn narrow(t: thread[int raises ValueError]) -> void:
+    print(try? t.join())
+
+# CHECK: errors.adr:12:24: error: a spawned call can't take `ref` arguments
+# CHECK: errors.adr:15:11: error: `d.join(...)` can raise `Bad`, which isn't handled here
+# CHECK: errors.adr:17:10: error: `lock` takes objects that can change (a class instance, list, map or set), but this is `int`
+# CHECK: errors.adr:19:10: error: `with` doesn't lock objects
+# CHECK-NEXT: 19 |
+# CHECK: help: write `lock xs:` to hold it for the block
+# CHECK: errors.adr:21:5: error: this thread can raise `Bad`, but nothing can join it to get that error
+# CHECK: errors.adr:22:5: error: a daemon thread can't run a function that raises errors
+# CHECK: errors.adr:23:13: error: the threads stored here can raise `Bad`, but they're used as `thread[int raises ValueError]`
+# CHECK-NOT: error:
+# CHECK: 7 errors generated.
+
+#--- region.adr
+fn total(xs: list[int]) -> int:
+    return len(xs)
+
+fn ctotal(copy xs: list[int]) -> int:
+    return len(xs)
+
+fn main() -> void:
+    region:
+        xs = [1, 2, 3]
+        b = spawn total(xs)
+        c = spawn ctotal(xs)
+        print(b.join(), c.join())
+
+# REGION: region.adr:10:25: error: `xs` may be made in this `region:`, so it can't be passed to a spawned thread
+# REGION-NOT: error:
+# REGION: 1 error generated.

@@ -5,6 +5,7 @@
 
 #include "alder_rt.h"
 
+#include <pthread.h>
 #include <stddef.h>
 
 _Noreturn void rt_out_of_memory(void);
@@ -141,10 +142,45 @@ static inline void rt_gc_untrack(RtThread* t, AlderObject* obj) {
 static inline void rt_gc_pause(void) { ++rt_thread.gc_paused; }
 static inline void rt_gc_resume(void) { --rt_thread.gc_paused; }
 
+// ---- what objects refer to (gc.c), and threads (thread.c) ----
+
+typedef void (*RtVisit)(AlderObject* child, void* ctx);
+/// Call `visit` on each reference a class instance, list, map (values) or set holds.
+void rt_visit_refs(AlderObject* obj, RtVisit visit, void* ctx);
+
+struct AlderThread {
+    AlderObject header; // shared from the start
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int32_t done;       // set (atomically) once `result` (or `error`) is there
+    int32_t joined;     // whether `join()` was called: an error nobody joined is a bug
+    AlderObject* error; // what the function raised, if it did (then `result` is empty)
+    char result[];      // header.type->elem_size bytes
+};
+
+struct AlderChannel {
+    AlderObject header;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    char* buf; // a ring of `cap` values
+    int64_t len, cap, head;
+    int32_t closed;
+};
+
+void rt_thread_free_contents(AlderThread* t);
+/// In the runtime's functions on lists and maps: lock `obj` if it's shared (for writing if
+/// the function changes it, else as the statement does).
+void rt_lock_if_shared(AlderObject* obj, int writes);
+void rt_channel_free_contents(AlderChannel* ch);
+/// Allocations and frees counted by threads that have ended.
+void rt_thread_totals(int64_t* allocs, int64_t* frees);
+
 // ---- maps and sets (map.c) ----
 
 /// Call `visit` on each reference a map's values hold (keys are never tracked).
 void rt_map_visit_refs(AlderMap* m, void (*visit)(AlderObject* child, void* ctx), void* ctx);
+/// The same for its keys (strings are the only counted keys).
+void rt_map_visit_keys(AlderMap* m, void (*visit)(AlderObject* child, void* ctx), void* ctx);
 /// Release everything in the map and leave it empty.
 void rt_map_clear(AlderMap* m);
 

@@ -801,7 +801,27 @@ public:
             if (l.object == kNothing) l.object = 0;
             return l;
         }
-        case NodeKind::Spawn: forEachChild(e, [&](Expr* c) { eval(c); }); return fresh();
+        case NodeKind::Spawn: { // the thread may outlive the region: only `copy` arguments may be in it
+            CallExpr* c = cast<SpawnExpr>(e)->call;
+            Callees callees = program_.callees(c);
+            std::vector<const Param*> params;
+            if (!callees.fns.empty())
+                for (const Param& p : callees.fns[0]->params)
+                    if (!p.isSelf) params.push_back(&p);
+            if (auto* m = dyn_cast<MemberExpr>(c->callee); m && !m->staticMember) {
+                Level r = eval(m->base);
+                if (r.deepest > 0 && holds(m->base->type))
+                    escape(m->base, r.deepest, m->base->span, "used by a spawned thread");
+            }
+            for (size_t k = 0; k < c->args.size(); ++k) {
+                Expr* arg = c->args[k].value;
+                Level l = eval(arg);
+                bool copied = k < params.size() && params[k]->mode == ParamMode::Copy;
+                if (!copied && l.deepest > 0 && holds(arg->type))
+                    escape(arg, l.deepest, arg->span, "passed to a spawned thread");
+            }
+            return fresh();
+        }
         default: {
             Level l = fresh(); // a literal, `+`, a conversion: something new holding these
             forEachChild(e, [&](Expr* c) {

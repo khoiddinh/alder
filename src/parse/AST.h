@@ -159,10 +159,11 @@ class NamedTypeExpr : public TypeExpr {
 public:
     NamedTypeExpr(SourceSpan span, std::string name) : TypeExpr(NodeKind::NamedType, span), name(std::move(name)) {}
     std::string name;
-    std::string qualifier;       // `shapes` in `shapes.Circle`: the imported module it's looked up in
-    std::vector<TypeExpr*> args; // generic / element type arguments
-    Expr* size = nullptr;        // the 32 in int{32}
-    std::string modifier;        // `ordered` or `unordered` in map{ordered}[K, V]
+    std::string qualifier;         // `shapes` in `shapes.Circle`: the imported module it's looked up in
+    std::vector<TypeExpr*> args;   // generic / element type arguments
+    std::vector<TypeExpr*> raises; // `thread[int raises IOError]`: what the thread's function raises
+    Expr* size = nullptr;          // the 32 in int{32}
+    std::string modifier;          // `ordered` or `unordered` in map{ordered}[K, V]
     SourceSpan modifierSpan;
     Symbol* symbol = nullptr;    // the type this name refers to
     const Type* bound = nullptr; // in an instantiated generic: the type argument `T` stands for
@@ -423,6 +424,11 @@ public:
     std::string name;
     Symbol* symbol = nullptr; // the new binding, or the constant it compares against
     bool isConstant = false;  // `case MAX:` where MAX is a const
+    /// `case PortError:` or `case PortError as e:` on a class value: matches instances of the
+    /// class `name` names (and its subclasses); `binding` names the value as that class.
+    Symbol* typeSymbol = nullptr;
+    std::string binding;
+    SourceSpan bindingSpan;
     ALDER_NODE_CLASSOF(NamePattern)
 };
 
@@ -592,7 +598,8 @@ struct ExceptClause {
     std::string binding;          // empty if there's no `as`
     SourceSpan bindingSpan;
     BlockStmt* body = nullptr;
-    Symbol* symbol = nullptr;        // the `as e` binding
+    bool catchAll = false;           // `except e:`: every error that gets here, named `e`
+    Symbol* symbol = nullptr;        // the `as e` binding (or the `except e:` one)
     std::vector<const Type*> caught; // the types listed (set by the type checker)
 };
 
@@ -626,6 +633,7 @@ class WithStmt : public Stmt {
 public:
     explicit WithStmt(SourceSpan span) : Stmt(NodeKind::WithStmt, span) {}
     std::vector<WithItem> items;
+    bool isLock = false; // `lock a, b:` (§22): the objects are locked for the block
     BlockStmt* body = nullptr;
     ALDER_NODE_CLASSOF(WithStmt)
 };

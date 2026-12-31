@@ -1,0 +1,18 @@
+# A thread that raised, dropped without `join()`, panics when it goes: its error would be lost.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+class PortError(Error):
+    pass
+
+fn fail() -> int raises PortError:
+    raise PortError("lost")
+
+fn main() -> void:
+    t = spawn fail()
+    print(t.done or true)
+
+# CHECK:      true
+# CHECK-NEXT: panic: a thread raised `PortError` and was never joined, so the error was lost
+# CHECK:      exit code: 101

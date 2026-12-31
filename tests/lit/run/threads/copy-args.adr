@@ -1,0 +1,32 @@
+# A `copy` parameter gives the thread a private copy: changing it changes nothing here, and
+# the original isn't shared (so using it costs no locking). Cycles the thread makes are
+# collected by the thread itself.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+class Node:
+    next: Node? = none
+    value: int = 0
+
+fn crunch(copy rows: list[list[int]]) -> int:
+    rows[0].append(99)
+    a = Node()
+    b = Node()
+    a.next = b
+    b.next = a # a cycle, only this thread's
+    total = 0
+    for row in rows:
+        for x in row:
+            total += x
+    return total
+
+fn main() -> void:
+    data = [[1, 2], [3]]
+    with threads:
+        t = spawn crunch(data)
+        print(t.join())
+    print(data)
+
+# CHECK: 105
+# CHECK: {{\[}}[1, 2], [3]]
+# CHECK: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

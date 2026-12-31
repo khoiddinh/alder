@@ -1,0 +1,37 @@
+# `with threads:` waits for its threads however the block is left (here by `return`). Threads
+# spawned outside a block belong to the program, which waits for them after `main` returns;
+# a daemon is never waited for (its handle, which it holds while it runs, is the one object
+# still live at exit).
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+fn slow(label: string, out: list[string]):
+    n = 0
+    for i in range(200000):
+        n += i % 7
+    out.append(label)
+    print(label + " done")
+
+fn forever():
+    while true:
+        pass
+
+fn early(out: list[string]) -> int:
+    with threads:
+        spawn slow("block", out)
+        return len(out) # leaves the block: waits for it first
+    return -1
+
+fn main() -> void:
+    out: list[string] = []
+    early(out)
+    print(len(out))
+    spawn slow("background", out)
+    spawn daemon forever()
+    print("main ends")
+
+# CHECK: block done
+# CHECK: 1
+# CHECK-DAG: main ends
+# CHECK-DAG: background done
+# CHECK: rc-stats: {{.*}}, 1 live

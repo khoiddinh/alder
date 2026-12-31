@@ -34,9 +34,9 @@ void rt_gc_init(RtThread* t) {
 
 // ---- what an object refers to ----
 
-typedef void (*RefVisit)(AlderObject* child, void* ctx);
+typedef RtVisit RefVisit;
 
-static void visit_refs(AlderObject* obj, RefVisit visit, void* ctx) {
+void rt_visit_refs(AlderObject* obj, RefVisit visit, void* ctx) {
     const AlderTypeInfo* type = obj->type;
     if (type->kind == ALDER_KIND_CLASS) {
         const AlderClassInfo* info = (const AlderClassInfo*)type;
@@ -142,12 +142,12 @@ static int64_t collect(RtThread* t, int gen) {
     Pass pass = {(uint32_t)gen, {NULL, 0, 0}};
 
     for (AlderObject* o = head->gc_next; o != head; o = o->gc_next) set_outside(o, o->rc);
-    for (AlderObject* o = head->gc_next; o != head; o = o->gc_next) visit_refs(o, subtract, &pass);
+    for (AlderObject* o = head->gc_next; o != head; o = o->gc_next) rt_visit_refs(o, subtract, &pass);
     for (AlderObject* o = head->gc_next; o != head; o = o->gc_next) {
         if (outside(o) <= 0) continue; // garbage unless something alive reaches it
         set_outside(o, REACHABLE);
         push(&pass.stack, o);
-        while (pass.stack.len) visit_refs(pass.stack.items[--pass.stack.len], mark, &pass);
+        while (pass.stack.len) rt_visit_refs(pass.stack.items[--pass.stack.len], mark, &pass);
     }
 
     // What's left with no outside references is garbage. Put the list back together first.

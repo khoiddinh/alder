@@ -27,6 +27,7 @@ struct BackendOptions {
     std::string outputPath;       // "-" writes IR or assembly to stdout
     std::string runtimeLib;       // the static runtime library linked into executables
     bool sanitizeAddress = false; // --sanitize=address: instrument with AddressSanitizer
+    bool sanitizeThread = false;  // --sanitize=thread: instrument with ThreadSanitizer
     // Where LLVM's own clang lives. A sanitized program links with it, since the sanitizer
     // runtime must match the LLVM version that instrumented the code.
     std::string llvmBinDir;

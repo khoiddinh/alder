@@ -59,6 +59,7 @@ llvm::Value* IRGen::emitRaw(Expr* expr) {
     case NodeKind::Conditional: return emitConditional(cast<ConditionalExpr>(expr));
     case NodeKind::Call: return emitCall(cast<CallExpr>(expr));
     case NodeKind::Member: return emitMember(cast<MemberExpr>(expr));
+    case NodeKind::Spawn: return emitSpawn(cast<SpawnExpr>(expr));
     case NodeKind::Try: return emitTryExpr(cast<TryExpr>(expr));
     default: llvm_unreachable("expression rejected by checkSupported");
     }
@@ -460,7 +461,8 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
             return emitAlloc(call);
         if (call->type->is(TypeKind::Ptr)) return emitExpr(call->args[0].value); // `ptr[U](p)`: the same address
     }
-    if (isa<IndexExpr>(call->callee)) { // list[T](), map[K, V](), set[T](): empty
+    if (isa<IndexExpr>(call->callee)) { // list[T](), map[K, V](), set[T](), channel[T](): empty
+        if (call->type->is(TypeKind::Channel)) return emitChannelNew(call->type);
         if (call->type->isMapOrSet())
             return builder_.CreateCall(runtime(Runtime::MapNew), {typeInfo(call->type)}, "map");
         return builder_.CreateCall(runtime(Runtime::ListNew), {typeInfo(call->type), builder_.getInt64(0)}, "list");
@@ -547,7 +549,9 @@ llvm::Value* IRGen::emitCallWith(CallExpr* call, const Signature& sig, llvm::Fun
             break;
         }
     }
+    releaseLock(); // the callee takes the lock again if it needs it
     llvm::CallInst* result = builder_.CreateCall(callee, args);
+    if (threaded_ && fn_->writes) setLockWrite(true); // the callee's statements cleared it
     if (!result->getType()->isVoidTy()) result->setName(name);
     for (llvm::Value* v : handedOver) // the callee has them now
         std::erase_if(*fn_->temps, [&](const Counted& c) { return c.value == v; });

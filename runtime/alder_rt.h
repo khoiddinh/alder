@@ -18,6 +18,8 @@ enum {
     ALDER_KIND_CLASS = 6,     // a class instance; its type info is an AlderClassInfo
     ALDER_KIND_INTERFACE = 7, // only as an element type: {object*, itable*}, the object's own type says the rest
     ALDER_KIND_STRUCT = 8,    // only as an element type: a value holding several references; an AlderClassInfo
+    ALDER_KIND_THREAD = 9,    // a thread handle: `elem_size`/`elem` describe its result (§22)
+    ALDER_KIND_CHANNEL = 10,  // a channel: `elem_size`/`elem` describe its values (§22)
 };
 
 /// How a map's keys (or a set's elements) are hashed, compared and printed.
@@ -271,6 +273,51 @@ AlderObject* alder_take_or_copy(AlderObject* obj);
 AlderObject* alder_freeze(AlderObject* obj);
 /// `--rc-stats`: print the allocation and free counts to stderr (after collecting cycles).
 void alder_rc_stats(void);
+
+// ---- threads (§22) ----
+
+typedef struct AlderThread AlderThread;
+typedef struct AlderChannel AlderChannel;
+typedef struct AlderSpawn AlderSpawn;
+typedef struct AlderGroup AlderGroup;
+
+/// `spawn f(args)`: begin, store the arguments in the closure (`alder_spawn_env`), hand over
+/// `copy` arguments, then start. `run(env, result)` calls the function, stores its result and
+/// releases the arguments. The handle comes back with a count of its own.
+AlderSpawn* alder_spawn_begin(int64_t env_size);
+char* alder_spawn_env(AlderSpawn* s);
+void alder_spawn_copy_arg(AlderSpawn* s, struct AlderObject* obj);
+/// `run(env, result)` makes the call; it returns the error the function raised, or null.
+AlderThread* alder_spawn_start(AlderSpawn* s, AlderObject* (*run)(char*, char*), const AlderTypeInfo* type,
+                               int32_t daemon);
+/// Wait for the thread; its result, which stays the handle's (the caller counts it if it keeps it).
+char* alder_thread_join(AlderThread* t);
+/// After `alder_thread_join`: the error the thread's function raised (a new reference), or null.
+AlderObject* alder_thread_error(AlderThread* t);
+int32_t alder_thread_done(AlderThread* t);
+AlderGroup* alder_group_enter(void);
+void alder_group_exit(AlderGroup* g);
+/// At the end of `main`: wait for every thread spawned outside a `with threads:` block.
+void alder_threads_join_program(void);
+/// Mark `obj` and everything it holds shared (atomic counts; locked access).
+void alder_share(struct AlderObject* obj);
+/// Before storing `value` in `container`: shared too if the container is.
+void alder_share_into(struct AlderObject* container, struct AlderObject* value);
+/// Lock a shared object that isn't frozen, for writing or reading, until the statement's end
+/// (generated code checks the flags first). `alder_lock_depth` (thread-local) is the mark.
+void alder_lock(struct AlderObject* obj, int32_t write);
+/// The same for the globals and static fields (one lock for all of them).
+void alder_lock_globals(int32_t write);
+/// `lock a, b:`: the shared ones among `objs`, for writing, until the block's end.
+void alder_lock_block(struct AlderObject** objs, int64_t n);
+/// Give back the locks taken since `mark`.
+void alder_lock_release_to(int64_t mark);
+AlderChannel* alder_channel_new(const AlderTypeInfo* type);
+/// The value's count moves into the channel.
+void alder_channel_send(AlderChannel* ch, const void* value, const AlderLoc* loc);
+/// 0 once the channel is closed and empty; else 1, with the value (and its count) in `out`.
+int32_t alder_channel_recv(AlderChannel* ch, void* out);
+void alder_channel_close(AlderChannel* ch);
 
 // ---- the cycle collector (§15) ----
 

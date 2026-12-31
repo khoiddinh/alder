@@ -25,6 +25,7 @@ using llvm::isa;
 namespace {
 
 std::string quoted(const Type* t) { return "`" + t->str() + "`"; }
+std::string quoted(const std::string& s) { return "`" + s + "`"; }
 
 /// `A`, `A` and `B`, `A`, `B` and `C`.
 std::string listTypes(const std::vector<const Type*>& types) {
@@ -70,6 +71,8 @@ std::vector<const Type*> TypeChecker::calleeRaises(CallExpr* call) {
     if (auto* member = dyn_cast<MemberExpr>(call->callee)) {
         if (member->staticMember) return sigRaises(member->staticMember);
         const Type* base = member->base->type;
+        if (base && base->is(TypeKind::Thread) && member->member == "join") // the thread's function's
+            return base->elems;
         if (base && (base->is(TypeKind::Class) || base->is(TypeKind::Interface)) && base->decl)
             return sigRaises(base->decl->findMember(member->member));
     }
@@ -100,7 +103,17 @@ void TypeChecker::raiseBlock(BlockStmt* block) {
 void TypeChecker::raiseStmt(Stmt* stmt) {
     switch (stmt->kind()) {
     case NodeKind::Block: return raiseBlock(cast<BlockStmt>(stmt));
-    case NodeKind::ExprStmt: return raiseExpr(cast<ExprStmt>(stmt)->expr);
+    case NodeKind::ExprStmt: {
+        Expr* e = cast<ExprStmt>(stmt)->expr;
+        if (auto* spawn = dyn_cast<SpawnExpr>(e);
+            spawn && !spawn->daemon && spawn->type && spawn->type->is(TypeKind::Thread) && !spawn->type->elems.empty())
+            diags_
+                .error(spawn->span, "this thread can raise " + listTypes(spawn->type->elems) +
+                                        ", but nothing can join it to get " +
+                                        (spawn->type->elems.size() == 1 ? "that error" : "those errors"))
+                .help("keep the thread (`t = spawn ...`) and handle its errors where you call `t.join()`");
+        return raiseExpr(e);
+    }
     case NodeKind::AssignStmt: {
         auto* s = cast<AssignStmt>(stmt);
         raiseExpr(s->value);
@@ -130,6 +143,7 @@ void TypeChecker::raiseStmt(Stmt* stmt) {
     case NodeKind::MatchStmt: {
         auto* s = cast<MatchStmt>(stmt);
         raiseExpr(s->subject);
+        if (auto it = errorMatches_.find(s); it != errorMatches_.end()) checkErrorMatch(s, it->second);
         for (MatchCase& c : s->cases) raiseBlock(c.body);
         return;
     }
@@ -138,9 +152,18 @@ void TypeChecker::raiseStmt(Stmt* stmt) {
         raiseExpr(s->value);
         const Type* t = s->value->type;
         if (!t || t->isError() || !isErrorClass(t)) return;
-        if (escape(t)) return;
-        auto d = diags_.error(s->span, "this raises " + quoted(t) + ", which isn't handled");
-        explainUnhandled(d, {t});
+        // `raise e` of an `except e:` variable raises again what was caught: one of its errors.
+        std::vector<const Type*> raised{t};
+        if (auto* name = dyn_cast<NameExpr>(s->value); name && name->symbol)
+            if (auto it = catchAllErrors_.find(name->symbol); it != catchAllErrors_.end() && !it->second.empty())
+                raised = it->second;
+        std::vector<const Type*> unhandled;
+        for (const Type* e : raised)
+            if (!escape(e)) unhandled.push_back(e);
+        if (unhandled.empty()) return;
+        auto d = diags_.error(s->span, "this raises " + listTypes(unhandled) + ", which " +
+                                           (unhandled.size() == 1 ? "isn't" : "aren't") + " handled");
+        explainUnhandled(d, unhandled);
         return;
     }
     case NodeKind::TryStmt: {
@@ -151,6 +174,28 @@ void TypeChecker::raiseStmt(Stmt* stmt) {
         raiseBlock(s->body);
         raise_->handlers.pop_back();
         checkExcepts(s, h.raised);
+        for (ExceptClause& c : s->excepts) {
+            if (!c.catchAll) continue;
+            // What `except e:` can be: what the block raises that the clauses before it don't catch.
+            std::vector<const Type*> rest;
+            for (const Type* r : h.raised) {
+                bool earlier = false;
+                for (ExceptClause& before : s->excepts)
+                    if (&before != &c && !before.catchAll && coveredBy(r, before.caught)) earlier = true;
+                if (!earlier && !r->isError() && std::find(rest.begin(), rest.end(), r) == rest.end())
+                    rest.push_back(r);
+            }
+            std::vector<const Type*> kept; // without those another one covers
+            for (const Type* r : rest) {
+                bool covered = false;
+                for (const Type* o : rest)
+                    if (o != r && isSubclass(r->decl, o->decl)) covered = true;
+                if (!covered) kept.push_back(r);
+            }
+            if (kept.empty())
+                diags_.error(c.span, "nothing in the `try` block can raise an error that gets to this `except`");
+            if (c.symbol) catchAllErrors_[c.symbol] = kept;
+        }
         // Errors in the `except` and `finally` blocks go past this `try` to the ones outside.
         for (ExceptClause& c : s->excepts) raiseBlock(c.body);
         return raiseBlock(s->finallyBody);
@@ -187,6 +232,13 @@ void TypeChecker::raiseExpr(Expr* expr) {
         raise_->tryUsed = outerUsed;
         return;
     }
+    if (auto* spawn = dyn_cast<SpawnExpr>(expr)) {
+        // The spawned call's own errors come back from `join()`; its arguments (and receiver)
+        // are evaluated here.
+        if (auto* member = dyn_cast<MemberExpr>(spawn->call->callee)) raiseExpr(member->base);
+        for (CallArg& a : spawn->call->args) raiseExpr(a.value);
+        return;
+    }
     forEachChild(expr, [&](Expr* child) { raiseExpr(child); });
     auto* call = dyn_cast<CallExpr>(expr);
     if (!call) return;
@@ -220,6 +272,33 @@ void TypeChecker::raiseExpr(Expr* expr) {
         d.help("write `try " + text + "` to pass " + (unhandled.size() == 1 ? "it" : "them") + " on to the caller");
     else
         explainUnhandled(d, unhandled, "try " + text);
+}
+
+void TypeChecker::checkErrorMatch(MatchStmt* match, const std::vector<std::pair<const Type*, SourceSpan>>& cases) {
+    auto* name = cast<NameExpr>(match->subject);
+    const std::vector<const Type*>& possible = catchAllErrors_[name->symbol];
+    if (possible.empty()) return; // reported at the `except`
+    std::vector<const Type*> missing;
+    for (const Type* e : possible) {
+        bool handled = false;
+        for (auto& [t, at] : cases) handled = handled || isSubclass(e->decl, t->decl);
+        if (!handled) missing.push_back(e);
+    }
+    for (auto& [t, at] : cases) {
+        bool reachable = false;
+        for (const Type* e : possible)
+            reachable = reachable || isSubclass(e->decl, t->decl) || isSubclass(t->decl, e->decl);
+        if (!reachable)
+            diags_.error(at, quoted(name->symbol->name) + " can't be " + quoted(t))
+                .note("it's what the `try` block raised: " + listTypes(possible));
+    }
+    if (missing.empty()) return;
+    std::string list = listTypes(missing);
+    diags_
+        .error(match->span, "this `match` doesn't handle every error " + quoted(name->symbol->name) +
+                                " can be: " + list + (missing.size() == 1 ? " isn't" : " aren't") + " handled")
+        .help("add `case " + missing[0]->str() + " as " + name->symbol->name + "2:`" +
+              (missing.size() > 1 ? " and the others" : "") + ", or `case _:`");
 }
 
 bool TypeChecker::caughtByHandlers(const Type* error) {
@@ -283,6 +362,34 @@ void TypeChecker::checkExcepts(TryStmt* stmt, const std::vector<const Type*>& ra
             earlier.push_back({t, at});
         }
     }
+}
+
+void TypeChecker::resolveInferredThreads() {
+    // Each inferred thread type raises what the threads stored in it raise; those may be
+    // inferred too, so this repeats until nothing changes.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto& [type, info] : inferredThreads_) {
+            std::vector<const Type*> all;
+            for (const Type* src : info.sources) all.insert(all.end(), src->elems.begin(), src->elems.end());
+            std::vector<const Type*> kept = types_.thread(type->elem, all)->elems; // without repeats, in order
+            if (kept != type->elems) {
+                const_cast<Type*>(type)->elems = kept;
+                changed = true;
+            }
+        }
+    }
+    for (auto& [from, to] : inferredFlows_) {
+        std::vector<const Type*> extra;
+        for (const Type* e : from->elems)
+            if (!coveredBy(e, to->elems)) extra.push_back(e);
+        if (extra.empty()) continue;
+        diags_
+            .error(inferredThreads_[from].span,
+                   "the threads stored here can raise " + listTypes(extra) + ", but they're used as " + quoted(to))
+            .help("add " + listTypes(extra) + " to the `raises` of " + quoted(to));
+    }
+    inferredFlows_.clear();
 }
 
 void TypeChecker::checkRaisesOfModule(ModuleNode* module) {

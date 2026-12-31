@@ -63,6 +63,7 @@ llvm::Constant* IRGen::stringLiteral(const std::string& text) {
 llvm::Constant* IRGen::elementTypeInfo(const Type* elem) {
     if (elem->is(TypeKind::String)) return module_->getOrInsertGlobal("alder_string_type", typeInfoTy_);
     if (elem->is(TypeKind::List) || elem->isMapOrSet()) return typeInfo(elem);
+    if (elem->is(TypeKind::Thread) || elem->is(TypeKind::Channel)) return threadTypeInfo(elem);
     if (elem->is(TypeKind::View)) return viewTypeInfo(elem); // the runtime only needs to know it holds a list
     if (elem->is(TypeKind::Class) && !elem->isStruct()) return layoutOf(elem->decl).info;
     if (elem->is(TypeKind::Interface)) return interfaceTypeInfo(elem);
@@ -128,12 +129,10 @@ llvm::Value* IRGen::emitListLiteral(ListLiteralExpr* list) {
         runtime(Runtime::ListNew), {typeInfo(type), builder_.getInt64(static_cast<int64_t>(items.size()))}, "list");
     if (!items.empty()) {
         llvm::Type* elemTy = lower(type->elem);
-        llvm::Value* data =
-            builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, result, kListData));
+        llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), listField(result, kListData));
         for (size_t i = 0; i < items.size(); ++i)
             builder_.CreateStore(items[i], builder_.CreateConstInBoundsGEP1_64(elemTy, data, i));
-        builder_.CreateStore(builder_.getInt64(static_cast<int64_t>(items.size())),
-                             builder_.CreateStructGEP(listTy_, result, kListLen));
+        builder_.CreateStore(builder_.getInt64(static_cast<int64_t>(items.size())), listField(result, kListLen));
     }
     return result;
 }
@@ -144,7 +143,7 @@ llvm::Value* IRGen::toIndex(llvm::Value* value, const Type* type) {
 }
 
 llvm::Value* IRGen::listToView(llvm::Value* list) {
-    llvm::Value* len = builder_.CreateLoad(builder_.getInt64Ty(), builder_.CreateStructGEP(listTy_, list, kListLen));
+    llvm::Value* len = builder_.CreateLoad(builder_.getInt64Ty(), listField(list, kListLen));
     llvm::Value* view = llvm::PoisonValue::get(viewTy_);
     view = builder_.CreateInsertValue(view, list, kViewList);
     view = builder_.CreateInsertValue(view, builder_.getInt64(0), kViewStart);
@@ -155,16 +154,15 @@ IRGen::Sequence IRGen::sequence(llvm::Value* seqValue, const Type* seqType, llvm
     llvm::Type* elemTy = lower(seqType->elem);
     llvm::Type* i64 = builder_.getInt64Ty();
     if (seqType->is(TypeKind::List)) {
-        llvm::Value* data =
-            builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, seqValue, kListData));
-        llvm::Value* len = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, seqValue, kListLen), "len");
+        llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), listField(seqValue, kListData));
+        llvm::Value* len = builder_.CreateLoad(i64, listField(seqValue, kListLen), "len");
         return {data, len};
     }
     // A view: check it still fits its list, which may have shrunk since the view was made.
     llvm::Value* list = builder_.CreateExtractValue(seqValue, kViewList);
     llvm::Value* start = builder_.CreateExtractValue(seqValue, kViewStart);
     llvm::Value* len = builder_.CreateExtractValue(seqValue, kViewLen, "len");
-    llvm::Value* listLen = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, list, kListLen));
+    llvm::Value* listLen = builder_.CreateLoad(i64, listField(list, kListLen));
     llvm::Value* tooLong = builder_.CreateICmpSGT(builder_.CreateAdd(start, len), listLen);
     llvm::Value* failed = builder_.CreateAnd(builder_.CreateICmpSGT(len, builder_.getInt64(0)), tooLong);
     checkOrPanic(
@@ -174,8 +172,7 @@ IRGen::Sequence IRGen::sequence(llvm::Value* seqValue, const Type* seqType, llvm
                                 {builder_.CreateSub(len, builder_.getInt64(1)), len, listLen, loc});
         },
         "view.shrunk");
-    llvm::Value* listData =
-        builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, list, kListData));
+    llvm::Value* listData = builder_.CreateLoad(builder_.getPtrTy(), listField(list, kListData));
     return {builder_.CreateInBoundsGEP(elemTy, listData, start, "data"), len};
 }
 
@@ -194,9 +191,8 @@ llvm::Value* IRGen::elementAddress(llvm::Value* seqValue, const Type* seqType, l
     if (seqType->is(TypeKind::List)) {
         // Both loaded before the check, so in a loop the optimiser can keep them in registers
         // (a load after the check only runs when it passes, so it can't be moved out).
-        llvm::Value* len = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, seqValue, kListLen), "len");
-        llvm::Value* data =
-            builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, seqValue, kListData), "data");
+        llvm::Value* len = builder_.CreateLoad(i64, listField(seqValue, kListLen), "len");
+        llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), listField(seqValue, kListData), "data");
         llvm::Value* n = normalize(len);
         checkOrPanic(
             builder_.CreateICmpUGE(n, len),
@@ -208,14 +204,14 @@ llvm::Value* IRGen::elementAddress(llvm::Value* seqValue, const Type* seqType, l
     llvm::Value* list = builder_.CreateExtractValue(seqValue, kViewList);
     llvm::Value* start = builder_.CreateExtractValue(seqValue, kViewStart);
     llvm::Value* len = builder_.CreateExtractValue(seqValue, kViewLen, "len");
-    llvm::Value* listLen = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, list, kListLen));
+    llvm::Value* listLen = builder_.CreateLoad(i64, listField(list, kListLen));
     llvm::Value* n = normalize(len);
     llvm::Value* position = builder_.CreateAdd(start, n);
     llvm::Value* failed = builder_.CreateOr(builder_.CreateICmpUGE(n, len), builder_.CreateICmpUGE(position, listLen));
     checkOrPanic(
         failed, [&] { builder_.CreateCall(runtime(Runtime::PanicView), {i, len, listLen, loc}); },
         "index.out_of_range");
-    llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, list, kListData));
+    llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), listField(list, kListData));
     return builder_.CreateInBoundsGEP(elemTy, data, position, "element");
 }
 
@@ -274,7 +270,7 @@ llvm::Value* IRGen::emitSlice(SliceExpr* slice) {
     if (type->is(TypeKind::List)) {
         list = base;
         offset = builder_.getInt64(0);
-        len = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, base, kListLen), "len");
+        len = builder_.CreateLoad(i64, listField(base, kListLen), "len");
     } else {
         list = builder_.CreateExtractValue(base, kViewList);
         offset = builder_.CreateExtractValue(base, kViewStart);
@@ -306,14 +302,14 @@ llvm::Value* IRGen::emitLen(llvm::Value* value, const Type* type) {
     if (type->is(TypeKind::View)) return builder_.CreateExtractValue(value, kViewLen, "len");
     if (type->isMapOrSet()) return builder_.CreateLoad(i64, builder_.CreateStructGEP(mapTy_, value, 1), "len");
     if (hasDunders(type)) return emitDunderCall(value, type, "__len__", {});
-    return builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, value, kListLen), "len");
+    return builder_.CreateLoad(i64, listField(value, kListLen), "len");
 }
 
 void IRGen::emitAppend(llvm::Value* list, llvm::Value* element, const Type* listType) {
     llvm::Type* i64 = builder_.getInt64Ty();
-    llvm::Value* lenPtr = builder_.CreateStructGEP(listTy_, list, kListLen);
+    llvm::Value* lenPtr = listField(list, kListLen);
     llvm::Value* len = builder_.CreateLoad(i64, lenPtr, "len");
-    llvm::Value* cap = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, list, kListCap), "cap");
+    llvm::Value* cap = builder_.CreateLoad(i64, listField(list, kListCap), "cap");
     llvm::BasicBlock* grow = newBlock("append.grow");
     llvm::BasicBlock* store = newBlock("append.store");
     builder_.CreateCondBr(builder_.CreateICmpEQ(len, cap), grow, store);
@@ -321,7 +317,7 @@ void IRGen::emitAppend(llvm::Value* list, llvm::Value* element, const Type* list
     builder_.CreateCall(runtime(Runtime::ListGrow), {list, builder_.CreateAdd(len, builder_.getInt64(1))});
     builder_.CreateBr(store);
     enter(store);
-    llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, list, kListData));
+    llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), listField(list, kListData));
     builder_.CreateStore(element, builder_.CreateInBoundsGEP(lower(listType->elem), data, len)); // takes its count
     builder_.CreateStore(builder_.CreateAdd(len, builder_.getInt64(1)), lenPtr);
 }
@@ -331,7 +327,7 @@ void IRGen::emitAppend(llvm::Value* list, llvm::Value* element, const Type* list
 void IRGen::emitListSetLen(llvm::Value* list, llvm::Value* n, const Type* listType) {
     llvm::Type* i64 = builder_.getInt64Ty();
     llvm::Type* elemTy = lower(listType->elem);
-    llvm::Value* lenPtr = builder_.CreateStructGEP(listTy_, list, kListLen);
+    llvm::Value* lenPtr = listField(list, kListLen);
     llvm::Value* len = builder_.CreateLoad(i64, lenPtr, "len");
     llvm::BasicBlock* growing = newBlock("setlen.grow");
     llvm::BasicBlock* shrinking = newBlock("setlen.shrink");
@@ -339,7 +335,7 @@ void IRGen::emitListSetLen(llvm::Value* list, llvm::Value* n, const Type* listTy
     builder_.CreateCondBr(builder_.CreateICmpSGT(n, len), growing, shrinking);
 
     enter(growing);
-    llvm::Value* cap = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, list, kListCap), "cap");
+    llvm::Value* cap = builder_.CreateLoad(i64, listField(list, kListCap), "cap");
     llvm::BasicBlock* realloc = newBlock("setlen.realloc");
     llvm::BasicBlock* zero = newBlock("setlen.zero");
     builder_.CreateCondBr(builder_.CreateICmpSGT(n, cap), realloc, zero);
@@ -347,7 +343,7 @@ void IRGen::emitListSetLen(llvm::Value* list, llvm::Value* n, const Type* listTy
     builder_.CreateCall(runtime(Runtime::ListGrow), {list, n});
     builder_.CreateBr(zero);
     enter(zero);
-    llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, list, kListData));
+    llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), listField(list, kListData));
     llvm::Value* size = builder_.getInt64(module_->getDataLayout().getTypeAllocSize(elemTy));
     builder_.CreateMemSet(builder_.CreateInBoundsGEP(elemTy, data, len), builder_.getInt8(0),
                           builder_.CreateMul(builder_.CreateSub(n, len), size), llvm::MaybeAlign(8));

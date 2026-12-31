@@ -47,7 +47,7 @@ std::optional<Planned> plannedFor(const Type* type) {
     case TypeKind::Class:
     case TypeKind::Interface: return std::nullopt;
     case TypeKind::Thread:
-    case TypeKind::Channel: return Planned{"threads", "§22"};
+    case TypeKind::Channel: return plannedFor(type->elem);
     case TypeKind::Ptr: return std::nullopt;
     case TypeKind::TypeParam: llvm_unreachable("generic code isn't compiled, only its copies");
     case TypeKind::Range: return Planned{"`range(...)` outside a `for` loop", "§7"};
@@ -227,13 +227,16 @@ bool IRGen::supportedStmt(Stmt* stmt) {
         auto* s = cast<WithStmt>(stmt);
         Expr* first = s->items.empty() ? nullptr : s->items[0].value;
         auto* name = first ? dyn_cast<NameExpr>(first) : nullptr;
-        if (name && name->name == "threads") return unsupported(stmt->span, "threads", "§22");
-        bool allPerftime = !s->items.empty();
-        for (WithItem& item : s->items) allPerftime = allPerftime && builtinCall(item.value, "perftime");
-        if (allPerftime) return supportedBlock(s->body);
+        if (name && name->symbol && name->symbol->kind == SymbolKind::BuiltinValue && name->name == "threads")
+            return supportedBlock(s->body);
+        if (s->isLock) { // `lock a, b:`
+            bool ok = true;
+            for (WithItem& item : s->items) ok &= supportedExpr(item.value);
+            return ok && supportedBlock(s->body);
+        }
         if (first && first->type && first->type->is(TypeKind::Ptr)) // `with buf = alloc[T](n):`
             return supportedExpr(first) && supportedBlock(s->body);
-        return unsupported(stmt->span, "locks (`with x:`)", "§22");
+        return supportedBlock(s->body); // `with perftime(...)`
     }
     case NodeKind::RegionStmt: return supportedBlock(cast<RegionStmt>(stmt)->body);
     case NodeKind::UnsafeStmt: return supportedBlock(cast<UnsafeStmt>(stmt)->body);
@@ -344,7 +347,7 @@ bool IRGen::supportedExpr(Expr* expr) {
     }
     case NodeKind::Try: return supportedExpr(cast<TryExpr>(expr)->operand);
     case NodeKind::Copy: return supportedExpr(cast<CopyExpr>(expr)->operand);
-    case NodeKind::Spawn: return unsupported(expr->span, "threads", "§22");
+    case NodeKind::Spawn: threaded_ = true; return supportedCall(cast<SpawnExpr>(expr)->call);
     case NodeKind::Sized:
     case NodeKind::ErrorExpr: return false; // the type checker reported it
     case NodeKind::NamedType:
@@ -400,7 +403,8 @@ bool IRGen::supportedCall(CallExpr* call) {
         }
         if (!supportedExpr(member->base)) return false;
         const Type* base = member->base->type;
-        if (base->isMapOrSet()) return args() && supportedType(call->type, call->span);
+        if (base->isMapOrSet() || base->is(TypeKind::Thread) || base->is(TypeKind::Channel))
+            return args() && supportedType(call->type, call->span);
         if (base->is(TypeKind::Class) || base->is(TypeKind::Interface))
             return args() && supportedType(call->type, call->span);
         return unsupported(call->callee->span, "methods on " + base->str(), "§19");
@@ -409,7 +413,7 @@ bool IRGen::supportedCall(CallExpr* call) {
         auto* name = dyn_cast<NameExpr>(index->base);
         if (name && isBuiltin(name->symbol, "alloc")) return args();
         if (name && name->name == "ptr") return args(); // `ptr[uint{8}](p)`
-        if (name && name->name == "channel") return unsupported(call->span, "threads", "§22");
+        if (name && name->name == "channel") return supportedType(call->type, call->span);
         return supportedType(call->type, call->span); // list[T]()
     }
     auto* callee = cast<NameExpr>(call->callee);
@@ -508,7 +512,9 @@ llvm::Type* IRGen::lower(const Type* type) {
     case TypeKind::String:
     case TypeKind::List:
     case TypeKind::Map:
-    case TypeKind::Set: return builder_.getPtrTy();
+    case TypeKind::Set:
+    case TypeKind::Thread:
+    case TypeKind::Channel: return builder_.getPtrTy();
     case TypeKind::Class:
         if (type->isStruct()) return structLayout(type->decl).type;
         return builder_.getPtrTy();
@@ -570,12 +576,14 @@ void IRGen::emitGlobalInitializer(ModuleNode* module) {
     FunctionState state{globalInit_, "the global variables", nullptr};
     llvm::SaveAndRestore current(fn_, &state);
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", globalInit_));
+    startLocking();
     emitStaticFieldInits(module); // static fields first: like constants, they don't depend on globals
     // In file order: a global's initializer may only use globals above it.
     for (auto [sym, init] : globals) {
         FullExpr full(*this);
         llvm::Value* value = emitOwned(init, sym->type);
         if (sym->storage == Storage::Final) value = emitFreeze(value, sym->type);
+        if (threaded_) shareValue(value, sym->type); // every thread can see it
         builder_.CreateStore(value, slotFor(sym));
     }
     builder_.CreateRetVoid();
@@ -616,6 +624,7 @@ void IRGen::emitFunction(FuncDecl* fn) {
     llvm::SaveAndRestore current(fn_, &state);
 
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
+    startLocking();
     pushScope(); // the parameters the function owns
     size_t i = 0;
     unsigned argNo = 0;
@@ -691,6 +700,7 @@ void IRGen::emitEntryPoint(FuncDecl* userMain, llvm::Function* dropGlobals) {
         result = result->getType()->isStructTy() ? builder_.CreateExtractValue(result, 0, "result") : nullptr;
         builder_.CreateCall(runtime(Runtime::ReportError), {err}); // does nothing for null
     }
+    if (threaded_) builder_.CreateCall(runtime(Runtime::JoinProgram)); // `main` acts as a `with threads:`
     if (dropGlobals) builder_.CreateCall(dropGlobals);
     if (options_.rcStats) builder_.CreateCall(runtime(Runtime::RcStats));
     const Type* ret = checker_.signature(userMain).ret;
@@ -716,6 +726,18 @@ void IRGen::emitBlock(BlockStmt* block) {
 }
 
 void IRGen::emitStmt(Stmt* stmt) {
+    if (threaded_ && fn_->lockMark && (isa<AssignStmt>(stmt) || isa<UnpackStmt>(stmt))) {
+        bool writes = writesShared(stmt);
+        llvm::SaveAndRestore mode(fn_->writes, writes);
+        if (writes) setLockWrite(true);
+        emitStmtKind(stmt);
+        if (writes && blockOpen()) setLockWrite(false);
+        return;
+    }
+    emitStmtKind(stmt);
+}
+
+void IRGen::emitStmtKind(Stmt* stmt) {
     switch (stmt->kind()) {
     case NodeKind::Block: return emitBlock(cast<BlockStmt>(stmt));
     case NodeKind::ExprStmt: {
@@ -810,6 +832,7 @@ void IRGen::emitAssign(AssignStmt* assign) {
         if (!assign->op) {
             llvm::Value* value = emitOwned(assign->value, base->type->elem);
             address = elementAddress(baseValue, base->type, indexValue, i->type, index->span);
+            shareInto(heapObjectOf(baseValue, base->type), value, base->type->elem);
             storeValue(value, address, base->type->elem);
             return;
         }
@@ -819,6 +842,16 @@ void IRGen::emitAssign(AssignStmt* assign) {
         type = member->type;
         if (!assign->op) { // the value first, then the object, as in Python
             llvm::Value* value = emitOwned(assign->value, type);
+            if (threaded_ && member->staticMember) {
+                shareValue(value, type);
+            } else if (threaded_ && member->base->type->is(TypeKind::Class) && !member->base->type->isStruct()) {
+                llvm::Value* obj = emitExpr(member->base);
+                const ClassLayout& layout = layoutOf(member->base->type->decl);
+                shareInto(obj, value, type);
+                storeValue(value, fieldAddress(obj, layout, member->base->type->decl->findMember(member->member)),
+                           type);
+                return;
+            }
             storeValue(value, memberAddress(member), type);
             return;
         }
@@ -828,6 +861,11 @@ void IRGen::emitAssign(AssignStmt* assign) {
         type = sym->type;
         if (!assign->op) {
             llvm::Value* value = emitOwned(assign->value, type);
+            if (!assign->declares && isGlobalSlot(sym)) { // every thread can see it
+                if (threaded_) shareValue(value, type);
+                storeValue(value, slotFor(sym), type);
+                return;
+            }
             full.finish();
             if (assign->declares)
                 initVariable(sym, value);
@@ -922,6 +960,7 @@ void IRGen::emitWhile(WhileStmt* stmt) {
 
 void IRGen::emitFor(ForStmt* stmt) {
     if (CallExpr* range = builtinCall(stmt->iterable, "range")) return emitForRange(stmt, range);
+    if (stmt->iterable->type->is(TypeKind::Channel)) return emitChannelLoop(stmt);
     emitForEach(stmt);
 }
 
@@ -1005,7 +1044,8 @@ llvm::Value* IRGen::emitHeld(Expr* expr, const std::string& name) {
 void IRGen::emitForEach(ForStmt* stmt) {
     // `for x in xs`, `for i, x in enumerate(xs)`, and the same over views and strings.
     if (auto* call = dyn_cast<CallExpr>(stmt->iterable)) // m.items() (typed as the map itself)
-        if (auto* member = dyn_cast<MemberExpr>(call->callee); member && member->base->type->is(TypeKind::Map))
+        if (auto* member = dyn_cast<MemberExpr>(call->callee);
+            member && member->base->type->is(TypeKind::Map) && member->member == "items")
             return emitMapLoop(stmt, member->base, /*items=*/true);
     if (stmt->iterable->type->isMapOrSet()) return emitMapLoop(stmt, stmt->iterable, /*items=*/false);
     CallExpr* enumerate = builtinCall(stmt->iterable, "enumerate");
@@ -1034,6 +1074,7 @@ void IRGen::emitForEach(ForStmt* stmt) {
             } else {
                 initVariable(elementVar, element); // owned; released at the end of each iteration
             }
+            releaseLock(); // the element is read: other threads may use the sequence during the body
             emitBlock(stmt->body);
         },
         byRef);
@@ -1042,11 +1083,13 @@ void IRGen::emitForEach(ForStmt* stmt) {
 
 void IRGen::emitMatch(MatchStmt* stmt) {
     const Type* type = stmt->subject->type;
-    if (type->is(TypeKind::String) || type->is(TypeKind::Optional)) {
+    if (type->is(TypeKind::String) || type->is(TypeKind::Optional) || type->isClass()) {
         pushScope(); // holds the subject while the cases run
         llvm::Value* subject = emitHeld(stmt->subject, "match.subject");
         if (type->is(TypeKind::String))
             emitMatchString(stmt, subject);
+        else if (type->isClass())
+            emitMatchClass(stmt, subject);
         else
             emitMatchOptional(stmt, subject);
         popScope();
@@ -1091,6 +1134,35 @@ void IRGen::emitMatch(MatchStmt* stmt) {
     } else {
         builder_.CreateUnreachable(); // exhaustive without a catch-all: `true` + `false`
     }
+    enter(end);
+}
+
+void IRGen::emitMatchClass(MatchStmt* stmt, llvm::Value* subject) {
+    // Class cases test the object's class, in order; `_` or a binding takes the rest. The type
+    // checker made sure some case matches.
+    const Type* type = stmt->subject->type;
+    llvm::BasicBlock* end = newBlock("match.end");
+    for (const MatchCase& c : stmt->cases) {
+        auto* name = dyn_cast<NamePattern>(c.pattern);
+        llvm::BasicBlock* next = nullptr;
+        if (name && name->typeSymbol) {
+            llvm::BasicBlock* body = newBlock("match.case");
+            next = newBlock("match.next");
+            builder_.CreateCondBr(isInstance(subject, name->typeSymbol), body, next);
+            enter(body);
+        }
+        pushScope(); // the binding's
+        if (name && name->symbol) {
+            emitRetain(subject, type);
+            initVariable(name->symbol, subject);
+        }
+        emitBlock(c.body);
+        popScope();
+        if (blockOpen()) builder_.CreateBr(end);
+        if (!next) break; // `_` or a binding: the cases after it never run
+        enter(next);
+    }
+    if (blockOpen()) builder_.CreateUnreachable();
     enter(end);
 }
 
@@ -1180,7 +1252,10 @@ llvm::AllocaInst* IRGen::createSlot(llvm::Type* type, const std::string& name) {
 
 llvm::Value* IRGen::slotFor(Symbol* sym) {
     auto it = slots_.find(sym);
-    if (it != slots_.end()) return it->second;
+    if (it != slots_.end()) {
+        if (isa<llvm::GlobalVariable>(it->second)) lockGlobal(sym);
+        return it->second;
+    }
     // A local seen for the first time (its declaration, a loop variable or a case binding).
     return slots_[sym] = createSlot(lower(sym->type), sym->name);
 }
@@ -1240,6 +1315,12 @@ llvm::Constant* IRGen::perfSite(const std::string& name) {
 void IRGen::emitWith(WithStmt* stmt) {
     // `with perftime("a"), perftime("b"):` starts the clocks in order; the scope's end (or a
     // `break`, `continue` or `return` out of it) records them in reverse.
+    Expr* first = stmt->items.empty() ? nullptr : stmt->items[0].value;
+    auto* threads = first ? dyn_cast<NameExpr>(first) : nullptr;
+    if (threads && threads->symbol && threads->symbol->kind == SymbolKind::BuiltinValue &&
+        threads->symbol->name == "threads")
+        return emitWithThreads(stmt);
+    if (stmt->isLock) return emitLock(stmt);
     pushScope();
     if (!stmt->items.empty() && stmt->items[0].value->type->is(TypeKind::Ptr)) {
         // `with buf = alloc[T](n):` frees `buf` however the block is left.
@@ -1303,6 +1384,7 @@ llvm::Function* IRGen::helperFunction(const std::string& name, llvm::FunctionTyp
 llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     llvm::Type* ptr = builder_.getPtrTy();
     llvm::Type* i8 = builder_.getInt8Ty();
+    llvm::Type* i32 = builder_.getInt32Ty();
     llvm::Type* i64 = builder_.getInt64Ty();
     llvm::Type* voidTy = builder_.getVoidTy();
     auto declare = [&](const char* name, llvm::Type* ret, std::vector<llvm::Type*> params) {
@@ -1394,6 +1476,26 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
         return declare("alder_parse_int", ptr, {ptr, builder_.getInt32Ty(), builder_.getInt32Ty(), ptr});
     case Runtime::ParseFloat: return declare("alder_parse_float", ptr, {ptr, ptr});
     case Runtime::ReportError: return declare("alder_report_error", voidTy, {ptr});
+    case Runtime::SpawnBegin: return declare("alder_spawn_begin", ptr, {i64});
+    case Runtime::SpawnEnv: return declare("alder_spawn_env", ptr, {ptr});
+    case Runtime::SpawnCopyArg: return declare("alder_spawn_copy_arg", voidTy, {ptr, ptr});
+    case Runtime::SpawnStart: return declare("alder_spawn_start", ptr, {ptr, ptr, ptr, i32});
+    case Runtime::ThreadJoin: return declare("alder_thread_join", ptr, {ptr});
+    case Runtime::ThreadError: return declare("alder_thread_error", ptr, {ptr});
+    case Runtime::ThreadDone: return declare("alder_thread_done", i32, {ptr});
+    case Runtime::GroupEnter: return declare("alder_group_enter", ptr, {});
+    case Runtime::GroupExit: return declare("alder_group_exit", voidTy, {ptr});
+    case Runtime::JoinProgram: return declare("alder_threads_join_program", voidTy, {});
+    case Runtime::Share: return declare("alder_share", voidTy, {ptr});
+    case Runtime::ShareInto: return declare("alder_share_into", voidTy, {ptr, ptr});
+    case Runtime::Lock: return declare("alder_lock", voidTy, {ptr, i32});
+    case Runtime::LockGlobals: return declare("alder_lock_globals", voidTy, {i32});
+    case Runtime::LockBlock: return declare("alder_lock_block", voidTy, {ptr, i64});
+    case Runtime::LockReleaseTo: return declare("alder_lock_release_to", voidTy, {i64});
+    case Runtime::ChannelNew: return declare("alder_channel_new", ptr, {ptr});
+    case Runtime::ChannelSend: return declare("alder_channel_send", voidTy, {ptr, ptr, ptr});
+    case Runtime::ChannelRecv: return declare("alder_channel_recv", i32, {ptr, ptr});
+    case Runtime::ChannelClose: return declare("alder_channel_close", voidTy, {ptr});
     }
     llvm_unreachable("unknown runtime function");
 }

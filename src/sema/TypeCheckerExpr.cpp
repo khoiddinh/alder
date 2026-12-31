@@ -93,14 +93,57 @@ bool TypeChecker::isErrorClass(const Type* type) const {
     return false;
 }
 
+bool TypeChecker::sameUpToInferred(const Type* a, const Type* b) const {
+    if (a == b) return true;
+    if (!a || !b || a->kind != b->kind || a->ordered != b->ordered) return false;
+    switch (a->kind) {
+    case TypeKind::Thread:
+        if (!(a->inferred || b->inferred) || !sameUpToInferred(a->elem, b->elem)) return false;
+        // The same type: each takes the other's errors, and must raise no more than it.
+        if (a->inferred) inferredThreads_[a].sources.push_back(b);
+        if (b->inferred) inferredThreads_[b].sources.push_back(a);
+        if (!b->inferred) inferredFlows_.push_back({a, b});
+        if (!a->inferred) inferredFlows_.push_back({b, a});
+        return true;
+    case TypeKind::List:
+    case TypeKind::View:
+    case TypeKind::Ptr:
+    case TypeKind::Channel:
+    case TypeKind::Optional:
+    case TypeKind::Set: return sameUpToInferred(a->elem, b->elem);
+    case TypeKind::Map: return sameUpToInferred(a->key, b->key) && sameUpToInferred(a->elem, b->elem);
+    case TypeKind::Tuple:
+        if (a->elems.size() != b->elems.size()) return false;
+        for (size_t i = 0; i < a->elems.size(); ++i)
+            if (!sameUpToInferred(a->elems[i], b->elems[i])) return false;
+        return true;
+    default: return false;
+    }
+}
+
 bool TypeChecker::assignable(const Type* from, const Type* to) const {
     if (from == to || from->isError() || to->isError()) return true;
+    if (!inferredThreads_.empty() && !from->is(TypeKind::Thread) && sameUpToInferred(from, to)) return true;
     if (to->is(TypeKind::Optional)) {
         if (from->is(TypeKind::None)) return true;
         if (from->is(TypeKind::Optional)) return from->elem->isClass() && assignable(from->elem, to->elem);
         return assignable(from, to->elem);
     }
     if (to->is(TypeKind::View) && from->is(TypeKind::List)) return from->elem == to->elem;
+    // A thread whose errors the other's list covers: its `join()` raises no more than promised.
+    if (from->is(TypeKind::Thread) && to->is(TypeKind::Thread) && from->elem == to->elem) {
+        if (to->inferred) { // it takes on the errors of what's stored in it
+            inferredThreads_[to].sources.push_back(from);
+            return true;
+        }
+        if (from->inferred) { // checked once its errors are known
+            inferredFlows_.push_back({from, to});
+            return true;
+        }
+    }
+    if (from->is(TypeKind::Thread) && to->is(TypeKind::Thread))
+        return from->elem == to->elem && std::all_of(from->elems.begin(), from->elems.end(),
+                                                     [&](const Type* e) { return coveredBy(e, to->elems); });
     if (from->isClass() && to->isClass()) return isSubclass(from->decl, to->decl);
     if (from->is(TypeKind::Class) && to->is(TypeKind::Interface)) return implements(from->decl, to->decl);
     return false;
@@ -714,7 +757,13 @@ const Type* TypeChecker::synthInner(Expr* expr) {
         const Type* ret = synth(s->call);
         if (ret->isError()) return ret;
         if (ret->is(TypeKind::Range)) return types_.errorType();
-        return types_.thread(ret);
+        // The function's errors come back from `join()`, so the thread's type carries them.
+        std::vector<const Type*> errors = calleeRaises(s->call);
+        if (!errors.empty() && s->daemon)
+            diags_.error(s->span, "a daemon thread can't run a function that raises errors")
+                .note("nothing joins a daemon thread, so its errors would be lost")
+                .help("remove `daemon` and join the thread to get them");
+        return types_.thread(ret, errors);
     }
     case NodeKind::ErrorExpr: return types_.errorType();
     default: return types_.errorType();
@@ -2169,7 +2218,7 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
         }
         if (call != withItem_)
             diags_.error(call->span, "`perftime(...)` is used as `with perftime(\"label\"):`")
-                .help("or put `@perftime` on a function to time every call");
+                .help("the block it heads is what's timed");
         return types_.voidType();
     }
     for (CallArg& a : args) synth(a.value);

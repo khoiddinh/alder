@@ -135,8 +135,8 @@ void TypeDumper::stmt(const Stmt* s, const std::string& indent) {
     }
     case NodeKind::MatchStmt:
         for (const MatchCase& c : cast<MatchStmt>(s)->cases) {
-            if (auto* p = dyn_cast<NamePattern>(c.pattern); p && !p->isConstant)
-                binding(indent, p->span, "case ", p->name, p->symbol);
+            if (auto* p = dyn_cast<NamePattern>(c.pattern); p && !p->isConstant && p->symbol)
+                binding(indent, p->span, "case ", p->binding.empty() ? p->name : p->binding, p->symbol);
             block(c.body, indent);
         }
         return;

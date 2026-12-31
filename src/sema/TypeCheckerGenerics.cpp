@@ -134,7 +134,7 @@ const Type* TypeChecker::substitute(const Type* t, const Bindings& b) {
     case TypeKind::List: return types_.list(sub(t->elem));
     case TypeKind::View: return types_.view(sub(t->elem));
     case TypeKind::Ptr: return types_.ptr(sub(t->elem));
-    case TypeKind::Thread: return types_.thread(sub(t->elem));
+    case TypeKind::Thread: return types_.thread(sub(t->elem), t->elems);
     case TypeKind::Channel: return types_.channel(sub(t->elem));
     case TypeKind::Optional: {
         const Type* inner = sub(t->elem);

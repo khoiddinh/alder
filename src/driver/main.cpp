@@ -38,6 +38,7 @@ struct Options {
     bool rcStats = false;
     bool perftime = true;
     bool sanitizeAddress = false;
+    bool sanitizeThread = false;
     std::map<std::string, std::string> defines; // -D NAME=value
     int64_t constSteps = 10'000'000;
     std::string stdDir = ALDER_STD_DIR; // where `import` looks after the importing file's folder
@@ -55,6 +56,8 @@ void printUsage(std::ostream& os) {
           "  --emit-llvm      write LLVM IR (text)\n"
           "  --sanitize=address\n"
           "                   build with AddressSanitizer (catches memory errors at run time)\n"
+          "  --sanitize=thread\n"
+          "                   build with ThreadSanitizer (catches data races in generated code)\n"
           "  --rc-stats       at exit, print how many heap objects were allocated and freed\n"
           "  --no-perftime    compile `with perftime(...)` away\n"
           "  -D NAME=value    set the top-level `const NAME` to `value` (of the same type)\n"
@@ -106,6 +109,8 @@ std::variant<Options, Exit> parseArgs(int argc, char* argv[]) {
             opts.perftime = false;
         } else if (arg == "--sanitize=address") {
             opts.sanitizeAddress = true;
+        } else if (arg == "--sanitize=thread") {
+            opts.sanitizeThread = true;
         } else if (arg.size() == 3 && arg.starts_with("-O") && arg[2] >= '0' && arg[2] <= '3') {
             opts.optLevel = static_cast<unsigned>(arg[2] - '0');
         } else if (arg == "-D" || (arg.starts_with("-D") && arg.size() > 2)) {
@@ -256,8 +261,9 @@ int main(int argc, char* argv[]) {
     output.optLevel = opts.optLevel;
     output.outputPath =
         opts.outputPath.empty() ? alder::defaultOutputPath(opts.inputPath, opts.outputKind) : opts.outputPath;
-    output.runtimeLib = ALDER_RUNTIME_LIB;
+    output.runtimeLib = opts.sanitizeThread ? ALDER_RUNTIME_TSAN_LIB : ALDER_RUNTIME_LIB;
     output.sanitizeAddress = opts.sanitizeAddress;
+    output.sanitizeThread = opts.sanitizeThread;
     output.llvmBinDir = ALDER_LLVM_BIN_DIR;
     if (output.outputPath == opts.inputPath) {
         std::cerr << "alderc: error: the output would overwrite the source file '" << opts.inputPath

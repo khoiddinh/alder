@@ -174,7 +174,10 @@ std::string ASTPrinter::pattern(const Pattern* p) {
     switch (p->kind()) {
     case NodeKind::WildcardPattern: return "_";
     case NodeKind::NonePattern: return "none";
-    case NodeKind::NamePattern: return cast<NamePattern>(p)->name;
+    case NodeKind::NamePattern: {
+        auto* n = cast<NamePattern>(p);
+        return n->binding.empty() ? n->name : n->name + " as " + n->binding;
+    }
     case NodeKind::LiteralPattern: return printExpr(cast<LiteralPattern>(p)->value);
     default: return "<?pattern>";
     }
@@ -354,7 +357,10 @@ void ASTPrinter::printStmt(const Stmt* stmt) {
         printBody(s->body);
         for (const ExceptClause& c : s->excepts) {
             std::string header = "except " + join(c.types, ", ", [&](const TypeExpr* t) { return printType(t); });
-            if (!c.binding.empty()) header += " as " + c.binding;
+            if (c.catchAll)
+                header = "except " + c.binding;
+            else if (!c.binding.empty())
+                header += " as " + c.binding;
             line(header);
             printBody(c.body);
         }
@@ -366,7 +372,7 @@ void ASTPrinter::printStmt(const Stmt* stmt) {
     }
     case NodeKind::WithStmt: {
         auto* s = cast<WithStmt>(stmt);
-        line("with " + join(s->items, ", ", [&](const WithItem& item) {
+        line((s->isLock ? "lock " : "with ") + join(s->items, ", ", [&](const WithItem& item) {
                  return (item.binding.empty() ? "" : item.binding + " = ") + printExpr(item.value);
              }));
         printBody(s->body);

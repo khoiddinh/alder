@@ -4,7 +4,7 @@ Each benchmark is written three times: `name.adr`, `name.cpp` and `name.py`. `ma
 
 The target (Alder.md, "Benchmarks") is within about 1.5× of C++ and 50–100× faster than Python.
 
-The threaded counter joins in §22.
+`threaded_counter` and `shared_read` (added in §22) are in the history table below.
 
 ## Baseline: end of §9
 
@@ -46,3 +46,6 @@ Re-run at the end of each section. Add a row when a number moves by more than ab
 | §15 | binary_trees | 2.04× | `Node` has fields of its own type, so every node is tracked by the cycle collector (Alder 592 ms, C++ 290 ms; was 542 ms). Linking each node into the collector's list costs little; the first version scanned the long-lived tree at every collection and took 853 ms. Two generations and a young-collection interval that doubles while collections find nothing (trees have no cycles) brought it down. The other benchmarks have no cyclic types and are unchanged. |
 | §20 | binary_trees | 2.08× (1.24× with a region) | unchanged; the benchmark doesn't use `region:`. With `make(depth).check()` wrapped in a `region:` (each tree dies at the end of its iteration), Alder takes 360 ms instead of 600 ms against C++'s 290 ms: nodes become pointer bumps in a reused arena, with no counting, no cycle-collector tracking and no frees. |
 | §21 | binary_trees | 2.08× (1.17× with a region and `@nogc`) | unchanged as written. Marking `check` `@nogc` removes the counting of each `case l:` binding: 560 ms instead of 590 ms on its own, and 340 ms with the region as well (C++ 290 ms). `@nogc` was removed again with attributes on 2026-12-31 (plan.md, last TODO). |
+| §22 | threaded_counter | 1.26× | added: 8 threads each add 1 to one shared counter 200,000 times, with private arithmetic between (Alder 220 ms, C++ 175 ms with a `std::mutex` around each increment, Python 3975 ms with a `threading.Lock`: 18× slower than Alder). Each `counts[0] += 1` checks the list's flags, takes the shared-access lock and gives it back at the statement's end. Programs that don't spawn compile as before; the other benchmarks are unchanged (spectral_norm measures 46 ms both before and after this section). |
+| §22 | threaded_counter | 1.03–1.19× | per-object reader-writer locks replace the global lock, and lock waits back off exponentially (Alder 181–208 ms over four runs, C++ 175 ms; without the backoff it was 280–390 ms). |
+| §22 | shared_read | 15× | added: 8 threads each sum one shared 100,000-int list 50 times (Alder 107 ms, C++ 7 ms reading with no lock, Python 1244 ms: 12× slower than Alder). Each element read takes and gives back the list's read lock; readers don't wait for each other (8 threads: 0.25 s vs 1 thread 0.77 s on the same work per thread; with the old global lock 8 threads took 1.28 s). A `copy` or `final` list reads with no lock. |

@@ -609,19 +609,32 @@ static char* find_slot(AlderMap* m, const void* key, char** key_slot) {
     return slot;
 }
 
-void* alder_map_find(AlderMap* m, const void* key) { return find_slot(m, key, NULL); }
+void* alder_map_find(AlderMap* m, const void* key) {
+    rt_lock_if_shared((AlderObject*)m, 0);
+    return find_slot(m, key, NULL);
+}
 
 void* alder_map_get(AlderMap* m, const void* key, const AlderLoc* loc) {
+    rt_lock_if_shared((AlderObject*)m, 0);
     char* slot = find_slot(m, key, NULL);
     if (!slot) panic_missing(m->header.type, key, loc);
     return slot;
 }
 
-int8_t alder_map_contains(AlderMap* m, const void* key) { return find_slot(m, key, NULL) != NULL; }
+int8_t alder_map_contains(AlderMap* m, const void* key) {
+    rt_lock_if_shared((AlderObject*)m, 0);
+    return find_slot(m, key, NULL) != NULL;
+}
 
 void alder_map_set(AlderMap* m, const void* key, void* value) {
+    rt_lock_if_shared((AlderObject*)m, 1);
     Type* t = m->header.type;
     size_t size = (size_t)t->elem_size;
+    if (m->header.flags & ALDER_OBJ_SHARED) { // what a shared map holds is shared too (§22)
+        if (t->key_kind == ALDER_KEY_STRING) alder_share(*(AlderObject* const*)key);
+        if (value)
+            for (int64_t k = 0; k < rt_ref_count(t->elem); ++k) alder_share(*rt_ref_at(t->elem, value, k));
+    }
     char* slot = find_slot(m, key, NULL);
     if (slot) {
         if (!is_set(t)) {
@@ -648,6 +661,7 @@ void alder_map_set(AlderMap* m, const void* key, void* value) {
 }
 
 int8_t alder_map_delete(AlderMap* m, const void* key, void* value_out) {
+    rt_lock_if_shared((AlderObject*)m, 1);
     Type* t = m->header.type;
     char* key_slot;
     char* slot = find_slot(m, key, &key_slot);
@@ -672,6 +686,7 @@ int8_t alder_map_delete(AlderMap* m, const void* key, void* value_out) {
 }
 
 void alder_map_pop(AlderMap* m, const void* key, void* value_out, const AlderLoc* loc) {
+    rt_lock_if_shared((AlderObject*)m, 1);
     if (!alder_map_delete(m, key, value_out)) panic_missing(m->header.type, key, loc);
 }
 
@@ -712,9 +727,16 @@ static AlderList* to_list(AlderMap* m, const AlderTypeInfo* list_type, int value
     return ctx.list;
 }
 
-AlderList* alder_map_keys(AlderMap* m, const AlderTypeInfo* list_type) { return to_list(m, list_type, 0, 0); }
-AlderList* alder_map_values(AlderMap* m, const AlderTypeInfo* list_type) { return to_list(m, list_type, 1, 0); }
+AlderList* alder_map_keys(AlderMap* m, const AlderTypeInfo* list_type) {
+    rt_lock_if_shared((AlderObject*)m, 0);
+    return to_list(m, list_type, 0, 0);
+}
+AlderList* alder_map_values(AlderMap* m, const AlderTypeInfo* list_type) {
+    rt_lock_if_shared((AlderObject*)m, 0);
+    return to_list(m, list_type, 1, 0);
+}
 AlderList* alder_map_items(AlderMap* m, const AlderTypeInfo* list_type, int64_t value_offset) {
+    rt_lock_if_shared((AlderObject*)m, 0);
     return to_list(m, list_type, 2, value_offset);
 }
 
@@ -743,9 +765,23 @@ static AlderMap* set_op(AlderMap* a, AlderMap* b, int keep) {
     return ctx.out;
 }
 
-AlderMap* alder_set_union(AlderMap* a, AlderMap* b) { return set_op(a, b, -1); }
-AlderMap* alder_set_intersection(AlderMap* a, AlderMap* b) { return set_op(a, b, 1); }
-AlderMap* alder_set_difference(AlderMap* a, AlderMap* b) { return set_op(a, b, 0); }
+static void lock_both(AlderMap* a, AlderMap* b) {
+    rt_lock_if_shared((AlderObject*)a, 0);
+    rt_lock_if_shared((AlderObject*)b, 0);
+}
+
+AlderMap* alder_set_union(AlderMap* a, AlderMap* b) {
+    lock_both(a, b);
+    return set_op(a, b, -1);
+}
+AlderMap* alder_set_intersection(AlderMap* a, AlderMap* b) {
+    lock_both(a, b);
+    return set_op(a, b, 1);
+}
+AlderMap* alder_set_difference(AlderMap* a, AlderMap* b) {
+    lock_both(a, b);
+    return set_op(a, b, 0);
+}
 
 // ---- ordered only ----
 
@@ -760,8 +796,14 @@ static void* end_key(AlderMap* m, int last, const AlderLoc* loc) {
     return bt_key(x, at);
 }
 
-void* alder_map_first(AlderMap* m, const AlderLoc* loc) { return end_key(m, 0, loc); }
-void* alder_map_last(AlderMap* m, const AlderLoc* loc) { return end_key(m, 1, loc); }
+void* alder_map_first(AlderMap* m, const AlderLoc* loc) {
+    rt_lock_if_shared((AlderObject*)m, 0);
+    return end_key(m, 0, loc);
+}
+void* alder_map_last(AlderMap* m, const AlderLoc* loc) {
+    rt_lock_if_shared((AlderObject*)m, 0);
+    return end_key(m, 1, loc);
+}
 
 /// Append the keys of `x`'s subtree in [lo, hi); returns 0 once past `hi`.
 static int bt_range(Type* t, AlderBNode* x, const void* lo, const void* hi, ListCtx* ctx) {
@@ -776,6 +818,7 @@ static int bt_range(Type* t, AlderBNode* x, const void* lo, const void* hi, List
 }
 
 AlderList* alder_map_range(AlderMap* m, const void* lo, const void* hi, const AlderTypeInfo* list_type) {
+    rt_lock_if_shared((AlderObject*)m, 0);
     ListCtx ctx = {m->header.type, alder_list_new(list_type, 0), 0, 0};
     bt_range(m->header.type, m->root, lo, hi, &ctx);
     return ctx.list;
@@ -784,12 +827,14 @@ AlderList* alder_map_range(AlderMap* m, const void* lo, const void* hi, const Al
 // ---- loops ----
 
 void alder_map_iter_init(AlderMap* m, AlderMapIter* it) {
+    rt_lock_if_shared((AlderObject*)m, 0);
     it->version = m->version;
     it->pos = 0;
     it->last = 0;
 }
 
 int8_t alder_map_next(AlderMap* m, AlderMapIter* it, void** key_out, void** value_out, const AlderLoc* loc) {
+    rt_lock_if_shared((AlderObject*)m, 0);
     Type* t = m->header.type;
     if (it->version != m->version) {
         const char* msg =
@@ -834,6 +879,7 @@ static void eq_visit(void* ctx, char* key, char* value) {
 
 int8_t alder_map_eq(AlderMap* a, AlderMap* b, int8_t (*value_eq)(const void*, const void*, const AlderLoc*),
                     const AlderLoc* loc) {
+    lock_both(a, b);
     if (a == b) return 1;
     if (a->len != b->len) return 0;
     EqCtx ctx = {b, value_eq, loc, 1};
@@ -862,6 +908,7 @@ static void format_visit(void* ctx, char* key, char* value) {
 
 void alder_buf_map(AlderBuf* buf, AlderMap* m, void (*format_value)(AlderBuf*, const void*, const AlderLoc*),
                    const AlderLoc* loc) {
+    rt_lock_if_shared((AlderObject*)m, 0);
     if (m->len == 0 && is_set(m->header.type)) {
         alder_buf_lit(buf, "set()", 5);
         return;
@@ -905,6 +952,20 @@ static void refs_visit(void* ctx, char* key, char* value) {
         AlderObject* obj = value_object(c->type, value, k);
         if (obj) c->visit(obj, c->ctx);
     }
+}
+
+static void keys_visit(void* ctx, char* key, char* value) {
+    (void)value;
+    RefsCtx* c = ctx;
+    AlderObject* obj = *(AlderObject**)key;
+    if (obj) c->visit(obj, c->ctx);
+}
+
+void rt_map_visit_keys(AlderMap* m, void (*visit)(AlderObject* child, void* ctx), void* ctx) {
+    Type* t = m->header.type;
+    if (t->key_kind != ALDER_KEY_STRING || !m->len) return;
+    RefsCtx c = {t, visit, ctx};
+    map_each(m, keys_visit, &c);
 }
 
 void rt_map_visit_refs(AlderMap* m, void (*visit)(AlderObject* child, void* ctx), void* ctx) {

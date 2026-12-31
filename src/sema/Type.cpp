@@ -33,7 +33,11 @@ std::string Type::str() const {
     case TypeKind::Map: return std::string(ordered ? "map{ordered}[" : "map[") + key->str() + ", " + elem->str() + "]";
     case TypeKind::Set: return std::string(ordered ? "set{ordered}[" : "set[") + elem->str() + "]";
     case TypeKind::Ptr: return "ptr[" + elem->str() + "]";
-    case TypeKind::Thread: return "thread[" + elem->str() + "]";
+    case TypeKind::Thread: {
+        std::string s = "thread[" + elem->str();
+        for (size_t i = 0; i < elems.size(); ++i) s += (i ? ", " : " raises ") + elems[i]->str();
+        return s + "]";
+    }
     case TypeKind::Channel: return "channel[" + elem->str() + "]";
     case TypeKind::Optional: return elem->str() + "?";
     case TypeKind::Tuple: {
@@ -95,6 +99,41 @@ const Type* TypeContext::wrap(TypeKind kind, const Type* elem) {
     Type* t = create(kind);
     t->elem = elem;
     return wrapped_[key] = t;
+}
+
+const Type* TypeContext::thread(const Type* elem, const std::vector<const Type*>& errors) {
+    if (elem->kind == TypeKind::Error) return elem;
+    auto covers = [](const Type* by, const Type* e) { // `by` is `e` or a base class of it
+        if (by == e) return true;
+        if (!by->decl || !e->decl) return false;
+        for (const Symbol* s = e->decl; s; s = s->base)
+            if (s == by->decl) return true;
+        return false;
+    };
+    std::vector<const Type*> kept;
+    for (size_t i = 0; i < errors.size(); ++i) {
+        const Type* e = errors[i];
+        if (e->kind == TypeKind::Error) return e;
+        bool covered = false;
+        for (size_t j = 0; j < errors.size() && !covered; ++j)
+            covered = j != i && covers(errors[j], e) && (errors[j] != e || j < i);
+        if (!covered) kept.push_back(e);
+    }
+    std::sort(kept.begin(), kept.end(), [](const Type* a, const Type* b) { return a->str() < b->str(); });
+    if (kept.empty()) return wrap(TypeKind::Thread, elem);
+    auto key = std::make_pair(elem, kept);
+    if (auto it = threads_.find(key); it != threads_.end()) return it->second;
+    Type* t = create(TypeKind::Thread);
+    t->elem = elem;
+    t->elems = kept;
+    return threads_[key] = t;
+}
+
+const Type* TypeContext::inferredThread(const Type* elem) {
+    Type* t = create(TypeKind::Thread);
+    t->elem = elem;
+    t->inferred = true;
+    return t;
 }
 
 const Type* TypeContext::optional(const Type* elem) {

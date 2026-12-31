@@ -5,9 +5,10 @@
 // registers the site and, once per program, an exit handler that prints the table to stderr:
 // at the end of `main`, and after a panic too, since panics leave through exit().
 //
-// One thread for now: the per-thread accumulators merged at exit come with threads (§22).
+// Any thread can record: a lock keeps the totals whole (timing a block costs far more).
 #include "alder_rt.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 
 static AlderPerfSite* sites; // in order of first use
 static int registered_report;
+static pthread_mutex_t perf_mu = PTHREAD_MUTEX_INITIALIZER;
 
 uint64_t alder_perf_now(void) {
 #ifdef __APPLE__
@@ -28,6 +30,7 @@ uint64_t alder_perf_now(void) {
 
 void alder_perf_record(AlderPerfSite* site, uint64_t start) {
     uint64_t elapsed = alder_perf_now() - start;
+    pthread_mutex_lock(&perf_mu);
     if (site->calls == 0) {
         site->min_ns = elapsed;
         if (!site->registered) {
@@ -45,6 +48,7 @@ void alder_perf_record(AlderPerfSite* site, uint64_t start) {
     site->total_ns += elapsed;
     if (elapsed < site->min_ns) site->min_ns = elapsed;
     if (elapsed > site->max_ns) site->max_ns = elapsed;
+    pthread_mutex_unlock(&perf_mu);
 }
 
 /// A duration with a unit chosen to keep 3–4 significant digits: "812.4 ms", "6.77 ms".
