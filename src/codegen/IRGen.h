@@ -20,8 +20,10 @@
 namespace alder {
 
 struct IRGenOptions {
-    bool rcStats = false; // --rc-stats: report allocations and frees at exit
-    bool perftime = true; // false with --no-perftime: `@perftime` and `with perftime(...)` cost nothing
+    bool rcStats = false;       // --rc-stats: report allocations and frees at exit
+    bool perftime = true;       // false with --no-perftime: `with perftime(...)` costs nothing
+    bool checkOverflow = false; // -O0: integer overflow panics (optimised builds wrap)
+    bool checkPointers = false; // -O0: every pointer use is checked against the live allocations
 };
 
 /// Generates LLVM IR from a type-checked module (§6 onward).
@@ -104,11 +106,20 @@ private:
 
     /// The counted variables of one block, released when the block is left (each entry's
     /// `value` is the variable's slot), and the timers that stop there.
+    /// Something a scope does when it's left: a deferred statement, or freeing a `with` buffer.
+    struct ScopeExit {
+        Stmt* deferred;
+        llvm::Value* buffer; // the slot holding it
+        SourceSpan at;
+    };
+
     struct Scope {
+        std::vector<ScopeExit> exits; // run first, last registered first
         std::vector<Counted> slots;
         std::vector<Timer> timers;
         BlockStmt* finally = nullptr; // a `try` statement's: run whenever the scope is left
         LoopTargets* loop = nullptr;  // the loop around that `try` (for `break` in `finally`)
+        bool region = false;          // a `region:`: its arena is freed when the scope is left
     };
 
     /// Where an error raised inside a `try:` block (or a `try?` operand) goes: its error is
@@ -188,6 +199,8 @@ private:
         StrEq,
         StrCmp,
         StrIndex,
+        StrOrd,
+        StrChr,
         StrSubstr,
         Input,
         ListNew,
@@ -195,7 +208,7 @@ private:
         ListCopyRange,
         ListConcat,
         ListExtend,
-        ListRemove,
+        ListTruncate,
         BufInit,
         BufLit,
         BufI64,
@@ -226,6 +239,14 @@ private:
         MapValues,
         MapItems,
         GcCollect,
+        RegionEnter,
+        RegionExit,
+        RegionRescue,
+        RawAlloc,
+        RawFree,
+        RawAllocChecked,
+        RawFreeChecked,
+        RawCheck,
         SetUnion,
         SetIntersection,
         SetDifference,
@@ -375,10 +396,8 @@ private:
     void emitAssert(AssertStmt* stmt);
     /// `with perftime("label"):` (the only `with` supported so far).
     void emitWith(WithStmt* stmt);
-    /// The static `AlderPerfSite` for a timed function or label (one per name).
+    /// The static `AlderPerfSite` for a timed label (one per name).
     llvm::Constant* perfSite(const std::string& name);
-    /// For a `@perftime` function: `alder.f` becomes a wrapper that times a call to `body`.
-    void emitTimingWrapper(llvm::Function* wrapper, llvm::Function* body, const std::string& name);
     /// Run `body` once per element of a sequence, with the loop's break/continue targets set
     /// and a scope of its own. The element passed to `body` has a count of its own.
     void emitSequenceLoop(llvm::Value* seqValue, const Type* seqType, SourceSpan at,
@@ -399,10 +418,27 @@ private:
     llvm::Constant* emitConstant(const ConstValue& value, const Type* type);
     llvm::Value* emitUnary(UnaryExpr* un);
     llvm::Value* emitBinary(BinaryExpr* bin);
-    llvm::Value* emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
+    llvm::Value* emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at,
+                                const Type* rhsType = nullptr);
+    // ---- raw memory (§18, IRGenUnsafe.cpp) ----
+    void declareExtern(FuncDecl* fn, const Signature& sig);
+    /// A top-level name as the IR spells it: `geometry.Point` for one from an imported module.
+    static std::string irName(const Symbol* sym) {
+        return sym->module.empty() ? sym->name : sym->module + "." + sym->name;
+    }
+    llvm::Value* emitAlloc(CallExpr* call);
+    void emitRawFree(llvm::Value* p, SourceSpan at);
+    /// `p + n`, `p - n`, `q - p`.
+    llvm::Value* emitPtrArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type,
+                                   const Type* rhsType);
+    /// `&p[i]`, checked against the live allocations in a debug build.
+    llvm::Value* ptrElement(llvm::Value* p, const Type* ptrType, llvm::Value* index, SourceSpan at);
+    /// Run a scope's exits: its deferred statements and `with` buffers, in reverse.
+    void emitScopeExits(size_t index);
     llvm::Value* emitLogical(BinaryExpr* bin);
     llvm::Value* emitCompare(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     llvm::Value* emitCompareChain(CompareChainExpr* chain);
+    llvm::Value* emitConditional(ConditionalExpr* c);
     llvm::Value* emitDivide(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     /// `%` as in C: the result has the dividend's sign.
     llvm::Value* emitRemainder(llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
@@ -489,7 +525,7 @@ private:
     Sequence sequence(llvm::Value* seqValue, const Type* seqType, llvm::Value* loc);
     llvm::Value* emitLen(llvm::Value* value, const Type* type);
     void emitAppend(llvm::Value* list, llvm::Value* element, const Type* listType);
-    llvm::Value* emitPop(CallExpr* call);
+    void emitListSetLen(llvm::Value* list, llvm::Value* n, const Type* listType);
     void emitExtend(llvm::Value* list, llvm::Value* source, const Type* sourceType, SourceSpan at);
     llvm::Value* emitConcat(llvm::Value* lhs, llvm::Value* rhs, const Type* type);
     llvm::Value* listToView(llvm::Value* list);
@@ -586,6 +622,8 @@ private:
     void checkOrPanic(llvm::Value* failed, const std::function<void()>& panic, const std::string& name);
     /// Call the runtime's panic with a message and this source location; ends the block.
     void emitPanic(const std::string& message, SourceSpan at);
+    /// `lhs op rhs` on integers: wraps, or with checkOverflow panics if the result doesn't fit.
+    llvm::Value* emitIntOp(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at);
     /// A constant `AlderLoc` for this source location in the current function.
     llvm::Constant* location(SourceSpan at);
     llvm::Constant* cString(const std::string& text);

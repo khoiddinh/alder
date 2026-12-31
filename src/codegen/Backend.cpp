@@ -155,6 +155,17 @@ Status Backend::emit(llvm::Module& module) const {
     if (llvm::verifyModule(module, &report))
         return std::unexpected("internal compiler error: generated invalid IR\n" + problems);
 
+    // The standard library's functions that nothing calls (most of them, in a small program)
+    // aren't compiled, even at -O0.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (llvm::Function& f : llvm::make_early_inc_range(module))
+            if (f.hasFnAttribute(kLibraryAttr) && f.use_empty()) {
+                f.eraseFromParent();
+                changed = true;
+            }
+    }
+    for (llvm::Function& f : module) f.removeFnAttr(kLibraryAttr);
     optimize(module);
     const std::string& path = options_.outputPath;
     switch (options_.kind) {

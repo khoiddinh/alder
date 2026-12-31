@@ -1,0 +1,23 @@
+# Sized numbers don't mix without a conversion; literals (and arithmetic on literals alone)
+# take the size they're used at, and must fit it.
+#
+# RUN: not %alderc --dump-types %s 2>&1 | %FileCheck %s
+
+fn main() -> void:
+    a: int{8} = 1
+    b: int{16} = 2
+    c = a + b
+    u: uint{32} = 3
+    d = u < -1
+    f: float{32} = 1.0
+    h: float = f
+    k: uint{64} = 1 << 63
+    m: int{8} = 100 + 100
+    print(c, d, h, k, m)
+
+# CHECK: 14:5 k: uint{64}
+# CHECK: sized.adr:9:9: error: `+` can't be used on `int{8}` and `int{16}`
+# CHECK: help: there are no implicit number conversions; convert one side, like `int{8}(...)`
+# CHECK: sized.adr:11:13: error: -1 doesn't fit in `uint{32}`
+# CHECK: sized.adr:13:16: error: the value of `h` should be `float`, but it's `float{32}`
+# CHECK: sized.adr:15:17: error: this is 200, which doesn't fit in `int{8}`

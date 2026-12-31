@@ -1,0 +1,71 @@
+# Mistakes with imports: a module that isn't there (with where it looked), a module used as a
+# value, an import below other code, `import *`; and, once the files parse, a private name,
+# a missing name, a clash with an imported name, and a variable hiding a module's name; a
+# builtin that lives in a standard library module, used without importing it.
+#
+# RUN: split-file %s %t
+# RUN: not %alderc %t/parse.adr -o %t/out 2>&1 | %FileCheck %s --check-prefix=PARSE
+# RUN: not %alderc %t/star.adr -o %t/out 2>&1 | %FileCheck %s --check-prefix=STAR
+# RUN: not %alderc %t/names.adr -o %t/out 2>&1 | %FileCheck %s --check-prefix=NAMES
+# RUN: not %alderc %t/homed.adr -o %t/out 2>&1 | %FileCheck %s --check-prefix=HOMED
+
+#--- parse.adr
+import geometry
+import nowhere.at_all
+
+fn main() -> void:
+    geometry = 3
+    x = geometry
+import counter
+# PARSE: parse.adr:2:8: error: there's no module `nowhere.at_all`
+# PARSE: note: looked for {{.*}}nowhere/at_all.adr
+# PARSE: parse.adr:5:5: error: `geometry` is a module, not a value; use one of its names, like `geometry.name`
+# PARSE: parse.adr:6:9: error: `geometry` is a module, not a value
+# PARSE: parse.adr:7:1: error: imports go at the top of the file, before anything else
+
+#--- star.adr
+from geometry import *
+# STAR: star.adr:1:22: error: `from ... import *` isn't supported; list the names you use
+
+#--- names.adr
+import geometry
+from geometry import _secret, Missing, distance
+from counter import bump as distance
+
+fn main() -> void:
+    print(geometry._secret())
+    print(geometry.nope)
+    p: geometry.Pointt = geometry.Point(1, 2)
+    for geometry in range(3):
+        pass
+# NAMES: names.adr:2:22: error: `_secret` is private to `geometry`
+# NAMES: geometry.adr:5:4: note: it's declared here; names starting with `_` can't be imported
+# NAMES: names.adr:2:31: error: `geometry` has no `Missing`
+# NAMES: names.adr:3:29: error: `distance` is already declared
+# NAMES: names.adr:6:11: error: `_secret` is private to `geometry`
+# NAMES: names.adr:7:11: error: `geometry` has no `nope`
+# NAMES: names.adr:8:8: error: `geometry` has no `Pointt`
+# NAMES: names.adr:9:9: error: `geometry` is already the name of an imported module
+# NAMES: help: pick another name, or import the module under another: `import geometry as other`
+
+#--- homed.adr
+fn main() -> void:
+    print(sqrt(2.0), gc_collect())
+# HOMED: homed.adr:2:11: error: `sqrt` is in the `math` module
+# HOMED: help: add `from math import sqrt` at the top of the file (or `import math` and write `math.sqrt`)
+# HOMED: homed.adr:2:22: error: `gc_collect` is in the `gc` module
+
+#--- geometry.adr
+struct Point:
+    x: int
+    y: int
+
+fn _secret() -> int:
+    return 1
+
+fn distance(a: Point, b: Point) -> int:
+    return a.x - b.x
+
+#--- counter.adr
+fn bump() -> int:
+    return 1

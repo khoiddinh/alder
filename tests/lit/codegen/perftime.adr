@@ -1,12 +1,12 @@
-# `@perftime` makes the function a wrapper that reads the clock around a call to its body;
-# `with perftime(...)` reads it around the block. `--no-perftime` leaves no trace.
+# `with perftime(...)` reads the clock around the block. `--no-perftime` leaves no trace.
 #
 # AddressSanitizer changes the IR text this checks:
 # UNSUPPORTED: asan
 # RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
 # RUN: %alderc --emit-llvm --no-perftime %s -o - | %FileCheck %s --check-prefix=OFF
 
-@perftime
+from perf import perftime
+
 fn square(x: int) -> int:
     return x * x
 
@@ -14,17 +14,10 @@ fn main() -> void:
     with perftime("block"):
         print(square(3))
 
-# CHECK:      @alder.perftime.square = private global { ptr, i64, i64, i64, i64, ptr, i64 } { ptr @{{.*}}, i64 0,
-# CHECK:      define internal i64 @alder.square(i64 %x) {
-# CHECK-NEXT: entry:
-# CHECK-NEXT:   %start = call i64 @alder_perf_now()
-# CHECK-NEXT:   %0 = call i64 @alder.square.body(i64 %x)
-# CHECK-NEXT:   call void @alder_perf_record(ptr @alder.perftime.square, i64 %start)
-# CHECK-NEXT:   ret i64 %0
+# CHECK:      @alder.perftime.block = private global { ptr, i64, i64, i64, i64, ptr, i64 } { ptr @{{.*}}, i64 0,
 # CHECK:      define internal void @alder.main()
 # CHECK:        call i64 @alder_perf_now()
 # CHECK:        call i64 @alder.square(i64 3)
 # CHECK:        call void @alder_perf_record(ptr @alder.perftime.block,
-# CHECK:      define internal i64 @alder.square.body(i64 %x)
 
-# OFF-NOT: {{alder_perf|alder.perftime|square.body}}
+# OFF-NOT: {{alder_perf|alder.perftime}}

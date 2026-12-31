@@ -1,4 +1,5 @@
-# Operator precedence and associativity.
+# Operator precedence and associativity. A conditional `a if c else b` binds looser than
+# every operator (as in Python), and chains to the right.
 #
 # RUN: %alderc --dump-ast --stop-after=parse %s | %FileCheck %s
 
@@ -19,6 +20,11 @@ fn main() -> void:
     a = -x{1:}[0]
     a = 0 <= i < n
     a = a < b == c and d
+    a = x + 1 if a or b else y * 2
+    a = p if x else q if y else r
+    a = not a if b else c
+    a = f(x if c else y)
+    a = try f() if c else g()
 
 # CHECK:      assign a = (+ 1 (* 2 3))
 # CHECK-NEXT: assign a = (* (+ 1 2) 3)
@@ -36,3 +42,8 @@ fn main() -> void:
 # CHECK-NEXT: assign a = (neg (index (view x 1 _) 0))
 # CHECK-NEXT: assign a = (compare 0 <= i < n)
 # CHECK-NEXT: assign a = (and (compare a < b == c) d)
+# CHECK-NEXT: assign a = (if (or a b) (+ x 1) (* y 2))
+# CHECK-NEXT: assign a = (if x p (if y q r))
+# CHECK-NEXT: assign a = (if b (not a) c)
+# CHECK-NEXT: assign a = (call f (if c x y))
+# CHECK-NEXT: assign a = (try (if c (call f) (call g)))

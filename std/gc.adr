@@ -1,0 +1,4 @@
+# The cycle collector (see "Cycles and the cycle collector" in Alder.md). It runs by itself;
+# `gc_collect()` runs it now and returns how many objects it freed.
+#
+# `gc_collect` is built into the compiler.

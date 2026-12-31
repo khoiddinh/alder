@@ -63,6 +63,7 @@ std::optional<InfixInfo> infixInfo(TokenKind kind) {
 Parser::Parser(std::vector<Token> tokens, ASTContext& ctx, DiagnosticEngine& diags)
     : tokens_(std::move(tokens)), ctx_(ctx), diags_(diags) {
     if (tokens_.empty() || !tokens_.back().is(TokenKind::Eof)) tokens_.push_back(Token{});
+    qualifiers_.insert("builtins"); // every file can say `builtins.print` (Resolver::lookupQualified)
 }
 
 // ============================================================================
@@ -163,6 +164,16 @@ ModuleNode* Parser::parseModule() {
             continue;
         }
         try {
+            if (check(TokenKind::KwImport) || check(TokenKind::KwFrom)) {
+                SourceSpan at = cur().span;
+                ImportDecl* imp = parseImport();
+                if (pastImports_)
+                    diags_.error(at, "imports go at the top of the file, before anything else")
+                        .help("move it up, with the other imports");
+                module->items.push_back(imp);
+                continue;
+            }
+            pastImports_ = true;
             if (Node* item = parseTopLevelItem()) module->items.push_back(item);
         } catch (ParseAbort&) {
             synchronize();
@@ -183,21 +194,85 @@ Expr* Parser::parseStandaloneExpr() {
     }
 }
 
-Node* Parser::parseTopLevelItem() {
-    std::vector<Attribute> attrs;
-    if (check(TokenKind::At)) {
-        attrs = parseAttributes();
-        bool beforeFn = check(TokenKind::KwFn) || check(TokenKind::KwExtern) ||
-                        (check(TokenKind::KwUnsafe) && peekAhead(1).is(TokenKind::KwFn));
-        if (!beforeFn) fail("attributes like `@" + attrs.front().name + "` must come right before a `fn`");
+ImportDecl* Parser::parseImport() {
+    SourceSpan start = cur().span;
+    bool isFrom = advance().is(TokenKind::KwFrom);
+    auto* imp = ctx_.make<ImportDecl>(start, isFrom);
+    SourceSpan pathStart = cur().span;
+    do imp->path.push_back(std::string(expect(TokenKind::Identifier, "a module name").text));
+    while (accept(TokenKind::Dot));
+    imp->pathSpan = spanFrom(pathStart);
+    if (isFrom) {
+        expect(TokenKind::KwImport, "`import` after the module name");
+        if (check(TokenKind::Star)) fail("`from ... import *` isn't supported; list the names you use");
+        bool paren = accept(TokenKind::LParen);
+        do {
+            if (paren) accept(TokenKind::Newline);
+            if (paren && check(TokenKind::RParen)) break;
+            ImportedName n;
+            const Token& name = expect(TokenKind::Identifier, "a name to import");
+            n.name = std::string(name.text);
+            n.span = name.span;
+            if (accept(TokenKind::KwAs)) {
+                const Token& alias = expect(TokenKind::Identifier, "a name after `as`");
+                n.alias = std::string(alias.text);
+                n.aliasSpan = alias.span;
+            }
+            imp->names.push_back(std::move(n));
+        } while (accept(TokenKind::Comma));
+        if (paren) {
+            accept(TokenKind::Newline);
+            expect(TokenKind::RParen, "')' to close the list of names");
+        }
+    } else {
+        if (accept(TokenKind::KwAs)) {
+            const Token& alias = expect(TokenKind::Identifier, "a name after `as`");
+            imp->alias = std::string(alias.text);
+            imp->aliasSpan = alias.span;
+        }
+        if (check(TokenKind::Comma)) fail("import one module per line");
+        qualifiers_.insert(imp->qualifier());
     }
+    if (!check(TokenKind::Newline) && !check(TokenKind::Eof))
+        fail("expected the end of the line after the import, found " + describeCurrent());
+    accept(TokenKind::Newline);
+    imp->span = spanFrom(start);
+    return imp;
+}
 
+size_t Parser::qualifierLength(std::string& qualifier) const {
+    if (qualifiers_.empty() || !check(TokenKind::Identifier)) return 0;
+    std::string path(cur().text);
+    size_t best = 0;
+    for (size_t n = 1;; ++n) { // `n` identifiers so far, the last at offset 2(n-1)
+        if (qualifiers_.count(path)) {
+            best = n;
+            qualifier = path;
+        }
+        const Token& dot = peekAhead(2 * n - 1);
+        const Token& next = peekAhead(2 * n);
+        if (!dot.is(TokenKind::Dot) || !next.is(TokenKind::Identifier)) break;
+        path += "." + std::string(next.text);
+    }
+    return best;
+}
+
+const Token& Parser::takeQualified(size_t length, const std::string& qualifier, SourceSpan start) {
+    for (size_t i = 0; i < 2 * length - 1; ++i) advance();
+    if (!check(TokenKind::Dot) || !peekAhead(1).is(TokenKind::Identifier))
+        failAt(spanFrom(start),
+               "`" + qualifier + "` is a module, not a value; use one of its names, like `" + qualifier + ".name`");
+    advance();
+    return advance();
+}
+
+Node* Parser::parseTopLevelItem() {
     switch (cur().kind) {
-    case TokenKind::KwFn: return parseFunc(std::move(attrs), false, BodyRule::Required);
+    case TokenKind::KwFn: return parseFunc(false, BodyRule::Required);
     case TokenKind::KwUnsafe:
         if (peekAhead(1).is(TokenKind::KwFn)) {
             SourceSpan start = advance().span;
-            FuncDecl* f = parseFunc(std::move(attrs), false, BodyRule::Required);
+            FuncDecl* f = parseFunc(false, BodyRule::Required);
             f->isUnsafe = true;
             f->span = spanFrom(start);
             return f;
@@ -206,7 +281,7 @@ Node* Parser::parseTopLevelItem() {
     case TokenKind::KwExtern: {
         SourceSpan start = advance().span;
         if (!check(TokenKind::KwFn)) fail("expected `fn` after `extern`, found " + describeCurrent());
-        FuncDecl* f = parseFunc(std::move(attrs), false, BodyRule::Extern);
+        FuncDecl* f = parseFunc(false, BodyRule::Extern);
         f->isExtern = true;
         f->span = spanFrom(start);
         return f;
@@ -234,37 +309,31 @@ Node* Parser::parseTopLevelItem() {
     return nullptr;
 }
 
-std::vector<Attribute> Parser::parseAttributes() {
-    std::vector<Attribute> attrs;
-    while (check(TokenKind::At)) {
-        SourceSpan start = advance().span;
-        const Token& name = expect(TokenKind::Identifier, "an attribute name after '@'");
-        attrs.push_back({std::string(name.text), spanFrom(start)});
-        accept(TokenKind::Newline);
-    }
-    return attrs;
-}
-
-FuncDecl* Parser::parseFunc(std::vector<Attribute> attrs, bool isStatic, BodyRule rule) {
+FuncDecl* Parser::parseFunc(bool isStatic, BodyRule rule) {
     SourceSpan start = expect(TokenKind::KwFn, "`fn`").span;
     const Token& nameTok = expect(TokenKind::Identifier, "a function name after `fn`");
     auto* fn = ctx_.make<FuncDecl>(start, std::string(nameTok.text), nameTok.span);
-    fn->attributes = std::move(attrs);
     fn->isStatic = isStatic;
 
     if (check(TokenKind::LBracket)) fn->typeParams = parseTypeParams();
 
     expect(TokenKind::LParen, "'(' to start the parameter list");
+    const Param* firstDefault = nullptr;
     while (!check(TokenKind::RParen)) {
         fn->params.push_back(parseParam());
+        const Param& p = fn->params.back();
+        if (p.defaultValue && !firstDefault) firstDefault = &fn->params.back();
+        if (p.defaultValue && p.mode == ParamMode::Ref)
+            report(p.defaultValue->span, "a `ref` parameter can't have a default: there'd be no variable to change");
+        else if (firstDefault && !p.defaultValue && !p.isSelf)
+            report(p.span, "parameter `" + p.name + "` needs a default, because one before it has one");
         if (!accept(TokenKind::Comma)) break;
     }
     expect(TokenKind::RParen, "')' to close the parameter list");
 
-    if (!accept(TokenKind::Arrow))
-        fail("expected '->' and a return type, found " + describeCurrent() +
-             " (write `-> void` if the function returns nothing)");
-    fn->returnType = parseType();
+    // `-> T` only when the function returns a value; without it, it returns nothing (`-> void`
+    // may still be written).
+    if (accept(TokenKind::Arrow)) fn->returnType = parseType();
 
     if (accept(TokenKind::KwRaises)) fn->raises = parseTypeList();
 
@@ -323,6 +392,7 @@ Param Parser::parseParam() {
             failAt(modeStart, std::string("write the modifier before the name, like `") + paramModeSpelling(late) +
                                   " " + p.name + ": Type`");
         p.type = parseType();
+        if (accept(TokenKind::Assign)) p.defaultValue = parseExpr();
     }
     p.span = spanFrom(start);
     return p;
@@ -390,20 +460,17 @@ void Parser::parseClassMember(ClassDecl* cls) {
         return;
     }
 
-    std::vector<Attribute> attrs;
-    if (check(TokenKind::At)) attrs = parseAttributes();
     SourceSpan start = cur().span;
     bool isStatic = accept(TokenKind::KwStatic);
 
     if (check(TokenKind::KwFn) || (check(TokenKind::KwUnsafe) && peekAhead(1).is(TokenKind::KwFn))) {
         bool isUnsafe = accept(TokenKind::KwUnsafe);
-        FuncDecl* fn = parseFunc(std::move(attrs), isStatic, BodyRule::Required);
+        FuncDecl* fn = parseFunc(isStatic, BodyRule::Required);
         fn->isUnsafe = isUnsafe;
         fn->span = spanFrom(start);
         cls->methods.push_back(fn);
         return;
     }
-    if (!attrs.empty()) fail("attributes like `@" + attrs.front().name + "` must come right before a `fn`");
 
     if (check(TokenKind::Identifier)) {
         const Token& nameTok = advance();
@@ -444,7 +511,7 @@ InterfaceDecl* Parser::parseInterface() {
                 if (!check(TokenKind::KwFn))
                     fail("interfaces contain only method signatures (`fn name(self) -> Type`), found " +
                          describeCurrent());
-                FuncDecl* fn = parseFunc({}, false, BodyRule::InterfaceMethod);
+                FuncDecl* fn = parseFunc(false, BodyRule::InterfaceMethod);
                 iface->methods.push_back(fn);
             } catch (ParseAbort&) {
                 synchronize();
@@ -525,8 +592,7 @@ Stmt* Parser::parseStatement() {
         }
         fail("functions can only be declared at the top level of a file");
     case TokenKind::KwFn:
-    case TokenKind::KwExtern:
-    case TokenKind::At: fail("functions can only be declared at the top level of a file");
+    case TokenKind::KwExtern: fail("functions can only be declared at the top level of a file");
     case TokenKind::KwClass:
     case TokenKind::KwStruct:
     case TokenKind::KwInterface: fail("types can only be declared at the top level of a file");
@@ -858,8 +924,12 @@ TypeExpr* Parser::parseType() {
         while (accept(TokenKind::Question)) type = ctx_.make<OptionalTypeExpr>(spanFrom(start), type);
         return type;
     }
-    const Token& nameTok = expect(TokenKind::Identifier, "a type");
+    std::string qualifier;
+    size_t qualified = qualifierLength(qualifier); // `shapes.Circle`
+    const Token& nameTok =
+        qualified ? takeQualified(qualified, qualifier, start) : expect(TokenKind::Identifier, "a type");
     auto* named = ctx_.make<NamedTypeExpr>(start, std::string(nameTok.text));
+    named->qualifier = qualifier;
     if (check(TokenKind::LBrace) && isModifierWord(peekAhead(1)) && peekAhead(2).is(TokenKind::RBrace)) {
         advance();
         const Token& word = advance();
@@ -907,6 +977,19 @@ Expr* Parser::parseExprOrTuple() {
 }
 
 Expr* Parser::parseExpr(int minPrecedence) {
+    SourceSpan start = cur().span;
+    Expr* e = parseBinary(minPrecedence);
+    // `a if c else b` binds looser than every operator, as in Python: the condition is an
+    // operator expression, and the `else` side may be another conditional (`a if x else b if y else c`).
+    if (minPrecedence != 0 || !check(TokenKind::KwIf)) return e;
+    advance();
+    Expr* cond = parseBinary(0);
+    expect(TokenKind::KwElse, "`else` in the conditional expression `a if condition else b`");
+    Expr* otherwise = parseExpr();
+    return ctx_.make<ConditionalExpr>(spanFrom(start), e, cond, otherwise);
+}
+
+Expr* Parser::parseBinary(int minPrecedence) {
     // `in` and `not in` (two tokens) are comparisons; other operators are one token.
     auto currentInfix = [&]() -> std::optional<InfixInfo> {
         if (check(TokenKind::KwIn)) return InfixInfo{BinaryOp::In, kPrecComparison};
@@ -995,7 +1078,17 @@ Expr* Parser::parsePrimary() {
     case TokenKind::KwTrue: advance(); return ctx_.make<BoolLiteralExpr>(start, true);
     case TokenKind::KwFalse: advance(); return ctx_.make<BoolLiteralExpr>(start, false);
     case TokenKind::KwNone: advance(); return ctx_.make<NoneLiteralExpr>(start);
-    case TokenKind::Identifier: advance(); return ctx_.make<NameExpr>(start, std::string(tok.text));
+    case TokenKind::Identifier: {
+        std::string qualifier;
+        if (size_t length = qualifierLength(qualifier)) { // `geometry.area`
+            const Token& name = takeQualified(length, qualifier, start);
+            auto* e = ctx_.make<NameExpr>(spanFrom(start), std::string(name.text));
+            e->qualifier = qualifier;
+            return e;
+        }
+        advance();
+        return ctx_.make<NameExpr>(start, std::string(tok.text));
+    }
     case TokenKind::LParen: {
         advance();
         Expr* inner = parseExpr();

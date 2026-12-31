@@ -66,7 +66,6 @@ std::vector<TypeParam> Cloner::typeParams(const std::vector<TypeParam>& params) 
 FuncDecl* Cloner::function(FuncDecl* fn, Symbol* sym) {
     auto* copy = ast_.make<FuncDecl>(fn->span, sym ? sym->name : fn->name, fn->nameSpan);
     nodes_[fn] = copy;
-    copy->attributes = fn->attributes;
     copy->isStatic = fn->isStatic;
     copy->isExtern = fn->isExtern;
     copy->isUnsafe = fn->isUnsafe;
@@ -75,6 +74,7 @@ FuncDecl* Cloner::function(FuncDecl* fn, Symbol* sym) {
     for (const Param& p : fn->params) {
         Param q = p;
         q.type = type(p.type);
+        q.defaultValue = p.defaultValue ? expr(p.defaultValue) : nullptr;
         q.symbol = local(p.symbol);
         copy->params.push_back(q);
     }
@@ -232,6 +232,10 @@ Expr* Cloner::expr(Expr* e) {
     case NodeKind::Binary: {
         auto* b = cast<BinaryExpr>(e);
         return ast_.make<BinaryExpr>(b->span, b->op, expr(b->lhs), expr(b->rhs));
+    }
+    case NodeKind::Conditional: {
+        auto* c = cast<ConditionalExpr>(e);
+        return ast_.make<ConditionalExpr>(e->span, expr(c->then), expr(c->cond), expr(c->otherwise));
     }
     case NodeKind::CompareChain: {
         auto* ch = cast<CompareChainExpr>(e);

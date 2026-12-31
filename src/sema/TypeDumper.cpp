@@ -47,6 +47,7 @@ std::string TypeDumper::dump(const ModuleNode* module) {
     out_.clear();
     for (const Node* item : module->items) {
         if (auto* fn = dyn_cast<FuncDecl>(item)) {
+            if (fn->builtinMethod) continue; // the standard library's (and their copies)
             function(fn, "");
         } else if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->builtin) {
             continue; // the prelude's

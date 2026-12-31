@@ -1,0 +1,63 @@
+# Conditional expressions, as in Python: `a if cond else b` evaluates only the side it
+# picks. A literal side takes the other side's type (`1 if c else 2.5` is a float), `none`
+# makes it optional, a class and its base give the base. Each side's temporaries are released
+# on its own path, and a variable's last use in a side is handed over (`--rc-stats`). They
+# chain to the right, and work in constants.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+# RUN: %alderc -O2 %s -o %t2 && %t2 | %FileCheck %s --check-prefix=OUT
+
+class Animal:
+    name: string = "animal"
+    fn speak(self) -> string:
+        return self.name
+
+class Dog(Animal):
+    fn speak(self) -> string:
+        return "woof"
+
+const LIMIT = 10 if true else 20
+const GRADE = "big" if LIMIT > 5 else "small"
+
+fn label(n: int) -> string:
+    return "neg" if n < 0 else "zero" if n == 0 else "pos"
+
+fn pick(xs: list[string], i: int) -> string?:
+    return xs[i] if i < len(xs) else none
+
+fn counted(calls: list[int], v: int) -> int:
+    calls.append(v)
+    return v
+
+fn main():
+    for n in [-2, 0, 3]:
+        print(label(n))
+    x = 1 if len("ab") > 1 else 2.5
+    words = ["a", "b"]
+    print(x, pick(words, 1), pick(words, 5))
+    pets: list[Animal] = []
+    for i in range(3):
+        pets.append(Dog() if i % 2 == 0 else Animal())
+    print(pets[0].speak(), pets[1].speak(), pets[2].speak())
+    calls: list[int] = []
+    y = counted(calls, 1) if x > 0.0 else counted(calls, 2)
+    print(y, calls)
+    s = str(5) + "!" if x > 100.0 else "lit"
+    built = str(7) + "?"
+    t = built if len(s) > 0 else str(9)
+    print(s, t, LIMIT, GRADE)
+    ys = [1, 2] if x > 0.0 else []
+    ys.append(3)
+    print(ys, len(words[0] + "z" if x > 0.0 else "q"), (1 if x > 0.0 else 2) + 10)
+
+# CHECK:      neg
+# CHECK-NEXT: zero
+# CHECK-NEXT: pos
+# CHECK-NEXT: 1.0 b none
+# CHECK-NEXT: woof animal woof
+# CHECK-NEXT: 1 [1]
+# CHECK-NEXT: lit 7? 10 big
+# CHECK-NEXT: [1, 2, 3] 2 11
+# CHECK-NEXT: rc-stats: {{[0-9]+}} allocated, [[N:[0-9]+]] freed, 0 live
+# OUT:      neg
+# OUT:      [1, 2, 3] 2 11

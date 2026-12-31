@@ -1,0 +1,148 @@
+# Modules: `import m` (names used as `m.name`), `import a.b as c`, `from m import x, y as z`;
+# a file is looked up next to the importing file, then in the program's folder (so
+# `shapes/circle.adr` can import `geometry`), then in the standard library. The same name
+# (`Point`) in two modules is two different things; a subclass, an interface and a static
+# method work across modules; a global of an imported module is initialised before the main
+# file's code runs; `_names` stay private (but the module's own functions use them); an
+# import cycle (`geometry` and `counter`) is fine. `builtins.print` reaches the builtin that a
+# file's own `print` hides.
+#
+# RUN: split-file %s %t
+# RUN: %alderc %t/main.adr -o %t/main && %t/main | %FileCheck %s
+# RUN: %alderc %t/stdlib.adr -o %t/stdlib && %t/stdlib | %FileCheck %s --check-prefix=STD
+# RUN: %alderc %t/builtins.adr -o %t/builtins && %t/builtins | %FileCheck %s --check-prefix=BUILTINS
+# The standard library is built into alderc: with `--std-dir` pointing at an empty folder,
+# `import math` still works; a `math.adr` in the `--std-dir` replaces the built-in one.
+# RUN: mkdir -p %t/empty && %alderc --std-dir=%t/empty %t/stdlib.adr -o %t/embedded && %t/embedded | %FileCheck %s --check-prefix=STD
+# RUN: %alderc --std-dir=%t/mystd %t/mine.adr -o %t/mine && %t/mine | %FileCheck %s --check-prefix=MINE
+
+#--- main.adr
+import geometry
+import shapes.circle as c
+from geometry import Point, distance as dist
+from counter import bump, Counter
+
+class Point3:
+    x: int = 0
+
+fn main() -> void:
+    p = Point(3, 4)
+    q = geometry.Point(0, 0)
+    print(dist(p, q), geometry.ORIGIN, geometry.scale(p, 2))
+    k = c.Circle(2.0)
+    print(k.area(), k, c.describe(k))
+    shapes: list[geometry.Shape] = [k, c.Square(3.0)]
+    for s in shapes:
+        print(s.area())
+    print(bump(), bump(), Counter.total())
+    print(c.Point(1.5), Point3().x)
+# CHECK:      5.0 Point(x=0, y=0) Point(x=6, y=8)
+# CHECK-NEXT: 12.0 Circle(2.0) a circle of area 12.0
+# CHECK-NEXT: 12.0
+# CHECK-NEXT: 9.0
+# CHECK-NEXT: 1 2 2
+# CHECK-NEXT: Point(r=1.5) 0
+
+#--- geometry.adr
+from math import sqrt
+from counter import bump
+
+struct Point:
+    x: int
+    y: int
+
+interface Shape:
+    fn area(self) -> float
+
+ORIGIN = Point(0, 0)
+
+fn distance(a: Point, b: Point) -> float:
+    dx = float(a.x - b.x)
+    dy = float(a.y - b.y)
+    return sqrt(dx * dx + dy * dy)
+
+fn scale(p: Point, k: int) -> Point:
+    return Point(p.x * k, p.y * k)
+
+fn _secret() -> int:
+    return bump()
+
+#--- shapes/circle.adr
+import geometry
+
+struct Point:
+    r: float
+
+class Circle{geometry.Shape}:
+    r: float = 0.0
+    fn __init__(self, r: float) -> void:
+        self.r = r
+    fn area(self) -> float:
+        return 3.0 * self.r * self.r
+    fn __str__(self) -> string:
+        return "Circle(" + str(self.r) + ")"
+
+class Square{geometry.Shape}:
+    side: float = 0.0
+    fn __init__(self, side: float) -> void:
+        self.side = side
+    fn area(self) -> float:
+        return self.side * self.side
+
+fn describe(k: Circle) -> string:
+    return "a circle of area " + str(k.area())
+
+#--- counter.adr
+import geometry
+
+_count = 0
+
+fn bump() -> int:
+    _count += 1
+    return _count
+
+class Counter:
+    static fn total() -> int:
+        return _count
+
+#--- stdlib.adr
+import math
+from math import gcd, PI
+
+fn main() -> void:
+    print(gcd(12, 18), math.lcm(4, 6), math.lcm(-4, 6), gcd(0, 0), math.clamp(15, 0, 10))
+    print(PI, math.TAU, math.radians(180.0) == PI)
+# STD:      6 12 12 0 10
+# STD-NEXT: 3.141592653589793 6.283185307179586 true
+
+#--- builtins.adr
+fn print(message: string) -> void:
+    builtins.print("[log] " + message)
+
+fn len(xs: list[int]) -> int:
+    return builtins.len(xs) * 100
+
+class MyError(builtins.Error):
+    pass
+
+fn main() -> void:
+    print("hello")
+    print(str(len([1, 2, 3])))
+    e = MyError("boom")
+    print(str(e))
+    builtins.print(builtins.abs(-4))
+# BUILTINS:      [log] hello
+# BUILTINS-NEXT: [log] 300
+# BUILTINS-NEXT: [log] boom
+# BUILTINS-NEXT: 4
+
+#--- mine.adr
+import math
+
+fn main() -> void:
+    print(math.answer(), math.sqrt(4.0))
+# MINE: 42 2.0
+
+#--- mystd/math.adr
+fn answer() -> int:
+    return 42

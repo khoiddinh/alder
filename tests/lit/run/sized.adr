@@ -1,0 +1,55 @@
+# Sized numbers at run time: the full `uint{64}` range, unsigned division, remainder, shift
+# and comparison; signed division and shift rounding; `float{32}` precision; conversions
+# between sizes (which wrap) and between ints and floats (which truncate); sized fields in
+# structs and classes, in lists and optionals; literal arithmetic taking the expected type.
+#
+# RUN: %alderc %s -o %t
+# RUN: %t | %FileCheck %s
+
+struct Pixel:
+    r: uint{8}
+    g: uint{8}
+    b: uint{8}
+
+class Acc:
+    total: int{32} = 0
+
+fn main() -> void:
+    a: int{8} = 100
+    b: uint{8} = 200
+    c: uint{64} = 18446744073709551615
+    d: float{32} = 0.1
+    e: int{16} = -300
+    print(a, b, c, d, e)
+    print(int{16}(a) * 3, uint{8}(e), int(b) + 1, float(d), float{32}(1.0) / 3.0)
+    x: uint{32} = 7
+    y: uint{32} = 2
+    print(x / y, x % y, x > y, x >> 1, c / 3, c > 1)
+    n: int{32} = -7
+    print(n / 2, n % 2, n >> 1)
+    p = Pixel(255, 128, 0)
+    print(p, p.r + 0)
+    ps: list[uint{8}] = [1, 2, 250]
+    print(ps, ps[2])
+    o: int{16}? = 5
+    print(o)
+    acc = Acc()
+    acc.total += 5
+    print(acc.total)
+    m: uint{64} = 1 << 63
+    hour: int{32} = 60 * 60
+    print(m, hour)
+    big = 300
+    f = 3.9
+    print(uint{8}(big), int{8}(big), int{32}(f), int{8}(-f))
+
+# CHECK: 100 200 18446744073709551615 0.1 -300
+# CHECK-NEXT: 300 212 201 0.10000000149011612 0.33333334
+# CHECK-NEXT: 3 1 true 3 6148914691236517205 true
+# CHECK-NEXT: -3 -1 -4
+# CHECK-NEXT: Pixel(r=255, g=128, b=0) 255
+# CHECK-NEXT: [1, 2, 250] 250
+# CHECK-NEXT: 5
+# CHECK-NEXT: 5
+# CHECK-NEXT: 9223372036854775808 3600
+# CHECK-NEXT: 44 44 3 -3

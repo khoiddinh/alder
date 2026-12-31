@@ -1,6 +1,6 @@
-6:7 const LIMIT: int
-7:7 const SCALE: float
-8:1 names: list[string]
+8:7 const LIMIT: int
+9:7 const SCALE: float
+10:1 names: list[string]
 class Animal
   field name: string
   field legs: int
@@ -13,30 +13,30 @@ struct Vec
   fn length(self) -> float
   fn scale(ref self, k: float) -> void
 fn total(final xs: view[int]) -> int
-  34:5 t: int
-  35:9 for x: int
+  36:5 t: int
+  37:9 for x: int
 fn bump(ref n: int) -> void
 fn main() -> int
-  43:5 a: Animal
-  44:5 v: Vec
-  46:5 nums: list[int]
-  47:5 floats: list[float]
-  49:5 small: int{8}
-  50:5 u: uint{16}
-  51:5 n: int
-  53:9 for i: int
-  53:12 for name: string
-  55:10 for k: int
-  57:5 half: int
-  58:5 part: int
-  59:5 ok: bool
-  60:5 label: string
-  61:5 copied: list[int]
-  62:5 f: float
-  63:5 m: int
-  64:5 letter: string
-  65:5 maybe: int?
-  69:14 case value: int
-  72:9 parsed: int
-  74:26 except e: ValueError
-  76:5 t: thread[int]
+  45:5 a: Animal
+  46:5 v: Vec
+  48:5 nums: list[int]
+  49:5 floats: list[float]
+  51:5 small: int{8}
+  52:5 u: uint{16}
+  53:5 n: int
+  55:9 for i: int
+  55:12 for name: string
+  57:10 for k: int
+  59:5 half: int
+  60:5 part: int
+  61:5 ok: bool
+  62:5 label: string
+  63:5 copied: list[int]
+  64:5 f: float
+  65:5 m: int
+  66:5 letter: string
+  67:5 maybe: int?
+  71:14 case value: int
+  74:9 parsed: int
+  76:26 except e: ValueError
+  78:5 t: thread[int]

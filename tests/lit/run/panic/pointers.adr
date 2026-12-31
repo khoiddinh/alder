@@ -1,0 +1,69 @@
+# A debug build checks every pointer use against the live allocations, catching what the
+# compiler can't see (pointers passed through functions): an access past the end, a use
+# after free, freeing twice, freeing a pointer into the middle, and a negative `alloc`.
+#
+# RUN: split-file %s %t
+# RUN: %alderc %t/past.adr -o %t/past && %exitcode %t/past 2>&1 | %FileCheck %s --check-prefix=PAST
+# RUN: %alderc %t/freed.adr -o %t/freed && %exitcode %t/freed 2>&1 | %FileCheck %s --check-prefix=FREED
+# RUN: %alderc %t/twice.adr -o %t/twice && %exitcode %t/twice 2>&1 | %FileCheck %s --check-prefix=TWICE
+# RUN: %alderc %t/middle.adr -o %t/middle && %exitcode %t/middle 2>&1 | %FileCheck %s --check-prefix=MIDDLE
+# RUN: %alderc %t/negative.adr -o %t/negative && %exitcode %t/negative 2>&1 | %FileCheck %s --check-prefix=NEGATIVE
+
+#--- past.adr
+unsafe fn read(p: ptr[int], i: int) -> int:
+    return p[i]
+
+fn main() -> void:
+    unsafe:
+        p = alloc[int](4)
+        defer free(p)
+        print(read(p, 3))
+        print(read(p, 4))
+# PAST:      0
+# PAST-NEXT: panic: access at byte 32 of an allocation of 32 bytes
+# PAST-NEXT:   at read ({{.*}}past.adr:2)
+
+#--- freed.adr
+unsafe fn same(p: ptr[int]) -> ptr[int]:
+    return p
+
+fn main() -> void:
+    unsafe:
+        p = alloc[int](4)
+        q = same(p)
+        free(p)
+        print(q[0])
+# FREED: panic: use of memory after it's freed
+# FREED-NEXT:   at main ({{.*}}freed.adr:9)
+
+#--- twice.adr
+unsafe fn same(p: ptr[int]) -> ptr[int]:
+    return p
+
+fn main() -> void:
+    unsafe:
+        p = alloc[int](4)
+        free(same(p))
+        free(p)
+# TWICE: panic: memory freed twice
+# TWICE-NEXT:   at main ({{.*}}twice.adr:8)
+
+#--- middle.adr
+unsafe fn release(p: ptr[int]) -> void:
+    free(p)
+
+fn main() -> void:
+    unsafe:
+        p = alloc[int](4)
+        release(p + 1)
+        free(p)
+# MIDDLE: panic: free of a pointer into the middle of an allocation (8 bytes from its start)
+
+#--- negative.adr
+fn main() -> void:
+    n = -3
+    unsafe:
+        with buf = alloc[int](n):
+            print(buf[0])
+# NEGATIVE: panic: alloc of a negative number of elements (-3)
+# NEGATIVE-NEXT:   at main ({{.*}}negative.adr:4)

@@ -8,8 +8,6 @@ const LIMIT = 100
 counter = 0
 final NAMES: list[string] = ["a", "b"]
 
-@inline
-@fastmath
 fn max[T: Comparable](a: T, b: T) -> T:
     if a > b: return a
     return b

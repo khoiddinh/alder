@@ -28,6 +28,9 @@ public:
     ClassDecl* cloneClass(ClassDecl* cls, const std::string& name);
     InterfaceDecl* cloneInterface(InterfaceDecl* iface, const std::string& name);
 
+    /// A copy of an expression that mentions nothing local (a parameter's default value).
+    Expr* cloneExpr(Expr* e) { return expr(e); }
+
     /// The copy of `sym`, or `sym` itself if it's declared outside what was copied.
     Symbol* map(Symbol* sym) const;
 

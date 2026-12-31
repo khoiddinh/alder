@@ -336,6 +336,7 @@ void IRGen::popScope() {
 void IRGen::releaseScopes(size_t from) {
     for (size_t i = fn_->scopes.size(); i-- > from;) {
         if (!blockOpen()) return; // a `finally` returned, raised or left a loop
+        emitScopeExits(i);
         std::vector<Counted>& slots = fn_->scopes[i].slots;
         for (auto it = slots.rbegin(); it != slots.rend(); ++it)
             emitRelease(builder_.CreateLoad(lower(it->type), it->value), it->type);
@@ -344,6 +345,7 @@ void IRGen::releaseScopes(size_t from) {
             builder_.CreateCall(runtime(Runtime::PerfRecord),
                                 {it->site, builder_.CreateLoad(builder_.getInt64Ty(), it->start)});
         if (fn_->scopes[i].finally) emitFinally(i);
+        if (fn_->scopes[i].region && blockOpen()) builder_.CreateCall(runtime(Runtime::RegionExit), {});
     }
 }
 
@@ -466,8 +468,18 @@ public:
             }
             return;
         }
-        case NodeKind::WithStmt: // only `with perftime(...)` reaches code generation: constant labels
+        case NodeKind::WithStmt: // `with perftime(...)` (constant labels) or `with buf = alloc[T](n):`
+            for (WithItem& item : cast<WithStmt>(s)->items) {
+                expr(item.value);
+                if (item.symbol) declare(item.symbol);
+            }
             return block(cast<WithStmt>(s)->body);
+        case NodeKind::UnsafeStmt: return block(cast<UnsafeStmt>(s)->body);
+        case NodeKind::DeferStmt: // runs at the block's end: none of its uses can be a last one
+            ++loops_;
+            stmt(cast<DeferStmt>(s)->body);
+            --loops_;
+            return;
         case NodeKind::AssertStmt: {
             auto* a = cast<AssertStmt>(s);
             expr(a->cond);

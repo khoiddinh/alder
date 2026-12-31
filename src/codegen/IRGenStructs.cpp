@@ -58,7 +58,7 @@ void IRGen::declareStructs(ModuleNode* module) {
                 llvm::Type* type = lower(f->symbol->type);
                 slots_[f->symbol] = new llvm::GlobalVariable(
                     *module_, type, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
-                    llvm::Constant::getNullValue(type), "alder.static." + cls->name + "." + f->name);
+                    llvm::Constant::getNullValue(type), "alder.static." + irName(cls->symbol) + "." + f->name);
             }
         StructLayout& layout = structLayout(cls->symbol);
         if (!layout.init) continue;
@@ -71,7 +71,7 @@ void IRGen::declareStructs(ModuleNode* module) {
         if (!sig.raises.empty()) ret = llvm::StructType::get(context_, {layout.type, builder_.getPtrTy()});
         layout.ctor =
             llvm::Function::Create(llvm::FunctionType::get(ret, params, false), llvm::Function::InternalLinkage,
-                                   "alder." + cls->name + ".new", module_.get());
+                                   "alder." + irName(cls->symbol) + ".new", module_.get());
     }
     for (ClassDecl* cls : decls) emitStructConstructor(cls);
 }
@@ -218,7 +218,7 @@ llvm::Value* IRGen::placeAddress(Expr* expr, PlaceMemo* memo) {
     }
     if (auto* index = dyn_cast<IndexExpr>(expr)) {
         const Type* base = index->base->type;
-        if (!base || !(base->is(TypeKind::List) || base->is(TypeKind::View))) return nullptr;
+        if (!base || !(base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::Ptr))) return nullptr;
         Expr* i = index->indices[0];
         llvm::Value* seq = once(index->base);
         return elementAddress(seq, base, once(i), i->type, index->span);
@@ -506,7 +506,7 @@ llvm::Constant* IRGen::boxInfo(const Symbol* sym) {
     llvm::Type* ptr = builder_.getPtrTy();
     // `print` on the interface value shows the struct as `print` on the struct would.
     auto* strType = llvm::FunctionType::get(ptr, {ptr}, false);
-    llvm::Function* str = helperFunction("alder." + sym->name + ".box.str", strType, [&](llvm::Function* f) {
+    llvm::Function* str = helperFunction("alder." + irName(sym) + ".box.str", strType, [&](llvm::Function* f) {
         llvm::Value* value = builder_.CreateLoad(layout.type, builder_.CreateStructGEP(box, f->getArg(0), 1));
         llvm::Value* buf = createSlot(bufTy_, "buf");
         builder_.CreateCall(runtime(Runtime::BufInit), {buf});
@@ -528,7 +528,7 @@ llvm::Constant* IRGen::boxInfo(const Symbol* sym) {
 }
 
 llvm::Constant* IRGen::boxItable(const Symbol* sym, const Symbol* iface) {
-    std::string name = "alder.itable." + sym->name + "." + iface->name;
+    std::string name = "alder.itable." + irName(sym) + "." + irName(iface);
     if (llvm::GlobalVariable* g = module_->getNamedGlobal(name)) return g;
     std::vector<llvm::Constant*> entries;
     if (auto* idecl = dyn_cast_or_null<InterfaceDecl>(iface->decl)) {

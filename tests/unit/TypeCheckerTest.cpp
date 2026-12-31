@@ -61,7 +61,7 @@ std::unique_ptr<Checked> check(const std::string& text) {
     addPrelude(c->module, c->sources, c->ast, c->diags);
     Resolver(c->symbols, c->diags, c->sources).resolve(c->module);
     EXPECT_FALSE(c->diags.hasErrors()) << "resolver error in test input:\n" << c->all();
-    c->checker = std::make_unique<TypeChecker>(c->types, c->diags, c->sources);
+    c->checker = std::make_unique<TypeChecker>(c->types, c->diags, c->sources, &c->ast, &c->symbols);
     c->checker->check(c->module);
     return c;
 }
@@ -290,7 +290,7 @@ TEST(TypeCheckerTest, IndexErrors) {
 TEST(TypeCheckerTest, BuiltinSignatures) {
     auto c = body("    xs = [1]\n    xs.append(\"a\")\n    n = len(3)\n    r = range(3)\n    q = sqrt(n)\n"
                   "    p: int = xs.pop()\n    print(n, r, q, p, min(1, 2.5), max(xs))\n    print(print())\n");
-    EXPECT_ERROR(c, "the appended value should be `int`, but it's `string`");
+    EXPECT_ERROR(c, "argument 1 (`x`) should be `int`, but it's `string`");
     EXPECT_ERROR(c, "`int` has no length");
     EXPECT_ERROR(c, "`range(...)` can only be used directly in a `for` loop");
     EXPECT_ERROR(c, "`sqrt` needs a `float`, but this is `int`");
@@ -385,21 +385,21 @@ TEST(TypeCheckerTest, MatchOptional) {
 
 TEST(TypeCheckerTest, FinalParamCantBeModified) {
     auto c = check("fn f(final xs: list[int]) -> void:\n    xs.append(1)\n    xs[0] = 2\n    xs.pop()\n");
-    EXPECT_ERROR(c, "`xs` is a `final` parameter, so it can't be appended to");
+    EXPECT_ERROR(c, "`xs` is a `final` parameter, so it can't be changed by `append`");
     EXPECT_ERROR(c, "`xs` is a `final` parameter, so it can't be modified");
-    EXPECT_ERROR(c, "`xs` is a `final` parameter, so it can't be popped from");
+    EXPECT_ERROR(c, "`xs` is a `final` parameter, so it can't be changed by `pop`");
 }
 
 TEST(TypeCheckerTest, FinalIsDeep) {
     auto c = check("class Box:\n    items: list[int]\n    fn __init__(self) -> void:\n        self.items = []\n"
                    "fn f(final b: Box) -> void:\n    b.items.append(1)\n    b.items = []\n");
-    EXPECT_ERROR(c, "`b.items` is part of `b`, which is a `final` parameter, so it can't be appended to");
+    EXPECT_ERROR(c, "`b.items` is part of `b`, which is a `final` parameter, so it can't be changed by `append`");
     EXPECT_ERROR(c, "`b` is a `final` parameter, so it can't be modified");
 }
 
 TEST(TypeCheckerTest, FinalLocalAndConst) {
     auto c = body("    final xs = [1]\n    xs.append(2)\n");
-    EXPECT_ERROR(c, "`xs` is final, so it can't be appended to");
+    EXPECT_ERROR(c, "`xs` is final, so it can't be changed by `append`");
 }
 
 TEST(TypeCheckerTest, FinalCantBePassedToNonFinalParam) {
@@ -428,7 +428,7 @@ TEST(TypeCheckerTest, FinalSelfIsReadOnly) {
 TEST(TypeCheckerTest, AliasOfFinalIsReadOnly) {
     auto c = check("fn f(final xs: list[int]) -> void:\n    ys = xs\n    ys.append(1)\n"
                    "    for row in [xs]:\n        pass\n");
-    EXPECT_ERROR(c, "`ys` refers to a final value, so it can't be appended to");
+    EXPECT_ERROR(c, "`ys` refers to a final value, so it can't be changed by `append`");
     EXPECT_ERROR(c, "can't be put in a list that allows modification");
 }
 
@@ -444,7 +444,7 @@ TEST(TypeCheckerTest, FinalCantEscapeThroughReturnOrStore) {
 
 TEST(TypeCheckerTest, LoopOverFinalGivesReadOnlyElements) {
     auto c = check("fn f(final grid: list[list[int]]) -> void:\n    for row in grid:\n        row.append(1)\n");
-    EXPECT_ERROR(c, "`row` refers to a final value, so it can't be appended to");
+    EXPECT_ERROR(c, "`row` refers to a final value, so it can't be changed by `append`");
 }
 
 TEST(TypeCheckerTest, CopyParamOnPlainValueWarns) {
@@ -518,8 +518,8 @@ TEST(TypeCheckerTest, ConstantsFold) {
 
 TEST(TypeCheckerTest, ConstantErrors) {
     auto c = check("fn f() -> int:\n    return 1\nconst A = f()\nconst B = 1 / 0\nconst C = 7\nx: int{C} = 1\n");
-    EXPECT_ERROR(c, "calling functions in a constant is planned (§16)");
-    EXPECT_ERROR(c, "division by zero in a constant");
+    EXPECT_FALSE(contains(c->errors(), "`A` can't be computed at compile time")); // functions can be called
+    EXPECT_ERROR(c, "`B` can't be computed at compile time");                     // division by zero
     EXPECT_ERROR(c, "`int` sizes can be 8, 16, 32 or 64, not 7");
 }
 

@@ -2,6 +2,7 @@
 
 #include "basic/Diagnostic.h"
 #include "parse/AST.h"
+#include "sema/Modules.h"
 #include "sema/Symbol.h"
 
 #include <functional>
@@ -28,7 +29,12 @@ class Resolver {
 public:
     Resolver(SymbolTable& symbols, DiagnosticEngine& diags, const SourceManager& sources);
 
+    /// One file on its own (for tests): every builtin is in scope, including those that
+    /// otherwise live in a standard library module.
     void resolve(ModuleNode* module);
+    /// Every module of a program, each in a scope of its own on top of the prelude's, with
+    /// its imports bound.
+    void resolveProgram(Program& program);
 
     /// The prelude scope's symbol for a builtin name (for tests and later passes).
     Symbol* builtin(const std::string& name) const;
@@ -85,6 +91,13 @@ private:
     // ---- declarations ----
     void declarePrelude();
     void collectTopLevel(ModuleNode* module);
+    void resolveModuleBody(ModuleNode* module);
+    /// `from m import a, b as c`: the names, in the current (module) scope.
+    void bindFromImport(ImportDecl* imp, Scope* target, const std::string& targetName);
+    /// `m.name`: `name` in the module the qualifier `m` stands for; null (reported) if missing.
+    Symbol* lookupQualified(const std::string& qualifier, const std::string& name, SourceSpan span);
+    /// Reports declaring `name` where it would hide an imported module's qualifier.
+    void checkNotQualifier(const std::string& name, SourceSpan span);
     void declareTopLevel(Symbol* sym);
     void collectMembers(Symbol* type, ClassDecl* cls);
     void collectMembers(Symbol* type, InterfaceDecl* iface);
@@ -136,6 +149,19 @@ private:
     Symbol* typeOwner_ = nullptr;   // class/interface whose body is being resolved (for `Self`)
     bool inTopLevelInit_ = false;
     std::unordered_set<Symbol*> pendingGlobals_; // globals not yet initialised at this point of the file
+    struct Imported {
+        Scope* scope;
+        std::string name;
+    };
+    std::unordered_map<std::string, Imported> qualifiers_; // this module's plain imports
+    /// Builtins (compiled by the compiler) that are found in a standard library module rather
+    /// than everywhere: `math` has `sqrt`.
+    static const std::vector<std::pair<std::string, std::vector<const char*>>> kHomedBuiltins;
+    std::unordered_map<std::string, std::vector<Symbol*>> homed_;
+    std::string stdModule_; // while collecting a standard library module's names: its name
+    bool stdOnly_ = false;  // resolving a std method: the program's top-level names are hidden
+    /// A builtin function, which a local of the same name hides (`max = 0`) with a warning.
+    static bool hidable(const Symbol* sym);
 };
 
 } // namespace alder

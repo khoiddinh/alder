@@ -49,6 +49,12 @@ llvm::Value* IRGen::checkRaised(llvm::Value* result) {
 void IRGen::emitRaise(llvm::Value* err) {
     const Handler* target = fn_->handlers.empty() ? nullptr : &fn_->handlers.back();
     size_t exprDepth = target ? target->fullExprDepth : 0;
+    // Leaving a `region:`: an error made in its arena is copied out before the arena goes.
+    for (size_t i = target ? target->scopeDepth : 0; i < fn_->scopes.size(); ++i)
+        if (fn_->scopes[i].region) {
+            err = builder_.CreateCall(runtime(Runtime::RegionRescue), {err}, "err");
+            break;
+        }
     for (size_t i = fn_->fullExprs.size(); i-- > exprDepth;) fn_->fullExprs[i]->emitReleases();
     if (target) {
         Handler h = *target; // releaseScopes may emit `finally` blocks, which change the handlers

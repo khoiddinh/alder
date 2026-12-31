@@ -1,0 +1,37 @@
+# A constant computed by calling functions is static data: the lookup table is a read-only
+# global with an immortal header (flags 8), and nothing calls `squares` or `fib` to build it.
+# An `if` on a constant leaves no trace of the branch not taken.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
+
+const DEBUG = false
+
+fn fib(n: int) -> int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn squares(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(i * i)
+    return out
+
+const TABLE = squares(5)
+const FIB_20 = fib(20)
+
+fn main() -> void:
+    if DEBUG:
+        print("not in the binary")
+    print(TABLE[3], FIB_20)
+
+# CHECK: @.const.data = private constant [5 x i64] [i64 0, i64 1, i64 4, i64 9, i64 16]
+# CHECK: @.const.list = private constant {{.*}} i32 8, i32 0 }, i64 5, i64 5, ptr @.const.data }
+# CHECK-NOT: not in the binary
+# CHECK-LABEL: define internal void @alder.main()
+# CHECK-NOT: call {{.*}}@alder.squares
+# CHECK-NOT: call {{.*}}@alder.fib
+# CHECK: i64 6765
+# CHECK-LABEL: define internal

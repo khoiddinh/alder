@@ -1,0 +1,140 @@
+# Constants computed at compile time by running ordinary functions: recursion, loops, lists,
+# strings, structs and their methods, classes used along the way, tuples, optionals, `match`,
+# `ref` parameters and `for ref`, and a generic function. The results are static data, so the
+# program allocates nothing for them. `-D` replaces a top-level constant; an `if` on one is
+# decided at compile time.
+#
+# RUN: %alderc --rc-stats %s -o %t
+# RUN: %t 2>&1 | %FileCheck %s
+# RUN: %alderc %s -D DEBUG=true -D LIMIT=3 -D "NAME=build 7" -D SCALE=0.5 -o %t.d
+# RUN: %t.d 2>&1 | %FileCheck %s --check-prefix=DEFINED
+
+const DEBUG = false
+const LIMIT = 10
+const NAME = "release"
+const SCALE = 2.0
+
+fn fib(n: int) -> int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn squares(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(i * i)
+    return out
+
+fn primes(limit: int) -> list[int]:
+    found: list[int] = []
+    n = 2
+    while len(found) < limit:
+        prime = true
+        for p in found:
+            if p * p > n:
+                break
+            if n % p == 0:
+                prime = false
+                break
+        if prime:
+            found.append(n)
+        n += 1
+    return found
+
+struct Point:
+    x: int
+    y: int
+
+    fn moved(self, dx: int, dy: int) -> Point:
+        return Point(self.x + dx, self.y + dy)
+
+class Builder:
+    parts: list[string] = []
+
+    fn add(self, s: string) -> void:
+        self.parts.append(s)
+
+    fn build(self) -> string:
+        out = ""
+        for p in self.parts:
+            if out != "":
+                out += ", "
+            out += p
+        return out
+
+fn describe() -> string:
+    b = Builder()
+    for w in ["alpha", "beta", "gamma"]:
+        b.add(w + "=" + str(len(w)))
+    b.add(str(1.5) + "|" + str(0.1 + 0.2) + "|" + str(1e20) + "|" + str(-7))
+    return b.build()
+
+fn bump(ref n: int) -> void:
+    n += 100
+
+fn tweaks() -> list[Point]:
+    pts = [Point(1, 1), Point(2, 2)]
+    for ref p in pts:
+        p.x *= 10
+    total = 0
+    bump(ref total)
+    pts.append(Point(total, 0))
+    return pts
+
+fn grade(n: int) -> string:
+    match n % 3:
+        case 0:
+            return "fizz"
+        case 1:
+            return "one"
+        case _:
+            return "other"
+
+fn find(final xs: list[int], x: int) -> int?:
+    for i, v in enumerate(xs):
+        if v == x:
+            return i
+    return none
+
+fn biggest[T: Comparable](xs: list[T]) -> T:
+    best = xs[0]
+    for x in xs:
+        if x > best:
+            best = x
+    return best
+
+const FIB_25 = fib(25)
+const SQUARES = squares(LIMIT)
+const PRIMES = primes(8)
+const CORNER = Point(1, 2).moved(10, 20)
+const PAIR = (fib(10), "fib")
+const TEXT = describe()
+const POINTS = tweaks()
+const GRADES = [grade(3), grade(4), grade(5)]
+const AT = find(SQUARES, 9)
+const NOWHERE = find(SQUARES, 10)
+const MAXED = biggest(["pear", "apple", "zoo"])
+const SCALED = SCALE * 3.0
+
+fn main() -> void:
+    print(FIB_25, SQUARES, PRIMES)
+    print(CORNER, PAIR, POINTS)
+    print(TEXT)
+    print(GRADES, AT, NOWHERE, MAXED, SCALED, NAME)
+    if DEBUG:
+        print("debug build")
+    elif LIMIT > 5:
+        print("big limit")
+    else:
+        print("small limit")
+
+# CHECK: 75025 [0, 1, 4, 9, 16, 25, 36, 49, 64, 81] [2, 3, 5, 7, 11, 13, 17, 19]
+# CHECK-NEXT: Point(x=11, y=22) (55, 'fib') [Point(x=10, y=1), Point(x=20, y=2), Point(x=100, y=0)]
+# CHECK-NEXT: alpha=5, beta=4, gamma=5, 1.5|0.30000000000000004|1e+20|-7
+# CHECK-NEXT: ['fizz', 'one', 'other'] 3 none zoo 6.0 release
+# CHECK-NEXT: big limit
+# CHECK-NEXT: rc-stats: 0 allocated, 0 freed, 0 live
+
+# DEFINED: 75025 [0, 1, 4] [2, 3, 5, 7, 11, 13, 17, 19]
+# DEFINED: ['fizz', 'one', 'other'] none none zoo 1.5 build 7
+# DEFINED-NEXT: debug build

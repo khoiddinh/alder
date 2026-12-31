@@ -1,0 +1,10 @@
+# A default is worked out by the caller, so it can't use the function's parameters.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+fn slice_to(xs: list[int], stop: int = len(xs)) -> int:
+    return stop
+
+# CHECK: default-uses-param.adr:5:44: error: a default can't use the parameter `xs`
+# CHECK: note: defaults are worked out by the caller, before the function starts
+# CHECK: 1 error generated.

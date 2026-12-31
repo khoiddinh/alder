@@ -8,6 +8,8 @@
 # RUN: %alderc %s -o %t
 # RUN: %t | %FileCheck %s
 
+from math import sqrt
+
 interface Printable:
     fn __str__(self) -> string
 

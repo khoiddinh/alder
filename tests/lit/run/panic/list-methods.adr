@@ -1,0 +1,20 @@
+# `remove` and `index` of a value that isn't in the list panic, as a missing map key does. A
+# panic inside the standard library is reported at the program's call, then where in std.
+#
+# RUN: %alderc %s -o %t
+# RUN: echo remove | %exitcode %t 2>&1 | %FileCheck %s --check-prefix=REMOVE
+# RUN: echo index | %exitcode %t 2>&1 | %FileCheck %s --check-prefix=INDEX
+
+fn main() -> void:
+    xs = [1, 2]
+    if input() == "remove":
+        xs.remove(3)
+    print(xs.index(5))
+
+# REMOVE:      panic: `remove`: the value isn't in the list
+# REMOVE-NEXT:   at main ({{.*}}list-methods.adr:11)
+# REMOVE-NEXT:   in the standard library's remove[int] ({{.*}}builtins.adr:{{[0-9]+}})
+# INDEX:      panic: `index`: the value isn't in the list
+# INDEX-NEXT:   at main ({{.*}}list-methods.adr:12)
+# INDEX-NEXT:   in the standard library's index[int] ({{.*}}builtins.adr:{{[0-9]+}})
+# INDEX-NEXT: exit code: 101

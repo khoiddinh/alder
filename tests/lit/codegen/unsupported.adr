@@ -3,15 +3,10 @@
 #
 # RUN: not %alderc %s -o %t 2>&1 | %FileCheck %s
 
-fn first(xs: list[ptr[int]]) -> void:
-    pass
-# CHECK: unsupported.adr:[[@LINE-2]]:10: error: raw pointers can't be compiled yet
-# CHECK: note: code generation for this is planned in §18 of plan.md
-
 fn main() -> void:
     a = channel[int]()
     b = channel[int]()
 # CHECK: unsupported.adr:[[@LINE-2]]:5: error: threads can't be compiled yet
 # CHECK: note: code generation for this is planned in §22 of plan.md
 # CHECK-NOT: threads can't
-# CHECK: 2 errors and 2 warnings generated.
+# CHECK: 1 error and 2 warnings generated.

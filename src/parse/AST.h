@@ -37,6 +37,7 @@ enum class NodeKind {
     Unary,
     Binary,
     CompareChain, // a < b <= c
+    Conditional,  // a if cond else b
     Call,
     Index,  // a[i], Stack[int], Pair[int, string]
     Slice,  // a[s:e] (copy) or a{s:e} (view)
@@ -82,7 +83,8 @@ enum class NodeKind {
 
     // Declarations
     FuncDecl,
-    ClassDecl, // class or struct
+    ImportDecl, // import a.b as c; from a.b import x as y
+    ClassDecl,  // class or struct
     InterfaceDecl,
     FieldDecl,
     Module,
@@ -157,6 +159,7 @@ class NamedTypeExpr : public TypeExpr {
 public:
     NamedTypeExpr(SourceSpan span, std::string name) : TypeExpr(NodeKind::NamedType, span), name(std::move(name)) {}
     std::string name;
+    std::string qualifier;       // `shapes` in `shapes.Circle`: the imported module it's looked up in
     std::vector<TypeExpr*> args; // generic / element type arguments
     Expr* size = nullptr;        // the 32 in int{32}
     std::string modifier;        // `ordered` or `unordered` in map{ordered}[K, V]
@@ -256,6 +259,7 @@ class NameExpr : public Expr {
 public:
     NameExpr(SourceSpan span, std::string name) : Expr(NodeKind::Name, span), name(std::move(name)) {}
     std::string name;
+    std::string qualifier; // `geometry` in `geometry.area`: the imported module it's looked up in
     Symbol* symbol = nullptr;
     const Type* bound = nullptr; // in an instantiated generic: the type argument `T` stands for
     ALDER_NODE_CLASSOF(Name)
@@ -296,6 +300,17 @@ public:
     std::vector<Expr*> operands; // always ops.size() + 1
     std::vector<BinaryOp> ops;   // comparison operators only
     ALDER_NODE_CLASSOF(CompareChain)
+};
+
+/// `then if cond else otherwise`, as in Python: only the chosen side is evaluated.
+class ConditionalExpr : public Expr {
+public:
+    ConditionalExpr(SourceSpan span, Expr* then, Expr* cond, Expr* otherwise)
+        : Expr(NodeKind::Conditional, span), then(then), cond(cond), otherwise(otherwise) {}
+    Expr* then;
+    Expr* cond;
+    Expr* otherwise;
+    ALDER_NODE_CLASSOF(Conditional)
 };
 
 struct CallArg {
@@ -632,18 +647,13 @@ public:
 class DeferStmt : public Stmt {
 public:
     DeferStmt(SourceSpan span, Stmt* body) : Stmt(NodeKind::DeferStmt, span), body(body) {}
-    Stmt* body; // a simple statement, run when the enclosing function exits
+    Stmt* body; // a simple statement, run when the enclosing block is left
     ALDER_NODE_CLASSOF(DeferStmt)
 };
 
 // ============================================================================
 // Declarations
 // ============================================================================
-
-struct Attribute {
-    std::string name; // without the '@'
-    SourceSpan span;
-};
 
 struct TypeParam {
     std::string name;
@@ -662,6 +672,9 @@ struct Param {
     TypeExpr* type = nullptr; // null for `self`
     bool isSelf = false;
     Symbol* symbol = nullptr;
+    // `= value` (§25): used when a call leaves the argument out. Evaluated by the caller, at
+    // each such call (a clone of it is added to the call's arguments).
+    Expr* defaultValue = nullptr;
 };
 
 class FuncDecl : public Node {
@@ -670,7 +683,6 @@ public:
         : Node(NodeKind::FuncDecl, span), name(std::move(name)), nameSpan(nameSpan) {}
     std::string name;
     SourceSpan nameSpan;
-    std::vector<Attribute> attributes;
     std::vector<TypeParam> typeParams;
     std::vector<Param> params;
     TypeExpr* returnType = nullptr;
@@ -679,6 +691,9 @@ public:
     bool isStatic = false;
     bool isExtern = false;
     bool isUnsafe = false;
+    /// A standard library function whose first parameter is `self: string` (set by the
+    /// resolver): a method of the built-in type, called as `s.split(",")`, and not a name.
+    bool builtinMethod = false;
     Symbol* symbol = nullptr;
     FuncDecl* instanceOf = nullptr; // a generic function's copy for one list of type arguments
     ALDER_NODE_CLASSOF(FuncDecl)
@@ -732,6 +747,32 @@ public:
 
 /// A whole source file: functions, classes, interfaces, and global declarations
 /// (VarDeclStmt / AssignStmt).
+/// One name of `from m import a, b as c`.
+struct ImportedName {
+    std::string name;
+    SourceSpan span;
+    std::string alias; // empty: imported under its own name
+    SourceSpan aliasSpan;
+};
+
+/// `import a.b`, `import a.b as c`, `from a.b import x, y as z`. Only at the top of a file.
+class ImportDecl : public Node {
+public:
+    ImportDecl(SourceSpan span, bool isFrom) : Node(NodeKind::ImportDecl, span), isFrom(isFrom) {}
+    bool isFrom;
+    std::vector<std::string> path; // a, b
+    SourceSpan pathSpan;
+    std::string alias; // `c` in `import a.b as c`
+    SourceSpan aliasSpan;
+    std::vector<ImportedName> names; // `from` only
+    int unit = -1;                   // the module it loads, set by the loader
+
+    std::string dotted() const;
+    /// The name a plain `import` makes its module known by: `c`, or `a.b`.
+    std::string qualifier() const { return alias.empty() ? dotted() : alias; }
+    ALDER_NODE_CLASSOF(ImportDecl)
+};
+
 class ModuleNode : public Node {
 public:
     explicit ModuleNode(SourceSpan span) : Node(NodeKind::Module, span) {}

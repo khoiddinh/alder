@@ -1,0 +1,24 @@
+# Errors with default values and return types: a default of the wrong type (reported once, at
+# the declaration, not again at each call that uses it), a default that uses a parameter, too
+# many arguments, and `return` with a value in a function without `-> T`.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+fn d(x: int = "s"):
+    pass
+
+fn e(x: int = 1) -> int:
+    return x
+
+fn f(x: int):
+    return x
+
+fn main():
+    d()
+    print(e(1, 2))
+
+# CHECK: defaults.adr:7:15: error: the default of `x` should be `int`, but it's `string`
+# CHECK: defaults.adr:14:12: error: `f` has no return type, so `return` can't have a value
+# CHECK: help: say what it returns after the parameters: `-> int`
+# CHECK: defaults.adr:18:11: error: `e` takes 0 to 1 arguments, but 2 were given
+# CHECK: 3 errors generated.

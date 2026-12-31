@@ -46,7 +46,8 @@ The language spec and design rationale live in [`Alder.md`](Alder.md). This file
 - [x] `match`/`case` (patterns: `none`, binding, literal, `_`)
 - [x] Errors: `raises A, B` in signatures, `raise expr`, `try expr`, `try? expr`, `try:`/`except A, B as e:`/`finally:`, `assert cond, msg`
 - [x] `region:`, `unsafe:`, `defer`, `with …:` (incl. `with threads:`, `with buf = …:`, `with a, b:`), `spawn [daemon]`
-- [x] Top level: `fn`, attributes (`@nogc @pure @perftime @inline @noinline @unchecked @fastmath @cold`), `extern fn`, `const` declarations, globals
+- [x] Top level: `fn`, ~~attributes~~, `extern fn`, `const` declarations, globals
+  - *Note:* attributes (`@name` before a `fn`) were removed again on 2026-12-31, with everything that used them (`@nogc`, `@pure`, `@perftime`); `@` is now an unexpected character. They come back once there's a modular design: see the last TODO.
 - [x] Generic parameters `[T, U: A + B]` on `fn`, `class`, `struct`, `interface`; type arguments `Stack[int]` (parsed as indexing, resolved in sema)
 - [x] Parameter modifiers: `final` (`final xs: list[int]`, `final self`), `copy` (`copy xs: list[int]`), `ref` (`ref n: int`); `copy(expr)` expression; call-site `ref expr` arguments
 - [x] `class Name[T](Base){I1, I2}:` (every part optional, in that order) with fields, defaults, `static` fields, methods, `static fn`; `struct Name[T]{I}:`; `interface Name[T]:`
@@ -179,17 +180,18 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
 - [x] Tests: missing-key and remove-missing panics, modification during iteration panics, ordered iteration is sorted, unordered behaves the same as ordered on every operation except order (run each test both ways), string keys, large maps (growth), `--rc-stats` balanced; benchmark against `std::unordered_map`/`std::map` once §9 exists
   - *Note:* `run/maps.adr` and `run/sets.adr` run twice through `sed 's/{unordered}/{ordered}/g'` with the same expected output; `run/ordered.adr`; `run/panic/map-*.adr`; `run/rc/maps.adr` (exact allocation counts); `types/maps.adr`, `parse/maps-and-sets.adr`, a type-interning unit test, and the runtime stress test. All pass under ASan too. The benchmark is listed under §9.
 
-## §9. Benchmarks & `@perftime`
-- [x] `@perftime` on functions and `with perftime("label"):` blocks: high-resolution clock at entry/exit (also on early return and error paths, through the cleanup stack); per-thread accumulators merged at exit; table printed to stderr
+## §9. Benchmarks & `perftime`
+- [x] ~~`@perftime` on functions and~~ `with perftime("label"):` blocks: high-resolution clock at entry/exit (also on early return and error paths, through the cleanup stack); per-thread accumulators merged at exit; table printed to stderr
   - *Note:* `runtime/perftime.c`. Each function or label gets one static `AlderPerfSite`; the first record registers it and an `atexit` report, so the table also appears after a panic (without the call that panicked). `@perftime fn f` turns `alder.f` into a wrapper that reads the clock around a call to `alder.f.body`, so every `return` is timed and recursion counts each call. `with perftime("x"):` starts the clock and puts a timer on its scope, and leaving the scope (at the end, or by `break`/`continue`/`return`) records it, the same path that releases variables. Labels must be constant strings (one row each), checked in sema. Rows are sorted by total. The clock is `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` on macOS and `CLOCK_MONOTONIC` elsewhere. Single-threaded: the per-thread accumulators are left for §22.
+  - *Note:* `@perftime` on functions (a wrapper around `alder.f.body`) was removed with attributes on 2026-12-31; time a call with `with perftime("f"):` around it.
 - [x] `--no-perftime` compiles them out
-  - *Note:* the driver passes `IRGenOptions::perftime`; with it off, the attribute and the `with` are ignored and the body is emitted as a plain block.
+  - *Note:* the driver passes `IRGenOptions::perftime`; with it off, the `with` is ignored and the body is emitted as a plain block.
 - [x] `bench/`: Alder + C++ + Python versions of n-body, binary trees, spectral norm, merge sort, string building, word counting with maps (against `std::unordered_map` and `std::map`; threaded counter added in §22); `make bench` builds C++ with `-O2`, Alder with `-O2`, and prints a ratio table
   - *Note:* n-body, spectral norm, merge sort, string building and word counting (`map` and `map{ordered}` against `std::unordered_map`/`std::map`). Binary trees needs classes (added to §10), and the threaded counter stays in §22. N-body keeps its bodies in parallel lists until structs (§14). `bench/run.py` checks that the three versions print the same checksums (floats are printed as `floor(x * 1e9)`; C++ is built with `-ffp-contract=off` so it doesn't fuse multiply-adds), then reports the best of 5 runs. `make bench`; `BENCH_ARGS=--no-python` skips Python. Writing the benchmarks found two problems, fixed here: `s += t` copied the whole string every time (minutes for string_building), and `m[k] = m.get(k, 0) + 1` searched the map twice.
 - [x] Record a baseline table in `bench/RESULTS.md`; re-run at the end of each later section and note regressions in this file
   - *Note:* Alder / C++: nbody 1.19×, spectral_norm 1.06×, merge_sort 1.66×, word_count 2.6×, string_building 4.8×; the slow parts are analysed in `bench/RESULTS.md` (allocation in `str(i)`, string compares in the B-tree, one-character strings in loops), for §23.
-- [x] Tests: `@perftime` run test (table rows and call counts via FileCheck, timings matched loosely); `--no-perftime` emits no clock calls (`--emit-llvm`)
-  - *Note:* `run/perftime/table.adr` (rows, call counts including recursion, timing through `break`/`continue`/`return`, the shape of each time), `run/perftime/panic.adr` (the table after a panic), `codegen/perftime.adr` (the wrapper's IR; `--no-perftime` leaves no clock calls), `run/rc/string-append.adr` (in-place `+=` and the cases that must copy).
+- [x] Tests: `perftime` run test (table rows and call counts via FileCheck, timings matched loosely); `--no-perftime` emits no clock calls (`--emit-llvm`)
+  - *Note:* `run/perftime/table.adr` (rows, call counts including recursion, timing through `break`/`continue`/`return`, the shape of each time), `run/perftime/panic.adr` (the table after a panic), `codegen/perftime.adr` (the clock calls around a block; `--no-perftime` leaves none), `run/rc/string-append.adr` (in-place `+=` and the cases that must copy).
 
 ## §10. Classes & interfaces
 - [x] Sema: hierarchy, inherited members, override signature checks, interface conformance checks
@@ -293,56 +295,104 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
   - *Note:* `tests/unit/GcTest.cpp` (graphs built by hand, random graphs checked against reachability), `run/cycles.adr`, `run/cycles_stress.adr` (automatic collections while a long-lived structure changes; run under ASan by lit-asan), `codegen/cycles.adr`.
 
 ## §16. Constants & compile-time evaluation
-- [ ] Compile-time interpreter over the typed AST: ints, floats, bools, strings, lists, classes, optionals, `match`, loops, calls, builtin intrinsics; step limit (default 10M) with a clear error
-- [ ] Purity analysis (bottom-up over the call graph): I/O, threads, `unsafe`/`extern`, non-`const` global reads; error with a "calls X (line N)" note chain
-- [ ] `@pure`: checked at the definition
-- [ ] Materialise `const` heap values as LLVM read-only globals with `IMMORTAL` headers (RC operations skip them)
-- [ ] `const` in type positions (`int{BITS}`) and `match` patterns
-- [ ] `if` on a `const` condition: unused branch still type-checked, then dropped
-- [ ] `-D NAME=value`: parse the value by the const's type; error on unknown name or type mismatch
-- [ ] Tests: `const` lookup tables built by functions (`--emit-llvm` shows a constant global, no calls); error tests (impure call with note chain, `@pure` violation, step limit, bad `-D`); run tests for `-D` overrides and folded `if DEBUG`
+- [x] Compile-time interpreter over the typed AST: ints, floats, bools, strings, lists, classes, optionals, `match`, loops, calls, builtin intrinsics; step limit (default 10M) with a clear error
+  - *Note:* `sema/ConstEval.cpp` interprets the typed AST with the language's semantics: lists and objects are shared references, structs and tuples values (copied on write), `ref` parameters and `ref self` written back. Overflow, panics, `assert`, bad indexes and recursion deeper than 2,000 are errors with a note where it happened. Function bodies a constant needs are type-checked on demand. Not yet: maps and sets, `raise`/`except` (raising is an error), `defer`, `with`. `--const-steps=N` sets the limit.
+- [x] Purity analysis (bottom-up over the call graph): I/O, threads, `unsafe`/`extern`, non-`const` global reads; error with a "calls X (line N)" note chain
+  - *Note:* memoised per function (`impurityOf`); method calls are checked against the method the type names, and the interpreter refuses I/O itself too, for overrides. Constants report the whole chain, one note per call with its line.
+- [x] ~~`@pure`: checked at the definition~~
+  - *Note:* removed with attributes on 2026-12-31 (see the last TODO). The purity analysis itself stays: constants use it.
+- [x] Materialise `const` heap values as LLVM read-only globals with `IMMORTAL` headers (RC operations skip them)
+  - *Note:* strings and lists already were (§8); now also structs, tuples and optionals inside them (`emitConstant`). Objects are refused with a help.
+- [x] `const` in type positions (`int{BITS}`) and `match` patterns
+  - *Note:* already worked through the simple evaluator (§5); constants computed by calls work there too.
+- [x] `if` on a `const` condition: unused branch still type-checked, then dropped
+  - *Note:* `TypeChecker::constCondition` + `IRGen::emitIf`; the checker still checks every branch.
+- [x] `-D NAME=value`: parse the value by the const's type; error on unknown name or type mismatch
+  - *Note:* `int`, `float`, `bool`, `string` only; the value must fit the const's type; unknown names are an error.
+- [x] Tests: `const` lookup tables built by functions (`--emit-llvm` shows a constant global, no calls); error tests (impure call with note chain, step limit, bad `-D`); run tests for `-D` overrides and folded `if DEBUG`
+  - *Note:* `run/consts.adr` (also with `-D`), `codegen/consts.adr`, `types/consts.adr`.
 
 ## §17. Sized numeric types
-- [ ] `int{N}`, `uint{N}`, `float{N}` in sema + codegen
-- [ ] Explicit conversions (sext/zext/trunc, fpext/fptrunc, int↔float)
-- [ ] Unsigned div/compare/shift
-- [ ] Overflow: trap at `-O0`, wrap at `-O1+`
-- [ ] Works in fields, lists, optionals
-- [ ] Tests: mixed-size errors; wraparound; unsigned compare; float32 precision; overflow trap
+- [x] `int{N}`, `uint{N}`, `float{N}` in sema + codegen
+  - *Note:* types, layout and arithmetic were in place from §5–§7; this section fixed literals: one above `int`'s range for a `uint{64}` (it was synthesized as `int` first), and arithmetic on literals alone (`1 << 63`, `60 * 60`) taking the expected type, with a compile-time range check (shifts exempt, as they drop bits at run time).
+- [x] Explicit conversions (sext/zext/trunc, fpext/fptrunc, int↔float)
+  - *Note:* already there (`emitConversion`): sized ints wrap, floats truncate toward zero.
+- [x] Unsigned div/compare/shift
+  - *Note:* already there; covered by `run/sized.adr`.
+- [x] Overflow: trap at `-O0`, wrap at `-O1+`
+  - *Note:* `IRGen::emitIntOp`: `{s,u}{add,sub,mul}.with.overflow` and a panic when `-O0` (`IRGenOptions::checkOverflow`); constants fold. Negation and `MIN / -1` too. Benchmarks (at `-O2`) unchanged.
+- [x] Works in fields, lists, optionals
+  - *Note:* covered by `run/sized.adr`.
+- [x] Tests: mixed-size errors; wraparound; unsigned compare; float32 precision; overflow trap
+  - *Note:* `types/sized.adr`, `run/sized.adr`, `run/panic/overflow.adr` (each operator, unsigned, `+=`, and wrapping at `-O2`).
 
 ## §18. `extern fn`, `unsafe`, `ptr[T]`, `defer`
-- [ ] `extern fn` → C-ABI declarations
-- [ ] `ptr[T]`: deref/index, arithmetic, null; gated to std + `unsafe`
-- [ ] `with buf = alloc[T](n):` scoped allocation
-- [ ] Linear ownership check (Live/Freed/Moved on every CFG path): leak, double free, use after free, use after move
-- [ ] `defer`
-- [ ] Non-escape analysis for borrowed pointers (reused by §20)
-- [ ] Debug-build generation checks on deref
-- [ ] Tests: one error test per ownership violation; run tests calling `strlen`, `memcpy`
+- [x] `extern fn` → C-ABI declarations
+  - *Note:* `IRGen::declareExtern` (IRGenUnsafe.cpp): the C name, `signext`/`zeroext` on small integers and `bool`. The checker allows C types only (numbers, `bool`, `ptr[T]`, `ptr[T]?`). Calling one needs `unsafe`.
+- [x] `ptr[T]`: deref/index, arithmetic, null; gated to std + `unsafe`
+  - *Note:* lowered to `ptr`; `ptr[T]?` is nullable (null is `none`). `p[i]`, `p + n`, `p - n`, `q - p` (elements), comparisons, `ptr[U](p)`. Gated by `TypeChecker::requireUnsafe` (`unsafe_` depth); only `unsafe fn` signatures mention `ptr`. Runtime `runtime/raw.c`: zeroed memory, panics on a negative count.
+- [x] `with buf = alloc[T](n):` scoped allocation
+  - *Note:* a `ScopeExit` on the `with` scope frees it on every exit (`IRGen::emitScopeExits`, run first in `releaseScopes`).
+- [x] ~~Linear ownership check~~ dropped: raw pointers have no ownership rules (it would need unique/shared/weak pointer kinds); scoped `with`, `defer` and the debug checks cover cleanup
+- [x] `defer`
+  - *Note:* **block** exit, not function exit (Swift/Zig, no run-time list; the same at a function's top level); spec updated. Can't `return`/`break`/`continue`/raise. Its uses are never a variable's last use (`LifetimeWalker`).
+- [x] ~~Non-escape analysis for borrowed pointers~~ dropped with the ownership check; §20 writes its own for `region:`
+- [x] Debug-build generation checks on deref
+  - *Note:* at -O0 (`IRGenOptions::checkPointers`): `alder_raw_alloc_checked` records each block (sorted, 16 bytes of padding each side), `alder_raw_check` on each `p[i]` (freed, before the start, past the end), `alder_raw_free_checked` (twice, not from `alloc`, the middle); freed memory waits in a 64 MiB quarantine. Not thread-safe yet (§22).
+- [x] Tests: run tests calling `strlen`, `memcpy`; debug-check panics
+  - *Note:* `types/unsafe.adr`, `run/unsafe.adr` (`strlen`, `memcpy`, `getenv`, `abs`, -O0 and -O2), `run/panic/pointers.adr` (one per debug check), `codegen/unsafe.adr`.
+
+## §18b. Modules and `import`
+- [x] `import a.b [as c]`, `from a.b import x [as y], ...` (parenthesised lists too); imports only at the top of a file
+  - *Note:* the parser turns `m.name` (and `m.Type` in types) into a `NameExpr`/`NamedTypeExpr` with a `qualifier`, using the file's own imports, so nothing after the resolver knows about modules. `from m import *` is refused.
+- [x] Loader: `a/b.adr` next to the importing file, then the main file's folder, then the standard library (`std/`, `--std-dir=DIR`); each file once; cycles allowed
+  - *Note:* `sema/Modules.cpp` (`loadProgram`, `mergeProgram`); `Program::order` puts each module after its imports, the prelude first. The prelude is a module of its own, seen by every module.
+- [x] Resolver: a scope per module (on top of the prelude's), `from` names bound into it, qualified lookups, `_private` names, no local named like an imported module
+  - *Note:* `Resolver::resolveProgram`: all modules' top-level names first, then each module's body. Then the modules are merged into one `ModuleNode` (dependencies first, so globals initialise in import order) and type-checked and compiled as one program, as before.
+- [x] Codegen: names from imported modules qualified in the IR (`alder.geometry.Point.new`); only the main file's `main` is the entry
+  - *Note:* `Symbol::module`, `IRGen::irName`.
+- [x] `std/math.adr` (constants, `gcd`, `lcm`, `clamp`, `radians`, `degrees`) as the first standard library module
+- [x] The prelude is the module `builtins`: every file can write `builtins.print` to reach a builtin its own names hide (as Python's `builtins`)
+  - *Note:* every parser knows the qualifier `builtins`; `lookupQualified` looks in the prelude module, then the built-in table.
+- [x] Tests: `run/imports.adr` (packages, aliases, same name in two modules, cross-module subclass/interface/static method, private globals, a cycle, `import math`), `types/imports.adr`
+- [ ] Later: unused-import warnings; did-you-mean for `m.nmae`; relative imports (`from . import x`) if packages grow
 
 ## §19. Std in Alder
-- [ ] `std/prelude.adr`, `list.adr`, `string.adr`, `math.adr` implementing all builtins; `list[T]`, `view[T]` as generic std types (§14); `Equatable`/`Comparable`/`Hashable`/`Printable`/`Number` interfaces implemented by built-in types; `Error` hierarchy; `StringBuilder`, `join`
-- [ ] Build `std.bc` with `alderc --emit-bc`; embed into the compiler
-- [ ] Link with `llvm::Linker`; internalize + inline
-- [ ] Lower intrinsics to std functions / dunders
-- [ ] Delete the temporary prelude table (§4) and C print helpers (§6); slim `runtime/core.c`
-- [ ] Tests: full suite unchanged; `-O2` IR shows std inlined
+Builtins move out of the compiler into Alder modules under `std/` (§18b): `std/builtins.adr` (the prelude, also reachable as `builtins.name`) is imported into every module automatically (replacing the temporary prelude table), the rest are imported by name (`import math`).
+- [x] Builtins found by module: `sqrt`, `pow`, `floor`, `ceil` in `math`; `gc_collect` in `gc`; `perftime` in `perf`; the core (`print`, `len`, `range`, `str`, conversions, `abs`/`min`/`max`, `panic`, `Error`, the interfaces) stays in `builtins`
+  - *Note:* still compiled by the compiler: `Resolver::kHomedBuiltins` gives each a home module, and the resolver puts it in that standard library module's scope (only one found in `std/`, so a file of your own named `math` doesn't get them). Used without the import: "`sqrt` is in the `math` module" with the `from` line to add. `Resolver::resolve` (one file, unit tests) still sees them all. Tests and benchmarks import them; benchmarks unchanged.
+- [x] Methods of `string` written in Alder: `startswith`, `endswith`, `find`, `rfind`, `count`, `replace`, `split`, `words`, `lines`, `join`, `strip`, `lstrip`, `rstrip`, `upper`, `lower`, `isspace`, `isdigit`, `isalpha`, `isalnum`; builtins `ord` and `chr`
+  - *Note:* a function in a std module whose first parameter is `self: string` is a method (`FuncDecl::builtinMethod`, set by the resolver, which keeps it out of scope; IR name `alder.builtins.method.split`). `TypeChecker::synthBuiltinMethod` checks the arguments without `self`, then rewrites `s.split(x)` to `split(s, x)`, so codegen, constants and the optimiser see a plain call. `_helpers` are only callable from std methods. Misspellings get "did you mean". `split()` with no argument waits for §25 (optional parameters); `words()` until then. `ord`/`chr`: `alder_str_ord`/`alder_str_chr` (ASCII `chr` returns the shared one-character strings), and in `ConstEval`. Tests: `run/string-methods.adr` (-O0 and -O2), `run/panic/strings.adr`, `types/string-methods.adr`.
+  - Later: these loop over characters through `s[i]` (a call each, and O(n) per index for non-ASCII text); a byte-level view for std code (`unsafe`) would make `find`/`split` as fast as C's `memmem`.
+- [x] Methods of `list` written in Alder: `insert`, `remove`, `index`, `count`, `extend`, `clear`, `reverse`, `sort` (stable merge sort of insertion-sorted runs; 1M ints ≈ the hand-written merge sort benchmark), and the function `sorted`
+  - *Note:* `fn sort[T: Comparable](self: list[T])`: `synthBuiltinMethod` binds the type parameters from the receiver (`unify` with `self`'s type), infers the rest from the arguments, instantiates, then rewrites as for strings. A non-`final` `self` can't take a read-only list ("`xs` is final, but `sort` changes it"). Instances keep their generic's module, so IR names don't clash (`alder.builtins.method.sort[int]`; also fixed for generic classes of imported modules). Prelude functions (`sorted`) are hidden by a local of the same name, like builtins (`Symbol::inPrelude`).
+  - *Note:* a panic inside the standard library is reported at the program's call: generated code stores the call's location in the thread-local `alder_std_caller` when user code calls a std function (one store; `SourceManager::markLibrary` marks std files and `AlderLoc::std` std locations), and `alder_panic` prints that line first, then the std one.
+  - *Note:* fixed on the way: a class that lists a `Self`-using interface (`class P{Comparable}` with `__lt__(self, other: P)`) was refused; the interface's signature is now compared with `Self` as the class.
+  - Later: `xs.sort(key=...)` and `reverse=` need function values and keyword arguments; `min`/`max`/`sum` over lists in Alder.
+- [x] Unused standard library code isn't compiled: IRGen tags std functions (`kLibraryAttr`), and the backend drops the ones nothing calls before optimising, even at -O0 (hello world: 7 functions, not 27)
+- [ ] Maps and sets: `m.get`, `keys`, `values`, `items`, `union`, ... as std methods (`self: map[K, V]`), when the std can reach the map runtime (needs `extern fn` taking a map, or a std-only intrinsic)
+- [ ] Compile speed: cache the non-generic std as bitcode (`alderc --emit-bc`), linked with `llvm::Linker`, internalize + inline; generic std code stays source (checked per program). Only worth it once std is large: today the whole std is checked in a few ms.
+- ~~Lower `print`, `len`, `append`, `pop`, `str`, conversions to std functions; delete the prelude table and C print helpers~~ *Decided against:* these compile to inline IR with fast paths per type (a `list[float]` element is a load; `print` of an `int` is one call), which Alder code over generic types can't match yet. They stay built into the compiler; std in Alder is for everything above them. Revisit if `unsafe` std code ever reaches the same codegen. *Revisited for `append`/`pop`:* moved to the std on the `_list_set_len` primitive with no loss (it's inlined at `-O2`); see §25 and the TODO at the end.
+- [x] Tests: full suite unchanged; benchmarks unchanged (binary_trees 2.03×, merge_sort 1.64×, nbody 1.10×, spectral_norm 1.21×, string_building 4.75×, word_count 2.71×)
 
 ## §20. `region:` arena blocks
-- [ ] Runtime arena stack; `ARENA` flag; RC skipped for arena objects; bulk free at exit
-- [ ] Escape check: return, outer var/container/field, static field
-- [ ] Per-function escape summaries (bottom-up; conservative for recursion and virtual calls)
-- [ ] `copy(x)` and `copy` params as the way out of a region (copy made in normal memory)
-- [ ] Tests: one error test per escape route; hot-loop run test with ~0 RC frees and no leaks
+- [x] Runtime arena stack; `ARENA` flag; RC skipped for arena objects; bulk free at exit
+  - *Note:* `runtime/region.c`. 64 KiB chunks (big objects get their own); arena objects are flagged `ARENA|IMMORTAL`, so the existing RC fast paths skip them and the cycle collector never sees them. Objects holding references (lists, maps, classes with reference fields) are listed and taken apart in reverse at exit; strings and plain-field objects are just dropped with their chunk. A list's element buffer goes in the arena only when one region is running (otherwise an outer region's list could grow into an inner arena). Chunks and the arena record are kept for the next region. Codegen: `alder_region_enter`, a scope with `region` set whose exit (every path, after `finally`) calls `alder_region_exit`; `emitRaise` calls `alder_region_rescue`, which deep-copies the error into normal memory, when the raise leaves a region.
+- [x] Escape check: return, outer var/container/field, static field
+  - *Note:* `src/sema/Regions.cpp`, run by the driver after type checking. Per function, a level for each variable (0 = normal memory, k = the kth region around): the shallowest level the object may be at, the deepest level of anything it reaches, and the level of what it holds; flow-insensitive, iterated to a fixpoint. Also covers map keys, `for ref` variables, nested regions and `ref` arguments.
+- [x] Per-function escape summaries (bottom-up; conservative for recursion and virtual calls)
+  - *Note:* for each parameter (and for "objects made during the call"): which parameters' objects or globals it may be stored in, which `ref` parameters it may be assigned to, and which parameters the result may be or hold. Computed for all functions together to a fixpoint (handles recursion). A method call through a class or interface uses every method of that name; generic code is checked through its instances, which includes the std's list methods.
+- [x] `copy(x)` and `copy` params as the way out of a region (copy made in normal memory)
+  - *Note:* `alder_deep_copy` suspends the arena while copying; a string shared out of the arena (`rt_share`) is copied as well.
+- [x] Tests: one error test per escape route; hot-loop run test with ~0 RC frees and no leaks
+  - *Note:* `types/regions.adr` (15 routes); `run/regions.adr` (1000 region iterations with lists, maps, classes, copies, nested regions, `return`/`break` out of a region, an error caught outside, a `copy` parameter; `--rc-stats` 0 live, also under ASan through lit-asan). A hot loop of 20 objects per iteration ran in 0.14 s instead of 0.24 s; binary_trees with a region 0.36 s instead of 0.60 s (`bench/RESULTS.md`). Map inserts are refused for possibly-region keys even when the key exists already (conservative).
 
-## §21. `@nogc` functions
-- [ ] Check: no managed allocation outside `region:`; only `@nogc` callees; no `spawn`
-- [ ] Codegen emits no RC operations
-- [ ] Tests: error tests; `--emit-llvm` shows no RC calls
+## §21. ~~`@nogc` functions~~
+- Removed on 2026-12-31 with attributes, to come back with them (see the last TODO). It had worked as a mode of the region checker plus `FunctionState::nogc` (no retains or releases in the function), first with name lists for builtins and a blanket allowance for std methods, then briefly with "what does this call count" inferred from callee bodies. The inferred design is recorded in the TODO. What stayed: the escape check's one table of builtin effects (`builtinEffect` in `src/sema/Regions.cpp`: which builtins make new objects and which keep their arguments), in place of the name lists it had used.
 
 ## §22. Threads
 - [ ] Sema: `with threads:`, `spawn` / `spawn daemon` (functions and methods), `thread[T]` with `.join()` / `.done`, `with x:` / `with a, b:`
-- [ ] Errors: region value passed to a non-`copy` `spawn` param; `spawn` in `@nogc`
+- [ ] Errors: region value passed to a non-`copy` `spawn` param
 - [ ] `copy` params on spawned functions: the thread gets a private copy, which is not marked `SHARED` (no locks)
 - [ ] Thread groups in the cleanup stack (joined on every exit path); program group joined after `main`; daemons stopped at exit
 - [ ] `spawn` lowering: closure record + `rt_mark_shared` deep walk + `rt_spawn`
@@ -351,9 +401,11 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
 - [ ] `FROZEN`/`IMMORTAL` objects: no locks, and the deep-mark walk stops at them (frozen objects get atomic RC only)
 - [ ] Raising spawned functions: `join()` has the function's `raises`; error if a raising thread's handle is never joined; error on `spawn daemon` of a raising function; a panic in any thread stops the program
 - [ ] `std/thread.adr`: `channel[T]` (send/recv/close, iterable)
+- [ ] Atomics for lock-free code (in `unsafe`), as the std module `atomic` (`std/atomic.adr`; the operations are builtins homed there like `math.sqrt`, via `kHomedBuiltins`): `load`/`store`/`swap`/`cas`/`add`/`sub` on `int`, `bool` and `ptr[T]` fields and pointer targets, with an optional memory order from the module's constants `RELAXED`/`ACQUIRE`/`RELEASE`/`ACQ_REL`/`SEQ_CST` (default `SEQ_CST`; must be a constant; orders invalid for the operation are errors), lowered to LLVM `load atomic`/`store atomic`/`atomicrmw`/`cmpxchg`
+- [ ] Std: a lock-free single-producer/single-consumer queue (`SpscQueue[T]`, ring buffer) and a multi-producer queue (Michael–Scott on `ptr` nodes) written with atomics, as the proof the primitives are enough (they need automatic locking turned off for their objects: `@nolock`, waiting on attributes, last TODO); tested under `--sanitize=thread`
 - [ ] Tests: exact N×M counters (list, field, static); `with x:` check-then-act; early return still joins; background vs daemon exit behaviour; error re-raise; `spawn obj.method()`; no lock calls in non-spawning code or on `final`/`const` reads; `join()` semantics; error tests; full thread suite under `--sanitize=thread`
 
-## §23. Performance passes & attributes
+## §23. Performance passes
 - [ ] Escape analysis → stack allocation of non-escaping class instances and lists (reuses the §18/§20 escape analysis)
 - [ ] RC optimiser: hand over (no count) on last use; remove matching retain/release pairs; borrowed loop variables and `match` bindings (both retain now, even when the list or subject outlives them; see `codegen/optionals.adr`)
 - [ ] Whole-program devirtualisation: methods without overrides are called directly; class-hierarchy analysis for interface calls with one implementer
@@ -361,24 +413,51 @@ Design in Alder.md, "Maps and sets": `map[K, V]` and `set[T]` are hash tables; `
 - [ ] Unpacking a large struct tuple element that neither the tuple nor the new name changes reads it in place instead of copying (moved from §13)
 - [ ] Type-specialised maps and sets: hashing, probing and key comparison generated inline per key type, like list element access (§8b calls the runtime, which switches on the key kind); cached string hashes
 - [ ] Fast per-thread size-class allocator in `runtime/core.c`
-- [ ] Attributes: `@inline`, `@noinline`, `@cold` (LLVM function attributes), `@unchecked` (no bounds/overflow checks), `@fastmath` (fast-math flags)
-- [ ] Tests: `--emit-llvm` checks for each optimisation and attribute; `--rc-stats` shows fewer allocations for non-escaping objects; `bench/` compared with the §9 baseline (target ≤ ~1.5× C++)
+- [ ] Tests: `--emit-llvm` checks for each optimisation; `--rc-stats` shows fewer allocations for non-escaping objects; `bench/` compared with the §9 baseline (target ≤ ~1.5× C++)
 
 ## §24. Optimization, debug info, cleanup
 - [ ] `-O0..3` via `PassBuilder`
 - [ ] `-g` with `DIBuilder` (lines, locals, class types)
 - [ ] Port remaining legacy behaviours; delete `legacy/`
 - [ ] Update `README.md`, `Alder.md`, VS Code grammar (`alder-vscode/syntaxes/alder.tmLanguage.json`)
-  - *Note:* the VS Code grammar was rewritten for the new syntax after §3 (v0.2.0): every keyword, types in all annotation positions (`int{32}`, `list[T]`, `T?`, generics and constraints, class headers, `raises`, `except`), attributes, and the literal forms. Here it only needs a final pass for anything added later.
+  - *Note:* the VS Code grammar was rewritten for the new syntax after §3 (v0.2.0): every keyword, types in all annotation positions (`int{32}`, `list[T]`, `T?`, generics and constraints, class headers, `raises`, `except`), and the literal forms. Here it only needs a final pass for anything added later.
 - [ ] Tests: full suite identical at `-O0` and `-O2`
 
 ## §25. Optional parameters
-- [ ] Syntax: `fn greet(name: string, greeting: string = "hello") -> void`. A default can be given only to trailing parameters (an error points at the first parameter without one after a default). Parser, AST (`Param::defaultValue`), `--dump-ast`.
-- [ ] Defaults are evaluated **at each call** that omits the argument, not once at definition. This avoids Python's shared mutable default (`def f(xs=[])`): every call gets a fresh `[]`. A default may refer to earlier parameters (`fn slice(xs: list[int], stop: int = len(xs))`) and to globals and constants.
-- [ ] Rules: `ref` parameters can't have a default (there's no caller variable to refer to). `final` and `copy` parameters can. A default must have the parameter's type (same inference as a variable's initialiser, so `x: float = 1` is fine).
-- [ ] Calls: fewer arguments than parameters is allowed down to the number without defaults. Errors name the missing parameter ("`greet` needs `name`") or the extra argument.
+- [x] Syntax: `fn greet(name: string, greeting: string = "hello") -> void`. A default can be given only to trailing parameters (an error points at the first parameter without one after a default). Parser, AST (`Param::defaultValue`), `--dump-ast`.
+  - *Note:* done early (during §21), because `xs.pop()`/`xs.pop(i)` moved to the std as one method. Along with it, `-> void` became optional: a function without `->` returns nothing (`Parser::parseFunc`; `return x` in one gets "has no return type … `-> int`").
+- [x] Defaults are evaluated **at each call** that omits the argument, not once at definition. This avoids Python's shared mutable default (`def f(xs=[])`): every call gets a fresh `[]`. A default may refer to earlier parameters (`fn slice(xs: list[int], stop: int = len(xs))`) and to globals and constants.
+  - *Note:* globals, constants and functions work. Earlier parameters don't yet: the default is resolved outside the function and cloned into the call, so a parameter name would mean nothing there; it's an error ("a default can't use the parameter `xs`"). Supporting them means binding the earlier arguments to temporaries at the call.
+- [x] Rules: `ref` parameters can't have a default (there's no caller variable to refer to). `final` and `copy` parameters can. A default must have the parameter's type (same inference as a variable's initialiser, so `x: float = 1` is fine).
+- [x] Calls: fewer arguments than parameters is allowed down to the number without defaults. Errors name the missing parameter ("`greet` needs `name`") or the extra argument.
+  - *Note:* the count error is the existing "`greet` takes 1 to 2 arguments, but 3 were given"; naming the missing parameter is still to do. A default whose own check failed isn't reported again at each call (`TypeChecker::badDefaults_`).
 - [ ] Keyword arguments: `greet("ann", greeting="hi")`, so a later default can be given without the ones before it. They come after positional arguments, each parameter at most once. They work for any parameter, not just ones with defaults.
 - [ ] Interaction with other features: methods (§10, incl. `self`), generics (§14, a default's type is checked per instantiation), `spawn f(...)` (§22), interfaces (a method's defaults must match the interface's), function values if added later.
-- [ ] Codegen: the caller fills in omitted arguments by emitting the default expression in the callee's parameter scope, so `ref`/borrowing/ownership rules apply to it as to any argument. No runtime cost when every argument is given.
+- [x] Codegen: the caller fills in omitted arguments by emitting the default expression in the callee's parameter scope, so `ref`/borrowing/ownership rules apply to it as to any argument. No runtime cost when every argument is given.
+  - *Note:* done in the type checker instead: `checkArgs` appends a clone of each missing default (`Cloner::cloneExpr`, via `Signature::defaults`) to the call, so codegen, `ConstEval` and the region check all see an ordinary argument.
 - [ ] Docs: `Alder.md` functions section (defaults, keyword arguments, per-call evaluation vs Python), VS Code grammar for `name=` in calls
+- [ ] Std: `s.split()` with no separator splits on whitespace (as Python; `words()` until then), `s.strip(chars)`, `s.find(sub, start)`, ~~`xs.pop()`/`xs.pop(i)` as one std method~~ (done)
+  - *Note:* `append` and `pop` are now Alder in `std/builtins.adr`, on one std-only primitive `_list_set_len(xs, n)` (growing zero-fills the new slots, inline; shrinking calls `alder_list_truncate`, which releases what the dropped elements held). The compiler's own `append`/`pop` (type checking, codegen, `ConstEval`, the region checker) is gone. Benchmarks unchanged: at `-O2` the std `append` inlines to the old code. Std methods also see only std names when resolved (`Resolver::stdOnly_`), and a method whose list settles `T` checks its arguments against it ("argument 1 (`x`) should be `int`").
 - [ ] Tests: parser (defaults, keyword args, errors for non-trailing defaults); type checker (default type mismatch, `ref` with default, missing/extra/duplicate/unknown keyword arguments, default referring to an earlier parameter); run tests (omitted args, keyword args out of order, mutable default is fresh per call with `--rc-stats` balanced)
+
+## §26. Conditional expressions (requested)
+- [x] Syntax: Python's `a if cond else b`, binding looser than `or`; the condition is an operator expression, the `else` side may be another conditional (right-associative). `ConditionalExpr`; `--dump-ast` prints `(if cond a b)`.
+  - *Note:* `Parser::parseExpr` handles it at the lowest precedence on top of `parseBinary` (the old operator loop); a missing `else` is "expected `else` in the conditional expression `a if condition else b`".
+- [x] Types: the condition is a `bool`; with an expected type each side is checked against it; otherwise a side that isn't an adaptable literal decides (two number literals give `float` if either is one), `none` on one side makes it optional, and a class with its base gives the base. Different types are one error naming both.
+  - *Note:* `TypeChecker::synthConditional`, and a case at the top of `checkExpr`. `readOnlyReason` looks at both sides, so a `final` side makes the new variable read-only, as plain assignment does. Both constant evaluators handle it.
+- [x] Codegen: a branch per side, each with its own temporaries scope (`FullExpr`) and producing an owned value of the result type (a variable's last use is handed over), joined by a phi.
+  - *Note:* `IRGen::emitConditional`. The region escape check and its summaries treat it as either side.
+- [x] Tests: `parse/precedence.adr` (5 forms), `run/conditional.adr` (chains, literal adaptation, optionals, base classes, side effects only on the chosen side, constants; `--rc-stats` 0 live, -O2, ASan), `types/conditional.adr` (6 errors, plus a region escape), ParserTest (missing `else`).
+
+## TODO
+- [ ] Builtins still special-cased by name in the compiler (`print`, `len`, `str`, `range`, `copy`, map and set methods): move them to the std where a primitive makes that cheap, as was done for `append`/`pop`. The escape check describes the ones left in one table (`builtinEffect`); everything written in Alder it reads from the body.
+- [ ] **Attributes (`@`), last.** Removed on 2026-12-31 until there's a modular design, so the set can be extended without changing the compiler. Everything below was implemented or planned before that, and is to be thought through again on top of the design.
+  - [ ] **The design.** Options to weigh: attributes declared in the standard library (`attribute nogc` with a documented contract the compiler hooks onto), so the set is defined in Alder and an unknown one is an error that points there; user attributes that are just markers, readable by compile-time code (`ConstEval`) or by checks written as compile-time functions; a small, stable set of compiler hooks (code generation, a checking pass, LLVM function attributes) that a std-declared attribute maps onto. Where attributes may go (functions, methods, classes, blocks?), whether they take arguments (`@inline(always)`?), and how they interact with generics (checked per copy) and overrides (must an override repeat it?). The same question applies to the parameter modifiers (`final`, `copy`, `ref`), keywords with fixed meanings today.
+  - [ ] `@nogc` (was §21, implemented then removed): no reference counting in the function. Decided design: no marks or name lists; work out what each function counts from its body (a summary fact per function and generic copy, like the escape summaries: which parameters' objects, objects made during the call, objects it isn't given), with one table for the primitives that have no Alder body. A `@nogc` function may then call anything whose counting touches only objects made in its own `region:` blocks; std code gets no exemption (`append` on a `list[float]` counts nothing, on a `list[string]` it counts). Its own rules: no reference results, no errors (`raise`/`raises`/`try`/`except`), no `copy`, no `spawn`, no assigning over references held by outside objects, `ref` params, globals or static fields. Codegen emits no retains or releases in it. binary_trees with it on `check` plus a region was 1.17× C++.
+  - [ ] `@pure` (was §16, implemented then removed): the function has no side effects, checked at the function itself with the purity analysis constants use (note chain "calls X (line N)"), so a later edit can't silently break `const`s elsewhere. Mainly for library code.
+  - [ ] `@perftime` (was §9, implemented then removed): time every call of a function, in the same table as `with perftime(...)` (a wrapper around `alder.f.body`, so every `return` is timed and recursion counts each call); compiled away by `--no-perftime`.
+  - [ ] `@nolock` (planned for §22): on a class, its objects are never locked (field access takes no lock even when `SHARED`; `with x:` on one is an error); on a function, its statements take no automatic locks. Only in `unsafe` code and the std, since the compiler can't check it. For the std's lock-free queues, built with the `atomic` module.
+  - [ ] `@inline` / `@noinline` (planned for §23): always / never inline the function (LLVM `alwaysinline` / `noinline`).
+  - [ ] `@cold` (planned for §23): rarely called, such as error paths; kept out of the hot code (LLVM `cold`).
+  - [ ] `@unchecked` (planned for §23): no bounds or overflow checks inside the function; only where indexes are proven safe.
+  - [ ] `@fastmath` (planned for §23): the compiler may reorder floating-point maths (fast-math flags; enables SIMD; results may differ in the last bits).

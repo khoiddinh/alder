@@ -17,4 +17,5 @@ fn main() -> void:
 # CHECK:      1
 # CHECK-NEXT: panic: pop from an empty list
 # CHECK-NEXT:   at Stack.pop ({{.*}}method.adr:9)
+# CHECK-NEXT:   in the standard library's pop[{{.*}}] ({{.*}}builtins.adr:{{[0-9]+}})
 # CHECK-NEXT: exit code: 101

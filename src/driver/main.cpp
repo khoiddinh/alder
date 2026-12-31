@@ -6,14 +6,18 @@
 #include "lex/Lexer.h"
 #include "parse/ASTPrinter.h"
 #include "parse/Parser.h"
+#include "sema/Modules.h"
 #include "sema/Prelude.h"
+#include "sema/Regions.h"
 #include "sema/Resolver.h"
 #include "sema/TypeChecker.h"
 #include "sema/TypeDumper.h"
 
 #include <llvm/IR/LLVMContext.h>
 
+#include <cstdlib>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +38,9 @@ struct Options {
     bool rcStats = false;
     bool perftime = true;
     bool sanitizeAddress = false;
+    std::map<std::string, std::string> defines; // -D NAME=value
+    int64_t constSteps = 10'000'000;
+    std::string stdDir = ALDER_STD_DIR; // where `import` looks after the importing file's folder
 };
 
 void printUsage(std::ostream& os) {
@@ -49,7 +56,10 @@ void printUsage(std::ostream& os) {
           "  --sanitize=address\n"
           "                   build with AddressSanitizer (catches memory errors at run time)\n"
           "  --rc-stats       at exit, print how many heap objects were allocated and freed\n"
-          "  --no-perftime    compile `@perftime` and `with perftime(...)` away\n"
+          "  --no-perftime    compile `with perftime(...)` away\n"
+          "  -D NAME=value    set the top-level `const NAME` to `value` (of the same type)\n"
+          "  --const-steps=N  how long computing a `const` may run (default 10000000 steps)\n"
+          "  --std-dir=DIR    where the standard library's modules are\n"
           "\n"
           "debugging:\n"
           "  --dump-tokens    print the token stream and stop\n"
@@ -98,6 +108,34 @@ std::variant<Options, Exit> parseArgs(int argc, char* argv[]) {
             opts.sanitizeAddress = true;
         } else if (arg.size() == 3 && arg.starts_with("-O") && arg[2] >= '0' && arg[2] <= '3') {
             opts.optLevel = static_cast<unsigned>(arg[2] - '0');
+        } else if (arg == "-D" || (arg.starts_with("-D") && arg.size() > 2)) {
+            std::string def;
+            if (arg == "-D") {
+                if (i + 1 >= argc) {
+                    std::cerr << "alderc: error: '-D' needs NAME=value\n";
+                    return Exit{1};
+                }
+                def = argv[++i];
+            } else {
+                def = std::string(arg.substr(2));
+            }
+            size_t eq = def.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                std::cerr << "alderc: error: '-D " << def << "' should be NAME=value\n";
+                return Exit{1};
+            }
+            opts.defines[def.substr(0, eq)] = def.substr(eq + 1);
+        } else if (arg.starts_with("--std-dir=")) {
+            opts.stdDir = std::string(arg.substr(10));
+        } else if (arg.starts_with("--const-steps=")) {
+            std::string n(arg.substr(14));
+            char* end = nullptr;
+            long long steps = std::strtoll(n.c_str(), &end, 10);
+            if (n.empty() || *end || steps <= 0) {
+                std::cerr << "alderc: error: '--const-steps' needs a positive number\n";
+                return Exit{1};
+            }
+            opts.constSteps = steps;
         } else if (arg == "-o") {
             if (i + 1 >= argc) {
                 std::cerr << "alderc: error: '-o' needs a file name\n";
@@ -143,47 +181,67 @@ int main(int argc, char* argv[]) {
     alder::DiagnosticEngine diags(sources);
     diags.setUseColor(isatty(STDERR_FILENO));
 
-    std::expected<alder::FileID, std::string> file = sources.addFile(opts.inputPath);
-    if (!file) {
-        diags.error(file.error());
-        diags.printAll(std::cerr);
-        return 1;
-    }
-
-    alder::Lexer lexer(sources, *file, diags);
-    std::vector<alder::Token> tokens = lexer.lexAll();
-
     if (opts.dumpTokens) {
-        dumpTokens(sources, tokens);
+        std::expected<alder::FileID, std::string> file = sources.addFile(opts.inputPath);
+        if (!file) {
+            diags.error(file.error());
+            diags.printAll(std::cerr);
+            return 1;
+        }
+        alder::Lexer lexer(sources, *file, diags);
+        dumpTokens(sources, lexer.lexAll());
         diags.printAll(std::cerr);
         return diags.hasErrors() ? 1 : 0;
     }
 
+    // The main file and every module it imports, each parsed once.
     alder::ASTContext ast;
-    alder::Parser parser(std::move(tokens), ast, diags);
-    alder::ModuleNode* module = parser.parseModule();
+    std::expected<alder::Program, std::string> program =
+        alder::loadProgram(opts.inputPath, {opts.stdDir}, sources, ast, diags);
+    if (!program) {
+        diags.error(program.error());
+        diags.printAll(std::cerr);
+        return 1;
+    }
+    alder::ModuleNode* module = program->units[program->main].node;
+    alder::FileID mainFile = module->span.file;
+    std::vector<alder::Node*> mainImports;
+    for (alder::Node* item : module->items)
+        if (llvm::isa<alder::ImportDecl>(item)) mainImports.push_back(item);
 
     // Name resolution only runs on a clean parse: a partial tree would produce misleading
-    // "not defined" errors for declarations that failed to parse.
+    // "not defined" errors for declarations that failed to parse. Then the modules become one.
     alder::SymbolTable symbols;
     if (!opts.stopAfterParse && !diags.hasErrors()) {
-        alder::addPrelude(module, sources, ast, diags);
-        alder::Resolver(symbols, diags, sources).resolve(module);
+        alder::Resolver(symbols, diags, sources).resolveProgram(*program);
+        alder::mergeProgram(*program);
     }
+    // What the dumps show: the main file's own declarations (and the copies of its generics).
+    auto mainView = [&](bool withImports) {
+        auto* view = ast.make<alder::ModuleNode>(module->span);
+        if (withImports) view->items = mainImports;
+        for (alder::Node* item : module->items)
+            if (item->span.file == mainFile && !llvm::isa<alder::ImportDecl>(item)) view->items.push_back(item);
+        return view;
+    };
 
     // Type checking needs every name resolved; after resolver errors it would mostly repeat them.
     alder::TypeContext types;
     alder::TypeChecker checker(types, diags, sources, &ast, &symbols);
+    checker.setDefines(opts.defines);
+    checker.setConstStepLimit(opts.constSteps);
     if (!opts.stopAfterParse && !diags.hasErrors()) checker.check(module);
+    // Objects made in a `region:` mustn't outlive it (needs the types, and every generic copy).
+    if (!opts.stopAfterParse && !diags.hasErrors()) alder::checkRegions(module, checker, sources, diags);
 
     if (opts.dumpTypes) {
-        std::cout << alder::TypeDumper(sources).dump(module);
+        std::cout << alder::TypeDumper(sources).dump(mainView(false));
         diags.printAll(std::cerr);
         return diags.hasErrors() ? 1 : 0;
     }
 
     if (opts.dumpAst) {
-        std::cout << alder::ASTPrinter().print(module);
+        std::cout << alder::ASTPrinter().print(mainView(true));
         diags.printAll(std::cerr);
         return diags.hasErrors() ? 1 : 0;
     }
@@ -213,9 +271,12 @@ int main(int argc, char* argv[]) {
     }
 
     llvm::LLVMContext context;
-    std::unique_ptr<llvm::Module> ir =
-        alder::IRGen(context, diags, sources, checker, {.rcStats = opts.rcStats, .perftime = opts.perftime})
-            .generate(module, backend->createModule(opts.inputPath, context));
+    std::unique_ptr<llvm::Module> ir = alder::IRGen(context, diags, sources, checker,
+                                                    {.rcStats = opts.rcStats,
+                                                     .perftime = opts.perftime,
+                                                     .checkOverflow = opts.optLevel == 0,
+                                                     .checkPointers = opts.optLevel == 0})
+                                           .generate(module, backend->createModule(opts.inputPath, context));
     diags.printAll(std::cerr);
     if (!ir) return 1;
     if (std::expected<void, std::string> done = backend->emit(*ir); !done) {

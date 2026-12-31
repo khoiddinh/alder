@@ -82,7 +82,7 @@ static void run_ints(int ordered) {
     alder_map_iter_init(m, &it);
     void* kp; void* vp;
     int64_t count = 0, prev = INT64_MIN;
-    AlderLoc loc = {"f", "f", 1};
+    AlderLoc loc = {"f", "f", 1, 0};
     while (alder_map_next(m, &it, &kp, &vp, &loc)) {
         int64_t k = *(int64_t*)kp;
         assert(present[k + N / 2]);

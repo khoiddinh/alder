@@ -1,0 +1,48 @@
+# Default parameter values and functions without `-> T`. A default is filled in by the
+# caller at each call that leaves the argument out (so a `[]` default is a fresh list every
+# time); it works for functions, methods, generic functions, the standard library's
+# `pop(i = -1)`, and in constants. A function without `->` returns nothing.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+# RUN: %alderc -O2 %s -o %t2 && %t2 | %FileCheck %s --check-prefix=OUT
+
+GREETING = "hello"
+
+fn greet(name: string, greeting: string = GREETING, times: int = 1) -> string:
+    out = ""
+    for i in range(times):
+        out += greeting + " " + name + ";"
+    return out
+
+fn fresh(xs: list[int] = []) -> int:
+    xs.append(1)
+    return len(xs)
+
+fn first[T](xs: list[T], i: int = 0) -> T:
+    return xs[i]
+
+class C:
+    n: int = 0
+    fn bump(self, by: int = 1) -> int:
+        self.n += by
+        return self.n
+
+const K = greet("c", "hi")
+
+fn main():
+    print(greet("ann"), greet("bo", "hey"), greet("cy", "yo", 2))
+    print(fresh(), fresh(), first([4, 5]), first(["a", "b"], 1))
+    c = C()
+    print(c.bump(), c.bump(10), K)
+    xs = [1, 2, 3]
+    print(xs.pop(), xs.pop(0), xs)
+
+# CHECK:      hello ann; hey bo; yo cy;yo cy;
+# CHECK-NEXT: 1 1 4 b
+# CHECK-NEXT: 1 11 hi c;
+# CHECK-NEXT: 3 1 [2]
+# CHECK-NEXT: rc-stats: {{[0-9]+}} allocated, [[N:[0-9]+]] freed, 0 live
+# OUT:      hello ann; hey bo; yo cy;yo cy;
+# OUT-NEXT: 1 1 4 b
+# OUT-NEXT: 1 11 hi c;
+# OUT-NEXT: 3 1 [2]

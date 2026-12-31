@@ -236,10 +236,10 @@ TEST(ParserTest, BlocksForMemoryAndThreads) {
 
 // ---- declarations ----
 
-TEST(ParserTest, FunctionsAndAttributes) {
-    EXPECT_EQ(dump("@nogc\n@inline\nfn f() -> void: pass\n@pure fn g(x: int) -> int:\n    return x\n"
+TEST(ParserTest, Functions) {
+    EXPECT_EQ(dump("fn f() -> void: pass\nfn g(x: int) -> int:\n    return x\n"
                    "extern fn strlen(s: ptr[uint{8}]) -> int\nunsafe fn h() -> void: pass\n"),
-              "@nogc @inline fn f() -> void\n  pass\n@pure fn g(x: int) -> int\n  return x\n"
+              "fn f() -> void\n  pass\nfn g(x: int) -> int\n  return x\n"
               "extern fn strlen(s: ptr[uint{8}]) -> int\nunsafe fn h() -> void\n  pass\n");
 }
 
@@ -281,12 +281,12 @@ TEST(ParserTest, ClassBody) {
                    "    fn __init__(self, name: string) -> void:\n        self.name = name\n"
                    "    fn __str__(final self) -> string:\n        return self.name\n"
                    "    static fn make() -> Animal:\n        return Animal(\"x\")\n"
-                   "    @inline\n    fn legs2(final self) -> int: return self.legs * 2\n"),
+                   "    fn legs2(final self) -> int: return self.legs * 2\n"),
               "class Animal{Printable}\n  field name: string\n  field legs: int = 4\n  static field count: int = 0\n"
               "  fn __init__(self, name: string) -> void\n    assign (. self name) = name\n"
               "  fn __str__(final self) -> string\n    return (. self name)\n"
               "  static fn make() -> Animal\n    return (call Animal \"x\")\n"
-              "  @inline fn legs2(final self) -> int\n    return (* (. self legs) 2)\n");
+              "  fn legs2(final self) -> int\n    return (* (. self legs) 2)\n");
 }
 
 TEST(ParserTest, StructHeaderForms) {
@@ -362,8 +362,11 @@ TEST(ParserTest, ErrorMessages) {
         auto p = parseModule(src);
         return p->errors().empty() ? std::string("<none>") : p->errors()[0];
     };
-    EXPECT_EQ(first("fn f():\n    pass\n"),
-              "expected '->' and a return type, found ':' (write `-> void` if the function returns nothing)");
+    EXPECT_EQ(first("fn f():\n    pass\n"), "<none>"); // no `->`: returns nothing
+    EXPECT_EQ(first("fn f(x: int = 1, y: int) -> void: pass\n"),
+              "parameter `y` needs a default, because one before it has one");
+    EXPECT_EQ(first("fn f(ref x: int = 1): pass\n"),
+              "a `ref` parameter can't have a default: there'd be no variable to change");
     EXPECT_EQ(first("fn f(x) -> void: pass\n"), "parameter `x` needs a type, like `x: int`");
     EXPECT_EQ(first("print(1)\n"), "only declarations can appear at the top level of a file");
     EXPECT_EQ(first("fn f() -> void:\n    fn g() -> void: pass\n"),
@@ -378,7 +381,8 @@ TEST(ParserTest, ErrorMessages) {
     EXPECT_EQ(first("class C(A, B): pass\n"),
               "a class can have only one base class; list interfaces in `{...}` after it, like "
               "`class Dog(Animal){Shape}:`");
-    EXPECT_EQ(first("@inline\nx = 1\n"), "attributes like `@inline` must come right before a `fn`");
+    EXPECT_EQ(first("fn f():\n    x = 1 if c\n"),
+              "expected `else` in the conditional expression `a if condition else b`, found end of line");
     EXPECT_EQ(first("fn f() -> void:\n    match x:\n        case 1 + 2: pass\n"),
               "expected ':' after the pattern; a `case` pattern is a single literal, a name, `none` or `_`");
     EXPECT_EQ(first("fn f() -> void:\n    if x\n        pass\n"), "expected ':' to start a block, found end of line");

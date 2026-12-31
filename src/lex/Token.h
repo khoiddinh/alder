@@ -42,7 +42,9 @@ namespace alder {
     KEYWORD(KwFinally, "finally")     \
     KEYWORD(KwFn, "fn")               \
     KEYWORD(KwFor, "for")             \
+    KEYWORD(KwFrom, "from")           \
     KEYWORD(KwIf, "if")               \
+    KEYWORD(KwImport, "import")       \
     KEYWORD(KwIn, "in")               \
     KEYWORD(KwInterface, "interface") \
     KEYWORD(KwMatch, "match")         \
@@ -76,7 +78,6 @@ namespace alder {
     X(Dot, "dot")                               \
     X(Arrow, "arrow")                           \
     X(Question, "question")                     \
-    X(At, "at")                                 \
     X(Assign, "assign")                         \
     X(Plus, "plus")                             \
     X(Minus, "minus")                           \

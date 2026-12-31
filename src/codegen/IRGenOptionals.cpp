@@ -14,7 +14,10 @@ using llvm::cast;
 using llvm::dyn_cast;
 using llvm::isa;
 
-bool IRGen::isNullable(const Type* optional) { return isCounted(optional->elem) && !isRecord(optional->elem); }
+bool IRGen::isNullable(const Type* optional) {
+    const Type* e = optional->elem;
+    return (isCounted(e) && !isRecord(e)) || e->is(TypeKind::Ptr); // a pointer: null is `none`
+}
 
 llvm::Value* IRGen::isSome(llvm::Value* value, const Type* optional) {
     if (!isNullable(optional)) return builder_.CreateExtractValue(value, 0, "some");

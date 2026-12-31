@@ -11,7 +11,11 @@
         "id": "alder",
         "aliases": ["Alder", "alder"],
         "extensions": [".adr"],
-        "configuration": "./language-configuration.json"
+        "configuration": "./language-configuration.json",
+        "icon": {
+            "light": "./icons/alder-light.svg",
+            "dark": "./icons/alder-dark.svg"
+        }
       }
     ],
     "configurationDefaults": {

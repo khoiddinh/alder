@@ -1,0 +1,4 @@
+# Timing code: `with perftime("label"):` times a block, and prints a table of every label's
+# totals when the program ends.
+#
+# `perftime` is built into the compiler.

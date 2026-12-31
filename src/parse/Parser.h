@@ -5,6 +5,8 @@
 #include "parse/AST.h"
 
 #include <optional>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace alder {
@@ -48,11 +50,20 @@ private:
     void synchronize();
     void skipIndentedBlock();
 
+    // ---- imports ----
+    ImportDecl* parseImport();
+    /// At an identifier: how many identifiers long the `a.b` prefix naming an imported module
+    /// is (the longest; 0 if none), and the prefix itself.
+    size_t qualifierLength(std::string& qualifier) const;
+    /// Consume `module.` (the prefix `qualifierLength` found) and the name after it.
+    const Token& takeQualified(size_t length, const std::string& qualifier, SourceSpan start);
+    std::set<std::string> qualifiers_; // what this file's plain `import`s are known by
+    bool pastImports_ = false;
+
     // ---- declarations ----
     Node* parseTopLevelItem();
-    std::vector<Attribute> parseAttributes();
     enum class BodyRule { Required, Extern, InterfaceMethod };
-    FuncDecl* parseFunc(std::vector<Attribute> attrs, bool isStatic, BodyRule rule);
+    FuncDecl* parseFunc(bool isStatic, BodyRule rule);
     std::vector<TypeParam> parseTypeParams();
     Param parseParam();
     ClassDecl* parseClass();
@@ -84,7 +95,10 @@ private:
     std::vector<TypeExpr*> parseTypeList();
 
     // ---- expressions ----
+    /// An expression; at the lowest precedence, including a conditional `a if c else b`.
     Expr* parseExpr(int minPrecedence = 0);
+    /// Operators only: no conditional at the top (the condition of one).
+    Expr* parseBinary(int minPrecedence);
     /// An expression, or a bare tuple `a, b, ...` (after `return` and on the right of `=`).
     Expr* parseExprOrTuple();
     Expr* parsePrefix();

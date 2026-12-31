@@ -1,0 +1,39 @@
+# What a conditional expression `a if cond else b` can't be: two sides of different types,
+# `none` on both sides with no declared type, a non-`bool` condition, a side with no value, or
+# a side that doesn't fit the declared type. A side made in a `region:` can't escape it.
+#
+# RUN: split-file %s %t
+# RUN: not %alderc --dump-types %t/errors.adr 2>&1 >/dev/null | %FileCheck %s
+# RUN: not %alderc --dump-types %t/region.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=REGION
+
+#--- errors.adr
+fn nothing():
+    pass
+
+fn main():
+    c = true
+    a = none if c else none
+    b = 1 if c else "one"
+    d = 1 if 5 else 2
+    e = nothing() if c else 1
+    f: string = "x" if c else 3
+    g = "s" if c else [1]
+    print(a, b, d, e, f, g)
+# CHECK: errors.adr:6:9: error: can't tell the type of this from `none` alone
+# CHECK: errors.adr:7:9: error: the two sides of `... if ... else ...` have different types: `int` and `string`
+# CHECK: errors.adr:8:14: error: the condition of `... if ... else ...` must be a `bool`, but this is `int`
+# CHECK: errors.adr:9:9: error: this produces no value (`void`), so it can't be a side of `... if ... else ...`
+# CHECK: errors.adr:10:31: error: the value of `f` should be `string`, but it's `int`
+# CHECK: errors.adr:11:9: error: the two sides of `... if ... else ...` have different types: `string` and `list[int]`
+# CHECK: 6 errors generated.
+
+#--- region.adr
+fn main():
+    c = true
+    keep: list[int] = []
+    region:
+        h = [1]
+        keep = h if c else [2]
+    print(keep)
+# REGION: region.adr:6:9: error: `h if c else [2]` may be made in this `region:`, so it can't be assigned to `keep`, declared outside it
+# REGION: 1 error generated.

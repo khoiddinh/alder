@@ -129,8 +129,10 @@ void TypeChecker::checkClassRules(ClassDecl* cls) {
         auto* idecl = dyn_cast_or_null<InterfaceDecl>(iface->decl);
         if (!idecl || !idecl->typeParams.empty()) continue;
         SourceSpan at = k < cls->interfaces.size() ? cls->interfaces[k]->span : cls->nameSpan;
+        Bindings selfIs; // `Self` in the interface is this class
+        if (iface->selfType) selfIs[iface->selfType] = typeOfSymbol(sym);
         for (FuncDecl* req : idecl->methods) {
-            const Signature& wanted = signature(req);
+            const Signature& wanted = substitute(signature(req), selfIs);
             Symbol* found = sym->findMember(req->name);
             auto* fn = found ? dyn_cast_or_null<FuncDecl>(found->decl) : nullptr;
             if (!fn || found->kind != SymbolKind::Method || fn->isStatic) {

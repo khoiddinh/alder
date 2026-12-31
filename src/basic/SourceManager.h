@@ -59,11 +59,17 @@ public:
 
     uint32_t lineCount(FileID file) const;
 
+    /// A file of the standard library: a panic in its code is reported at the program's call
+    /// into it.
+    void markLibrary(FileID file) { buffers_.at(file.value).library = true; }
+    bool isLibrary(FileID file) const { return file.value < buffers_.size() && buffers_[file.value].library; }
+
 private:
     struct Buffer {
         std::string name;
         std::string text;
         std::vector<uint32_t> lineStarts; // byte offset where each line begins
+        bool library = false;
     };
 
     const Buffer& buffer(FileID file) const;

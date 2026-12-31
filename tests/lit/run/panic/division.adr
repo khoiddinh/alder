@@ -1,7 +1,9 @@
 # Panics print the message and where they happened, then exit with code 101. Output already
 # printed is flushed first.
 #
-# RUN: %alderc %s -o %t
+# `MIN / -1` overflows: it wraps in an optimised build (and panics at -O0, see overflow.adr).
+#
+# RUN: %alderc -O2 %s -o %t
 # RUN: %exitcode %t 2>&1 | %FileCheck %s
 
 fn divide(a: int, b: int) -> int:
@@ -16,6 +18,6 @@ fn main() -> void:
 # CHECK:      before
 # CHECK-NEXT: -9223372036854775808
 # CHECK-NEXT: panic: division by zero
-# CHECK-NEXT:   at divide ({{.*}}division.adr:8)
+# CHECK-NEXT:   at divide ({{.*}}division.adr:10)
 # CHECK-NEXT: exit code: 101
 # CHECK-NOT:  after

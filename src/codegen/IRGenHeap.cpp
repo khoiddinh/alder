@@ -181,6 +181,7 @@ IRGen::Sequence IRGen::sequence(llvm::Value* seqValue, const Type* seqType, llvm
 
 llvm::Value* IRGen::elementAddress(llvm::Value* seqValue, const Type* seqType, llvm::Value* index,
                                    const Type* indexType, SourceSpan at) {
+    if (seqType->is(TypeKind::Ptr)) return ptrElement(seqValue, seqType, toIndex(index, indexType), at);
     llvm::Type* elemTy = lower(seqType->elem);
     llvm::Type* i64 = builder_.getInt64Ty();
     llvm::Value* i = toIndex(index, indexType);
@@ -325,34 +326,41 @@ void IRGen::emitAppend(llvm::Value* list, llvm::Value* element, const Type* list
     builder_.CreateStore(builder_.CreateAdd(len, builder_.getInt64(1)), lenPtr);
 }
 
-llvm::Value* IRGen::emitPop(CallExpr* call) {
-    auto* member = cast<MemberExpr>(call->callee);
-    const Type* listType = member->base->type;
-    llvm::Type* elemTy = lower(listType->elem);
+/// `_list_set_len(xs, n)`: growing (the std's `append`) zeroes the new slots, so storing into
+/// one releases nothing; shrinking (its `pop`) releases what the dropped elements held.
+void IRGen::emitListSetLen(llvm::Value* list, llvm::Value* n, const Type* listType) {
     llvm::Type* i64 = builder_.getInt64Ty();
-    llvm::Value* list = emitExpr(member->base);
+    llvm::Type* elemTy = lower(listType->elem);
     llvm::Value* lenPtr = builder_.CreateStructGEP(listTy_, list, kListLen);
+    llvm::Value* len = builder_.CreateLoad(i64, lenPtr, "len");
+    llvm::BasicBlock* growing = newBlock("setlen.grow");
+    llvm::BasicBlock* shrinking = newBlock("setlen.shrink");
+    llvm::BasicBlock* done = newBlock("setlen.done");
+    builder_.CreateCondBr(builder_.CreateICmpSGT(n, len), growing, shrinking);
 
-    if (call->args.empty()) { // the last element
-        llvm::Value* len = builder_.CreateLoad(i64, lenPtr, "len");
-        checkOrPanic(
-            builder_.CreateICmpEQ(len, builder_.getInt64(0)), [&] { emitPanic("pop from an empty list", call->span); },
-            "pop.empty");
-        llvm::Value* last = builder_.CreateSub(len, builder_.getInt64(1));
-        llvm::Value* data =
-            builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, list, kListData));
-        llvm::Value* item = builder_.CreateLoad(elemTy, builder_.CreateInBoundsGEP(elemTy, data, last), "item");
-        builder_.CreateStore(last, lenPtr);
-        return item;
-    }
-    // pop(i): remove the element at i, moving the rest down.
-    Expr* indexExpr = call->args[0].value;
-    llvm::Value* address = elementAddress(list, listType, emitExpr(indexExpr), indexExpr->type, call->span);
-    llvm::Value* item = builder_.CreateLoad(elemTy, address, "item");
+    enter(growing);
+    llvm::Value* cap = builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, list, kListCap), "cap");
+    llvm::BasicBlock* realloc = newBlock("setlen.realloc");
+    llvm::BasicBlock* zero = newBlock("setlen.zero");
+    builder_.CreateCondBr(builder_.CreateICmpSGT(n, cap), realloc, zero);
+    enter(realloc);
+    builder_.CreateCall(runtime(Runtime::ListGrow), {list, n});
+    builder_.CreateBr(zero);
+    enter(zero);
     llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, list, kListData));
-    llvm::Value* position = builder_.CreatePtrDiff(elemTy, address, data, "position");
-    builder_.CreateCall(runtime(Runtime::ListRemove), {list, position});
-    return item;
+    llvm::Value* size = builder_.getInt64(module_->getDataLayout().getTypeAllocSize(elemTy));
+    builder_.CreateMemSet(builder_.CreateInBoundsGEP(elemTy, data, len), builder_.getInt8(0),
+                          builder_.CreateMul(builder_.CreateSub(n, len), size), llvm::MaybeAlign(8));
+    builder_.CreateStore(n, lenPtr);
+    builder_.CreateBr(done);
+
+    enter(shrinking);
+    if (isCounted(listType->elem))
+        builder_.CreateCall(runtime(Runtime::ListTruncate), {list, n});
+    else
+        builder_.CreateStore(n, lenPtr);
+    builder_.CreateBr(done);
+    enter(done);
 }
 
 void IRGen::emitExtend(llvm::Value* list, llvm::Value* source, const Type* sourceType, SourceSpan at) {

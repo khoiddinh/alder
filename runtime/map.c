@@ -944,9 +944,17 @@ static void copy_visit(void* ctx, char* key, char* value) {
                 AlderObject* obj = rt_deep_copy(value_object(t, value, k), c->memo, 1);
                 memcpy(rt_ref_at(t->elem, c->value, k), &obj, sizeof obj); // a view keeps its start and length
             } else {
-                rt_retain(value_object(t, value, k));
+                AlderObject* shared = rt_share(value_object(t, value, k)); // a string
+                memcpy(rt_ref_at(t->elem, c->value, k), &shared, sizeof shared);
             }
         }
+    }
+    if (rt_copying_out && t->key_kind == ALDER_KEY_STRING) { // a key in a region's arena: copied too
+        AlderObject* old = (AlderObject*)load_string(key);
+        AlderObject* fresh = rt_share(old);
+        alder_map_set(c->copy, &fresh, c->value);
+        rt_release(fresh); // the map holds it now
+        return;
     }
     alder_map_set(c->copy, key, c->value);
 }

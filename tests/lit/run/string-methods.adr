@@ -1,0 +1,38 @@
+# The methods of `string`, written in Alder in the standard library (std/builtins.adr), and the
+# builtins `ord` and `chr`; matches what Python prints. They work in constants too, and a
+# program's own function named like a method (`find`) doesn't clash with it.
+#
+# RUN: %alderc %s -o %t && %t | %FileCheck %s
+# RUN: %alderc -O2 %s -o %t2 && %t2 | %FileCheck %s
+
+const PARTS = "a,b,c".split(",")
+const UP = "abc".upper()
+
+fn find(x: int) -> int:
+    return x + 1
+
+fn main() -> void raises ValueError:
+    s = "hello world"
+    print(s.startswith("hell"), s.startswith("world"), s.endswith("world"), "".endswith("x"))
+    print(s.find("o"), s.rfind("o"), s.find("zz"), s.find(""), s.count("l"), "aaaa".count("aa"), "ab".count(""))
+    print(s.replace("l", "L"), "a,b,,c".split(","), ",".split(","), "  two  words\there ".words())
+    print("x\ny\r\nz\n".lines(), ", ".join(["a", "b", "c"]), "-".join([]), "|")
+    print("[" + "  pad \n".strip() + "]", "[" + "  pad ".lstrip() + "]", "[" + "  pad ".rstrip() + "]")
+    print("MiXed 1".upper(), "MiXed 1".lower(), " \t".isspace(), "".isspace(), "123".isdigit(), "12a".isdigit())
+    print("abC".isalpha(), "ab1".isalnum(), "ab_".isalnum(), ord("A"), ord("é"), chr(97), chr(233), "héllo".upper())
+    print(PARTS, UP, find(1), "abc".find("c"), "naïve café".find("café"), "naïve café".split(" "))
+    total = 0
+    for line in "3 4\n5 6\n".lines():
+        for w in line.words():
+            total += try int(w)
+    print(total, chr(ord("a") + 1), chr(128512), ord(chr(128512)))
+
+# CHECK:      true false true false
+# CHECK-NEXT: 4 7 -1 0 3 2 3
+# CHECK-NEXT: heLLo worLd ['a', 'b', '', 'c'] ['', ''] ['two', 'words', 'here']
+# CHECK-NEXT: ['x', 'y', 'z'] a, b, c  |
+# CHECK-NEXT: [pad] [pad ] [  pad]
+# CHECK-NEXT: MIXED 1 mixed 1 true false true false
+# CHECK-NEXT: true true false 65 233 a é HéLLO
+# CHECK-NEXT: ['a', 'b', 'c'] ABC 2 2 6 ['naïve', 'café']
+# CHECK-NEXT: 18 b 😀 128512

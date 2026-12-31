@@ -10,9 +10,6 @@
       "include": "#string"
     },
     {
-      "include": "#attribute"
-    },
-    {
       "include": "#function-declaration"
     },
     {
@@ -115,17 +112,6 @@
           "match": "\\b[A-Z][A-Z0-9_]+\\b"
         }
       ]
-    },
-    "attribute": {
-      "match": "(@)\\s*([A-Za-z_][A-Za-z0-9_]*)",
-      "captures": {
-        "1": {
-          "name": "punctuation.definition.decorator.alder"
-        },
-        "2": {
-          "name": "entity.name.function.decorator.alder"
-        }
-      }
     },
     "type-expression": {
       "patterns": [
@@ -688,7 +674,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.alder",
-          "match": "\\b(?:print|input|len|append|pop|range|str|abs|min|max|pow|sqrt|floor|ceil|enumerate|panic|alloc|free|gc_collect|perftime)\\b(?=\\s*[\\[(])"
+          "match": "\\b(?:print|input|len|append|pop|range|str|abs|min|max|pow|sqrt|floor|ceil|enumerate|panic|alloc|free|gc_collect|perftime|ord|chr)\\b(?=\\s*[\\[(])"
         },
         {
           "name": "support.function.magic.alder",
@@ -806,9 +792,6 @@
         },
         {
           "include": "#sized-type"
-        },
-        {
-          "include": "#attribute"
         },
         {
           "include": "#with-threads"

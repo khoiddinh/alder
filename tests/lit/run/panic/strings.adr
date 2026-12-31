@@ -1,0 +1,22 @@
+# Misuse of `ord`, `chr` and the string methods panics, pointing at the caller's line.
+#
+# RUN: %alderc %s -o %t
+# RUN: echo ord | %exitcode %t 2>&1 | %FileCheck %s --check-prefix=ORD
+# RUN: echo chr | %exitcode %t 2>&1 | %FileCheck %s --check-prefix=CHR
+# RUN: echo split | %exitcode %t 2>&1 | %FileCheck %s --check-prefix=SPLIT
+
+fn main() -> void:
+    what = input()
+    if what == "ord":
+        print(ord("ab"))
+    if what == "chr":
+        print(chr(-1))
+    print("a,b".split(""))
+
+# ORD:      panic: `ord` needs a string of one character, but this one has 2
+# ORD-NEXT:   at main ({{.*}}strings.adr:11)
+# CHR:      panic: `chr(-1)`: there's no character with that code
+# CHR-NEXT:   at main ({{.*}}strings.adr:13)
+# SPLIT:      panic: `split` needs a non-empty separator
+# SPLIT-NEXT:   at main ({{.*}}strings.adr:14)
+# SPLIT-NEXT:   in the standard library's split ({{.*}}builtins.adr:{{[0-9]+}})

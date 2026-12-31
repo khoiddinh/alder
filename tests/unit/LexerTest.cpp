@@ -77,10 +77,10 @@ TEST(Lexer, OperatorsAreGreedy) {
 
 TEST(Lexer, Punctuation) {
     SourceManager sm;
-    auto r = lex(sm, "( ) [ ] { } , : . ? @ + - * /");
+    auto r = lex(sm, "( ) [ ] { } , : . ? + - * /");
     EXPECT_EQ(r.kinds(),
               (std::vector<K>{K::LParen, K::RParen, K::LBracket, K::RBracket, K::LBrace, K::RBrace, K::Comma, K::Colon,
-                              K::Dot, K::Question, K::At, K::Plus, K::Minus, K::Star, K::Slash, K::Newline, K::Eof}));
+                              K::Dot, K::Question, K::Plus, K::Minus, K::Star, K::Slash, K::Newline, K::Eof}));
 }
 
 TEST(Lexer, SpansAndText) {

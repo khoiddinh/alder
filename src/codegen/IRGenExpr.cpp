@@ -56,6 +56,7 @@ llvm::Value* IRGen::emitRaw(Expr* expr) {
     case NodeKind::Unary: return emitUnary(cast<UnaryExpr>(expr));
     case NodeKind::Binary: return emitBinary(cast<BinaryExpr>(expr));
     case NodeKind::CompareChain: return emitCompareChain(cast<CompareChainExpr>(expr));
+    case NodeKind::Conditional: return emitConditional(cast<ConditionalExpr>(expr));
     case NodeKind::Call: return emitCall(cast<CallExpr>(expr));
     case NodeKind::Member: return emitMember(cast<MemberExpr>(expr));
     case NodeKind::Try: return emitTryExpr(cast<TryExpr>(expr));
@@ -76,7 +77,23 @@ llvm::Value* IRGen::emitLiteral(Expr* expr) {
 }
 
 llvm::Constant* IRGen::emitConstant(const ConstValue& value, const Type* type) {
+    if (type->is(TypeKind::Optional)) { // see IRGenOptionals.cpp
+        llvm::Type* lowered = lower(type);
+        if (isNullable(type))
+            return value.kind == ConstValue::Kind::None ? llvm::Constant::getNullValue(lowered)
+                                                        : emitConstant(value, type->elem);
+        auto* pair = llvm::cast<llvm::StructType>(lowered);
+        if (value.kind == ConstValue::Kind::None) return llvm::Constant::getNullValue(pair);
+        return llvm::ConstantStruct::get(pair, {builder_.getInt1(true), emitConstant(value, type->elem)});
+    }
     switch (value.kind) {
+    case ConstValue::Kind::None: return llvm::Constant::getNullValue(lower(type));
+    case ConstValue::Kind::Record: { // a struct or tuple, held inline
+        std::vector<const Type*> fields = checker_.recordFieldTypes(type);
+        std::vector<llvm::Constant*> items;
+        for (size_t k = 0; k < value.items.size(); ++k) items.push_back(emitConstant(value.items[k], fields[k]));
+        return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(lower(type)), items);
+    }
     case ConstValue::Kind::Int:
         if (type->is(TypeKind::Float)) return llvm::ConstantFP::get(lower(type), static_cast<double>(value.i));
         return llvm::ConstantInt::get(lower(type), llvm::APInt(type->bits, static_cast<uint64_t>(value.i),
@@ -111,7 +128,43 @@ llvm::Value* IRGen::emitUnary(UnaryExpr* un) {
     if (un->op == UnaryOp::Not) return builder_.CreateNot(operand, "not");
     if (hasDunders(un->operand->type)) return emitDunderCall(operand, un->operand->type, "__neg__", {});
     if (un->type->is(TypeKind::Float)) return builder_.CreateFNeg(operand, "neg");
-    return builder_.CreateNeg(operand, "neg"); // wraps on overflow until §17
+    return emitIntOp(BinaryOp::Sub, llvm::ConstantInt::get(operand->getType(), 0), operand, un->type, un->span);
+}
+
+llvm::Value* IRGen::emitIntOp(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
+    if (!options_.checkOverflow) {
+        switch (op) {
+        case BinaryOp::Add: return builder_.CreateAdd(lhs, rhs, "add");
+        case BinaryOp::Sub: return builder_.CreateSub(lhs, rhs, "sub");
+        default: return builder_.CreateMul(lhs, rhs, "mul");
+        }
+    }
+    bool s = type->isSigned;
+    auto* a = dyn_cast<llvm::ConstantInt>(lhs);
+    auto* b = dyn_cast<llvm::ConstantInt>(rhs);
+    if (a && b) { // known now: folded, unless it overflows (then it panics when reached)
+        bool overflow = false;
+        const llvm::APInt &x = a->getValue(), &y = b->getValue();
+        llvm::APInt r = op == BinaryOp::Add   ? (s ? x.sadd_ov(y, overflow) : x.uadd_ov(y, overflow))
+                        : op == BinaryOp::Sub ? (s ? x.ssub_ov(y, overflow) : x.usub_ov(y, overflow))
+                                              : (s ? x.smul_ov(y, overflow) : x.umul_ov(y, overflow));
+        if (!overflow) return llvm::ConstantInt::get(lhs->getType(), r);
+    }
+    llvm::Intrinsic::ID id =
+        op == BinaryOp::Add   ? (s ? llvm::Intrinsic::sadd_with_overflow : llvm::Intrinsic::uadd_with_overflow)
+        : op == BinaryOp::Sub ? (s ? llvm::Intrinsic::ssub_with_overflow : llvm::Intrinsic::usub_with_overflow)
+                              : (s ? llvm::Intrinsic::smul_with_overflow : llvm::Intrinsic::umul_with_overflow);
+    llvm::Value* pair = builder_.CreateBinaryIntrinsic(id, lhs, rhs);
+    const char* spelling = op == BinaryOp::Add ? "+" : op == BinaryOp::Sub ? "-" : "*";
+    checkOrPanic(
+        builder_.CreateExtractValue(pair, 1, "overflow"),
+        [&] {
+            emitPanic(std::string("integer overflow: the result of `") + spelling + "` doesn't fit `" + type->str() +
+                          "`",
+                      at);
+        },
+        "overflow");
+    return builder_.CreateExtractValue(pair, 0, op == BinaryOp::Add ? "add" : op == BinaryOp::Sub ? "sub" : "mul");
 }
 
 llvm::Value* IRGen::emitBinary(BinaryExpr* bin) {
@@ -132,11 +185,13 @@ llvm::Value* IRGen::emitBinary(BinaryExpr* bin) {
     const Type* type = bin->lhs->type;
     if (hasDunders(type)) return emitDunderCall(lhs, type, binaryOpDunder(bin->op), {rhs}, {bin->rhs->type});
     if (type->is(TypeKind::String) || type->is(TypeKind::List)) return emitConcat(lhs, rhs, type);
-    return emitArithmetic(bin->op, lhs, rhs, type, bin->span);
+    return emitArithmetic(bin->op, lhs, rhs, type, bin->span, bin->rhs->type);
 }
 
-llvm::Value* IRGen::emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at) {
+llvm::Value* IRGen::emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, const Type* type, SourceSpan at,
+                                   const Type* rhsType) {
     if (hasDunders(type)) return emitDunderCall(lhs, type, binaryOpDunder(op), {rhs}); // `v += w`
+    if (type->is(TypeKind::Ptr)) return emitPtrArithmetic(op, lhs, rhs, type, rhsType);
     if (op == BinaryOp::Shl || op == BinaryOp::Shr || op == BinaryOp::LShr) return emitShift(op, lhs, rhs, type, at);
     if (type->is(TypeKind::Float)) {
         switch (op) {
@@ -148,11 +203,11 @@ llvm::Value* IRGen::emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* r
         default: llvm_unreachable("not an arithmetic operator");
         }
     }
-    // Integers wrap on overflow for now; trapping at -O0 comes with sized types (§17).
+    // Integers panic on overflow at -O0 and wrap in optimised builds.
     switch (op) {
-    case BinaryOp::Add: return builder_.CreateAdd(lhs, rhs, "add");
-    case BinaryOp::Sub: return builder_.CreateSub(lhs, rhs, "sub");
-    case BinaryOp::Mul: return builder_.CreateMul(lhs, rhs, "mul");
+    case BinaryOp::Add:
+    case BinaryOp::Sub:
+    case BinaryOp::Mul: return emitIntOp(op, lhs, rhs, type, at);
     case BinaryOp::Div: return emitDivide(lhs, rhs, type, at);
     case BinaryOp::Mod: return emitRemainder(lhs, rhs, type, at);
     default: llvm_unreachable("not an arithmetic operator");
@@ -171,8 +226,16 @@ llvm::Value* IRGen::emitDivide(llvm::Value* lhs, llvm::Value* rhs, const Type* t
     if (!isSigned) return builder_.CreateUDiv(lhs, rhs, "div");
 
     // MIN / -1 overflows, which LLVM treats as undefined: divide by 1 instead and negate,
-    // which wraps like the other operators.
+    // which wraps like the other operators (or panics, at -O0).
     llvm::Value* minusOne = builder_.CreateICmpEQ(rhs, llvm::ConstantInt::getSigned(rhs->getType(), -1));
+    if (options_.checkOverflow) {
+        llvm::Value* min = llvm::ConstantInt::get(lhs->getType(),
+                                                  llvm::APInt::getSignedMinValue(lhs->getType()->getIntegerBitWidth()));
+        checkOrPanic(
+            builder_.CreateAnd(minusOne, builder_.CreateICmpEQ(lhs, min)),
+            [&] { emitPanic("integer overflow: the result of `/` doesn't fit `" + type->str() + "`", at); },
+            "overflow");
+    }
     llvm::Value* divisor = builder_.CreateSelect(minusOne, llvm::ConstantInt::get(rhs->getType(), 1), rhs);
     llvm::Value* quotient = builder_.CreateSDiv(lhs, divisor, "div");
     return builder_.CreateSelect(minusOne, builder_.CreateNeg(lhs), quotient, "div");
@@ -222,6 +285,32 @@ llvm::Value* IRGen::emitShift(BinaryOp op, llvm::Value* lhs, llvm::Value* rhs, c
     case BinaryOp::LShr: return builder_.CreateLShr(lhs, amount, "lshr");
     default: llvm_unreachable("not a shift");
     }
+}
+
+llvm::Value* IRGen::emitConditional(ConditionalExpr* c) {
+    // Each side is evaluated on its own path, with its own temporaries, and gives an owned
+    // value of the result's type (counted types; `producesOwned`), so the two paths agree.
+    llvm::Value* cond = emitCondition(c->cond);
+    llvm::BasicBlock* thenBlock = newBlock("cond.then");
+    llvm::BasicBlock* elseBlock = newBlock("cond.else");
+    llvm::BasicBlock* end = newBlock("cond.end");
+    builder_.CreateCondBr(cond, thenBlock, elseBlock);
+    auto side = [&](llvm::BasicBlock* block, Expr* e) -> std::pair<llvm::Value*, llvm::BasicBlock*> {
+        enter(block);
+        FullExpr full(*this);
+        llvm::Value* v = isCounted(c->type) ? emitMovable(e, c->type, false) : emitExprAs(e, c->type);
+        full.finish();
+        llvm::BasicBlock* from = builder_.GetInsertBlock();
+        builder_.CreateBr(end);
+        return {v, from};
+    };
+    auto [a, aFrom] = side(thenBlock, c->then);
+    auto [b, bFrom] = side(elseBlock, c->otherwise);
+    enter(end);
+    llvm::PHINode* phi = builder_.CreatePHI(lower(c->type), 2, "cond");
+    phi->addIncoming(a, aFrom);
+    phi->addIncoming(b, bFrom);
+    return phi;
 }
 
 llvm::Value* IRGen::emitLogical(BinaryExpr* bin) {
@@ -360,17 +449,16 @@ llvm::Value* IRGen::emitCompareChain(CompareChainExpr* chain) {
 llvm::Value* IRGen::emitCall(CallExpr* call) {
     if (isa<SizedExpr>(call->callee)) // int{32}(x) and friends
         return emitConversion(emitExpr(call->args[0].value), call->args[0].value->type, call->type);
-    if (auto* member = dyn_cast<MemberExpr>(call->callee)) { // xs.append(v), xs.pop(), xs.pop(i)
+    if (auto* member = dyn_cast<MemberExpr>(call->callee)) {
         const Type* base = member->base->type;
-        if (member->staticMember || !base || base->is(TypeKind::Class) || base->is(TypeKind::Interface))
-            return emitMethodCall(call, member);
-        if (base->isMapOrSet()) return emitMapMethod(call, member);
-        if (member->member == "append") {
-            llvm::Value* list = emitExpr(member->base);
-            emitAppend(list, emitOwned(call->args[0].value, member->base->type->elem), member->base->type);
-            return nullptr;
-        }
-        return emitPop(call);
+        if (base && base->isMapOrSet()) return emitMapMethod(call, member);
+        return emitMethodCall(call, member);
+    }
+    if (auto* index = dyn_cast<IndexExpr>(call->callee)) {
+        auto* name = dyn_cast<NameExpr>(index->base);
+        if (name && name->symbol && name->symbol->kind == SymbolKind::BuiltinFunction && name->name == "alloc")
+            return emitAlloc(call);
+        if (call->type->is(TypeKind::Ptr)) return emitExpr(call->args[0].value); // `ptr[U](p)`: the same address
     }
     if (isa<IndexExpr>(call->callee)) { // list[T](), map[K, V](), set[T](): empty
         if (call->type->isMapOrSet())
@@ -388,6 +476,16 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
 }
 
 llvm::Value* IRGen::emitUserCall(CallExpr* call, FuncDecl* fn) {
+    // Into the standard library from the program: a panic in there is reported here.
+    if (sources_.isLibrary(fn->span.file) && !sources_.isLibrary(call->span.file)) {
+        auto* caller = module_->getOrInsertGlobal("alder_std_caller", builder_.getPtrTy(), [&] {
+            auto* g = new llvm::GlobalVariable(*module_, builder_.getPtrTy(), false, llvm::GlobalValue::ExternalLinkage,
+                                               nullptr, "alder_std_caller");
+            g->setThreadLocal(true);
+            return g;
+        });
+        builder_.CreateStore(location(call->span), caller);
+    }
     return emitCallWith(call, checker_.signature(fn), functions_.at(fn), nullptr, "");
 }
 
@@ -464,6 +562,10 @@ llvm::Value* IRGen::emitBuiltinCall(CallExpr* call, const std::string& name) {
     const Type* type = call->type;
 
     if (name == "print") return emitPrint(call);
+    if (name == "free") {
+        emitRawFree(arg(0), call->span);
+        return nullptr;
+    }
     if (name == "panic") {
         Expr* message = call->args[0].value;
         if (auto* text = dyn_cast<StringLiteralExpr>(message)) {
@@ -479,6 +581,12 @@ llvm::Value* IRGen::emitBuiltinCall(CallExpr* call, const std::string& name) {
     }
     if (name == "len") return emitLen(arg(0), call->args[0].value->type);
     if (name == "str") return emitStr(arg(0), call->args[0].value->type, call->span);
+    if (name == "_list_set_len") {
+        emitListSetLen(arg(0), arg(1), call->args[0].value->type);
+        return nullptr;
+    }
+    if (name == "ord") return builder_.CreateCall(runtime(Runtime::StrOrd), {arg(0), location(call->span)}, "code");
+    if (name == "chr") return builder_.CreateCall(runtime(Runtime::StrChr), {arg(0), location(call->span)}, "char");
     if (name == "input") {
         llvm::Value* prompt = call->args.empty() ? llvm::ConstantPointerNull::get(builder_.getPtrTy()) : arg(0);
         return builder_.CreateCall(runtime(Runtime::Input), {prompt}, "line");

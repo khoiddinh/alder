@@ -1,19 +1,19 @@
-# `@perftime` times every call of a function and `with perftime("label"):` a block; the table
-# goes to stderr at exit, largest total first. A block is also timed when `break`, `continue`
-# or `return` leaves it. Timings vary, so only their shape is checked.
+# `with perftime("label"):` times a block, each time it runs; the table goes to stderr at
+# exit, largest total first. A block is also timed when `break`, `continue` or `return`
+# leaves it. Timings vary, so only their shape is checked.
 #
 # RUN: %alderc %s -o %t
 # RUN: %t 2>&1 | %FileCheck %s
 
+from perf import perftime
+
 const STEP = "step"
 
-@perftime
 fn fib(n: int) -> int:
     if n < 2:
         return n
     return fib(n - 1) + fib(n - 2)
 
-@perftime
 fn count(n: int) -> int:
     total = 0
     for i in range(n):
@@ -29,14 +29,17 @@ fn main() -> int:
     xs: list[int] = []
     with perftime("setup"):
         xs = [1, 2, 3]
-    print(fib(15), count(10), xs)
+    f = 0
+    for i in range(3):
+        with perftime("fib"):
+            f = fib(15)
+    print(f, count(10), xs)
     with perftime("early exit"):
         return 0
 
 # CHECK:      610 7 [1, 2, 3]
 # CHECK-NEXT: perftime {{ *}}calls {{ *}}total {{ *}}mean {{ *}}min {{ *}}max
-# CHECK-DAG:  fib {{ *}}1973 {{ *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s)$}}
-# CHECK-DAG:  count {{ *}}1 {{ *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s)$}}
+# CHECK-DAG:  fib {{ *}}3 {{ *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s)$}}
 # CHECK-DAG:  step {{ *}}6 {{ *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s)$}}
 # CHECK-DAG:  setup {{ *}}1 {{ *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s)$}}
 # CHECK-DAG:  early exit {{ *}}1 {{ *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s) *[0-9.]+ (ns|us|ms|s)$}}

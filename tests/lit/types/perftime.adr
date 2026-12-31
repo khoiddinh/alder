@@ -3,6 +3,8 @@
 #
 # RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
 
+from perf import perftime
+
 const NAME = "named"
 
 fn main() -> void:
@@ -19,10 +21,10 @@ fn main() -> void:
         pass
     perftime("bare")
 
-# CHECK:      perftime.adr:14:19: error: a `perftime` label must be a constant string
-# CHECK-NEXT:   14 |     with perftime(label):
+# CHECK:      perftime.adr:16:19: error: a `perftime` label must be a constant string
+# CHECK-NEXT:   16 |     with perftime(label):
 # CHECK:        help: each label is one row of the timing table; use a string literal or a `const`
-# CHECK:      perftime.adr:16:19: error: the label should be `string`, but it's `int`
-# CHECK:      perftime.adr:18:10: error: `with perftime(...)` doesn't produce a value
-# CHECK:      perftime.adr:20:5: error: `perftime(...)` is used as `with perftime("label"):`
+# CHECK:      perftime.adr:18:19: error: the label should be `string`, but it's `int`
+# CHECK:      perftime.adr:20:10: error: `with perftime(...)` doesn't produce a value
+# CHECK:      perftime.adr:22:5: error: `perftime(...)` is used as `with perftime("label"):`
 # CHECK-NOT:  : error:

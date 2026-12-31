@@ -3,6 +3,8 @@
 # RUN: %alderc --dump-types %s > %t
 # RUN: diff %S/inference.types %t
 
+from math import sqrt
+
 const LIMIT = 10
 const SCALE = 2.5
 names = ["ada", "grace"]

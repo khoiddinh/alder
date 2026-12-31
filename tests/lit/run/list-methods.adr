@@ -1,0 +1,65 @@
+# The methods of `list` written in Alder in the standard library (std/builtins.adr): insert,
+# remove, index, count, extend, clear, reverse, sort (stable, also on a class that lists
+# `{Comparable}` with its own type for `Self`) and `sorted`; matches what Python prints.
+#
+# RUN: %alderc %s -o %t && %t | %FileCheck %s
+# RUN: %alderc -O2 %s -o %t2 && %t2 | %FileCheck %s
+
+class P{Comparable}:
+    k: int
+    tag: string
+    fn __init__(self, k: int, tag: string) -> void:
+        self.k = k
+        self.tag = tag
+    fn __eq__(self, other: P) -> bool:
+        return self.k == other.k
+    fn __lt__(self, other: P) -> bool:
+        return self.k < other.k
+    fn __le__(self, other: P) -> bool:
+        return self.k <= other.k
+    fn __gt__(self, other: P) -> bool:
+        return self.k > other.k
+    fn __ge__(self, other: P) -> bool:
+        return self.k >= other.k
+
+fn main() -> void:
+    xs = [3, 1, 2]
+    xs.insert(0, 9)
+    xs.insert(-1, 7)
+    xs.insert(100, 5)
+    print(xs, xs.index(2), xs.count(1))
+    xs.remove(1)
+    xs.reverse()
+    print(xs)
+    xs.extend([4, 4])
+    xs.sort()
+    print(xs, sorted(["b", "c", "a"]))
+    big: list[int] = []
+    seed = 1
+    for _ in range(1000):
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        big.append(seed % 100)
+    big.sort()
+    ok = true
+    for i in range(1, len(big)):
+        if big[i - 1] > big[i]:
+            ok = false
+    print(ok, len(big), big[0], big[999])
+    ps: list[P] = []
+    for i in range(40):
+        ps.append(P(i % 3, str(i)))
+    ps.sort()
+    print(ps[0].tag, ps[1].tag, ps[13].tag, ps[14].tag)
+    ws = ["x", "y"]
+    ws.clear()
+    print(ws, len(ws))
+    final f = [1, 2]
+    print(f.count(1), f.index(2))
+
+# CHECK:      [9, 3, 1, 7, 2, 5] 4 1
+# CHECK-NEXT: [5, 2, 7, 3, 9]
+# CHECK-NEXT: [2, 3, 4, 4, 5, 7, 9] ['a', 'b', 'c']
+# CHECK-NEXT: true 1000 0 99
+# CHECK-NEXT: 0 3 39 1
+# CHECK-NEXT: [] 0
+# CHECK-NEXT: 1 1

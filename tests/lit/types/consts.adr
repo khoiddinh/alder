@@ -1,0 +1,97 @@
+# What can't be computed at compile time, and why: a call chain that reaches I/O (each step
+# with its line), a global that isn't `const`, the step limit,
+# overflow, an index out of range, a panic, an object, runaway recursion; and `-D` with a bad
+# value or an unknown name. The branch an `if DEBUG:` drops is still type-checked.
+#
+# RUN: split-file %s %t
+# RUN: not %alderc --const-steps=5000 --dump-types %t/errors.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=ERR
+# RUN: not %alderc --dump-types %t/define.adr -D FLAG=yes -D SIZE=300 -D NOPE=1 2>&1 >/dev/null | %FileCheck %s --check-prefix=DEF
+# RUN: not %alderc --dump-types %t/branch.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=BRANCH
+
+#--- errors.adr
+counter = 0
+
+fn noisy(n: int) -> int:
+    print("computing")
+    return n
+
+fn middle(n: int) -> int:
+    return noisy(n) + 1
+
+fn reads_global() -> int:
+    return counter
+
+fn spin() -> int:
+    n = 0
+    while n >= 0:
+        n += 1
+    return n
+
+fn big() -> int{8}:
+    x: int{8} = 100
+    return x + x
+
+fn at(i: int) -> int:
+    xs = [1, 2, 3]
+    return xs[i]
+
+fn fails() -> int:
+    panic("no")
+    return 0
+
+class Box:
+    v: int = 1
+
+fn deep(n: int) -> int:
+    return deep(n + 1)
+
+# (not used by a `const`, so never checked)
+fn logs(x: int) -> int:
+    return middle(x)
+
+const A = middle(1)
+const B = reads_global()
+const C = spin()
+const D = big()
+const E = at(5)
+const F = fails()
+const G = Box()
+const H = deep(0)
+
+# ERR: errors.adr:41:11: error: `A` must be computable at compile time
+# ERR: note: it calls `middle` (line 41)
+# ERR: note: `middle` calls `noisy` (line 8)
+# ERR: note: `noisy` calls `print` (line 4), which does I/O
+# ERR: errors.adr:42:11: error: `B` must be computable at compile time
+# ERR: note: it calls `reads_global` (line 42)
+# ERR: note: `reads_global` uses the global `counter` (line 11), which isn't `const`
+# ERR: errors.adr:43:11: error: `C` can't be computed at compile time
+# ERR: errors.adr:16:9: note: it was still running after 5,000 steps (stopped here)
+# ERR: help: is there a loop that never ends?
+# ERR: errors.adr:44:11: error: `D` can't be computed at compile time
+# ERR: errors.adr:21:12: note: this overflows `int{8}` (the result would be 200)
+# ERR: errors.adr:45:11: error: `E` can't be computed at compile time
+# ERR: errors.adr:25:12: note: index 5 is out of range for length 3
+# ERR: errors.adr:46:11: error: `F` can't be computed at compile time
+# ERR: errors.adr:28:5: note: it panicked: no
+# ERR: errors.adr:47:11: error: `G` can't be a constant: it holds an object of class `Box`
+# ERR: errors.adr:48:11: error: `H` can't be computed at compile time
+# ERR: errors.adr:35:12: note: calls are nested more than 2,000 deep
+
+#--- define.adr
+const FLAG = false
+const SIZE: int{8} = 8
+
+# DEF: error: `-D FLAG=yes`: a `bool` must be `true` or `false`
+# DEF: define.adr:1:7: note: `FLAG` is declared here, as `bool`
+# DEF: error: `-D SIZE=300`: `300` doesn't fit `int{8}`
+# DEF: error: `-D NOPE=1`: there's no top-level `const NOPE` to set
+
+#--- branch.adr
+const DEBUG = false
+
+fn main() -> void:
+    if DEBUG:
+        print(1 + "x")
+
+# BRANCH: branch.adr:5:15: error: `+` joins two strings, but this is `int`

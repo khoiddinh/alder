@@ -285,7 +285,6 @@ Token Lexer::scanToken() {
     case ':': return make(TokenKind::Colon, begin);
     case '.': return make(TokenKind::Dot, begin);
     case '?': return make(TokenKind::Question, begin);
-    case '@': return make(TokenKind::At, begin);
     case '+': return make(match('=') ? TokenKind::PlusAssign : TokenKind::Plus, begin);
     case '*': return make(match('=') ? TokenKind::StarAssign : TokenKind::Star, begin);
     case '/': return make(match('=') ? TokenKind::SlashAssign : TokenKind::Slash, begin);

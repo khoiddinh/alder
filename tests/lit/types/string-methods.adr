@@ -1,0 +1,21 @@
+# Mistakes with string methods and `ord`/`chr`: a misspelled method (with a suggestion), the
+# standard library's private helpers, the wrong arguments.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+fn main() -> void:
+    s = "a b"
+    print(s.splt(" "))
+    print(s._matches_at("b", 1))
+    print(s.split())
+    print(s.find(3))
+    print(ord(65), chr("a"), ord())
+
+# CHECK: string-methods.adr:8:13: error: `string` has no member `splt`
+# CHECK:   help: did you mean `split`?
+# CHECK: string-methods.adr:9:13: error: `string` has no member `_matches_at`
+# CHECK: string-methods.adr:10:11: error: `split` takes 1 argument, but 0 were given
+# CHECK: string-methods.adr:11:18: error: argument 1 (`sub`) should be `string`, but it's `int`
+# CHECK: string-methods.adr:12:15: error: the argument of `ord` should be `string`, but it's `int`
+# CHECK: string-methods.adr:12:24: error: the argument of `chr` should be `int`, but it's `string`
+# CHECK: string-methods.adr:12:30: error: `ord` takes 1 argument

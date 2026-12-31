@@ -35,7 +35,11 @@ add_library(alder_core STATIC
   src/parse/ASTPrinter.cpp
   src/parse/Parser.cpp
   src/sema/Clone.cpp
+  src/sema/ConstEval.cpp
+  src/sema/Regions.cpp
+  src/sema/Modules.cpp
   src/sema/Prelude.cpp
+  ${CMAKE_BINARY_DIR}/generated/EmbeddedStd.cpp
   src/sema/Resolver.cpp
   src/sema/Type.cpp
   src/sema/TypeChecker.cpp
@@ -54,10 +58,19 @@ add_library(alder_core STATIC
     src/codegen/IRGenOptionals.cpp
     src/codegen/IRGenErrors.cpp
     src/codegen/IRGenStructs.cpp
+    src/codegen/IRGenUnsafe.cpp
   src/codegen/IRGenFormat.cpp
   src/codegen/IRGenRefCount.cpp
   src/codegen/Backend.cpp
 )
+# The standard library (std/*.adr), built into the compiler.
+file(GLOB_RECURSE ALDER_STD_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/std/*.adr)
+add_custom_command(
+  OUTPUT ${CMAKE_BINARY_DIR}/generated/EmbeddedStd.cpp
+  COMMAND ${CMAKE_COMMAND} -DSTD_DIR=${CMAKE_SOURCE_DIR}/std -DOUT=${CMAKE_BINARY_DIR}/generated/EmbeddedStd.cpp
+          -P ${CMAKE_SOURCE_DIR}/cmake/EmbedStd.cmake
+  DEPENDS ${ALDER_STD_FILES} ${CMAKE_SOURCE_DIR}/cmake/EmbedStd.cmake
+  COMMENT "Embedding the standard library")
 target_include_directories(alder_core PUBLIC src ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(alder_core PUBLIC ${LLVM_DEFINITIONS_LIST})
 target_compile_definitions(alder_core PUBLIC ALDER_VERSION="${PROJECT_VERSION}")
@@ -70,7 +83,7 @@ endif()
 target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 # ---- Runtime library (linked into every compiled Alder program) ----
-add_library(alder_rt STATIC runtime/core.c runtime/gc.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c)
+add_library(alder_rt STATIC runtime/core.c runtime/gc.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c runtime/raw.c runtime/region.c)
 set_target_properties(alder_rt PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
 
@@ -79,7 +92,8 @@ add_executable(alderc src/driver/main.cpp)
 target_link_libraries(alderc PRIVATE alder_core)
 add_dependencies(alderc alder_rt)
 # Where alderc finds the runtime when linking (overridable with ALDER_RUNTIME at run time).
-target_compile_definitions(alderc PRIVATE ALDER_RUNTIME_LIB="$<TARGET_FILE:alder_rt>" ALDER_LLVM_BIN_DIR="${LLVM_TOOLS_BINARY_DIR}")
+target_compile_definitions(alderc PRIVATE ALDER_RUNTIME_LIB="$<TARGET_FILE:alder_rt>" ALDER_LLVM_BIN_DIR="${LLVM_TOOLS_BINARY_DIR}"
+                                          ALDER_STD_DIR="${CMAKE_SOURCE_DIR}/std")
 
 # ---- Unit tests (GoogleTest) ----
 include(FetchContent)

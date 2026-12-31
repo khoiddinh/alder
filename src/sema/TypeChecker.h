@@ -9,6 +9,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,7 +19,9 @@ namespace alder {
 
 /// A value computed at compile time (`const` declarations, sizes like int{BITS}, match cases).
 struct ConstValue {
-    enum class Kind { Int, Float, Bool, String, List } kind = Kind::Int;
+    // Record: a struct's fields (in order) or a tuple's elements. An optional holds its value,
+    // or is None.
+    enum class Kind { Int, Float, Bool, String, List, Record, None } kind = Kind::Int;
     // Ints: value as a signed 128-bit number, so both int{64} and uint{64} ranges fit.
     __int128 i = 0;
     double f = 0;
@@ -34,7 +37,8 @@ struct Signature {
     std::vector<const Type*> params;
     std::vector<ParamMode> modes;
     std::vector<std::string> names;
-    size_t minArgs = 0; // fewer than params.size() for constructors with defaulted fields
+    size_t minArgs = 0;          // fewer than params.size() with defaults (or constructors' defaulted fields)
+    std::vector<Expr*> defaults; // each parameter's default value, or null (may be shorter than params)
     const Type* ret = nullptr;
     std::vector<const Type*> raises;
     ParamMode selfMode = ParamMode::Default;
@@ -69,7 +73,17 @@ public:
     /// The value of an integer literal as written (`1_000`, `0xFF`); nullopt if it's absurdly large.
     static std::optional<__int128> intLiteralValue(const IntLiteralExpr* lit);
 
+    /// `-D NAME=value`: replaces a top-level `const`'s value (parsed by its type).
+    void setDefines(std::map<std::string, std::string> defines) { defines_ = std::move(defines); }
+    /// How many steps compile-time evaluation may take (statements, loop turns and calls).
+    void setConstStepLimit(int64_t steps) { constStepLimit_ = steps; }
+    /// A condition known at compile time (literals, operators and constants), or nullopt.
+    std::optional<bool> constCondition(Expr* cond);
+    /// A struct's field types, or a tuple's element types.
+    std::vector<const Type*> recordFieldTypes(const Type* type);
+
 private:
+    friend class ConstEvaluator;
     struct FunctionState {
         FuncDecl* fn = nullptr;
         Symbol* ownerType = nullptr;
@@ -82,6 +96,7 @@ private:
     const Type* fieldType(Symbol* field);
     void checkGlobal(Stmt* stmt);
     void checkClass(ClassDecl* cls);
+    void checkFunctionBody(FuncDecl* fn, Symbol* ownerType);
     // ---- class rules (TypeCheckerClasses.cpp) ----
     /// Overrides, interface conformance and field defaults, then `checkInitializer`.
     void checkClassRules(ClassDecl* cls);
@@ -123,6 +138,7 @@ private:
     const Type* synthSlice(SliceExpr* slice);
     const Type* synthBinary(BinaryExpr* bin);
     const Type* synthCompareChain(CompareChainExpr* chain);
+    const Type* synthConditional(ConditionalExpr* c);
     const Type* synthUnary(UnaryExpr* un);
     const Type* synthList(ListLiteralExpr* list, const Type* expectedElem);
     const Type* synthCall(CallExpr* call);
@@ -130,7 +146,9 @@ private:
     const Type* synthConversion(CallExpr* call, const Type* target);
     const Type* synthConstruct(CallExpr* call, Symbol* type);
     const Type* synthMethodCall(CallExpr* call, MemberExpr* callee);
-    const Type* synthListMethod(CallExpr* call, MemberExpr* callee, const Type* base);
+    const Type* synthBuiltinMethod(CallExpr* call, MemberExpr* callee, const Type* base, FuncDecl* fn);
+    /// The standard library's method `name` of a built-in type, or null.
+    FuncDecl* builtinMethod(const Type* base, const std::string& name) const;
     const Type* synthTypeApplicationCall(CallExpr* call, IndexExpr* callee);
 
     // ---- maps and sets (TypeCheckerMaps.cpp) ----
@@ -195,6 +213,8 @@ private:
 
     // ---- literals and constants ----
     bool isAdaptableLiteral(const Expr* expr) const;
+    /// `1 << 63`, `-(60 * 60)`: operators on number literals only.
+    bool isLiteralArithmetic(const Expr* expr) const;
     bool literalFits(Expr* literal, const Type* target);
     std::optional<ConstValue> evalConst(Expr* expr, bool report);
 
@@ -216,6 +236,13 @@ private:
     DiagnosticEngine& diags_;
     const SourceManager& sources_;
     FunctionState fn_;
+    int unsafe_ = 0; // inside an `unsafe fn` or an `unsafe:` block
+    /// Report `what` (raw memory, a C call) unless it's in `unsafe` code.
+    void requireUnsafe(SourceSpan at, const std::string& what);
+    /// An `extern fn` or `unsafe fn` can only be called from `unsafe` code.
+    void checkUnsafeCallee(CallExpr* call, FuncDecl* fn);
+    /// Signatures: `extern fn` takes C types only; only `unsafe` functions mention `ptr`.
+    void checkUnsafeSignature(FuncDecl* fn, const Signature& sig);
 
     std::unordered_map<const FuncDecl*, Signature> signatures_;
     std::unordered_map<Symbol*, ConstValue> constValues_;
@@ -226,6 +253,7 @@ private:
     // ---- generics ----
     ASTContext* ast_ = nullptr;
     SymbolTable* symbolTable_ = nullptr;
+    std::unordered_set<const Expr*> badDefaults_; // defaults whose own check failed: not checked again at calls
     std::unordered_map<const Symbol*, std::vector<Symbol*>> constraints_;
     std::map<std::pair<const void*, std::vector<const Type*>>, Node*> instances_; // generic decl + args → copy
     std::unordered_map<const Symbol*, std::pair<Symbol*, std::vector<const Type*>>> instanceArgs_;
@@ -235,10 +263,40 @@ private:
     std::vector<std::pair<ClassDecl*, FuncDecl*>> newMethods_; // copies of generic methods
     std::deque<Signature> substituted_;
     std::unordered_set<const Expr*> presynthesized_; // call arguments already synthesized by inference
-    std::unordered_map<const Node*, size_t> depth_;  // how many copies led to each copy
-    size_t depth = 0;                                // the depth of the copy being checked
-    std::string chainStart_;                         // the first copy of the chain being checked
-    const Type* valueError_ = nullptr;               // the prelude's, raised by int(s) and float(s)
+    /// The methods of built-in types written in the standard library (`fn split(self: string,
+    /// ...)`, `fn reverse[T](self: list[T])`), by the type's kind and the method's name.
+    std::map<std::pair<TypeKind, std::string>, FuncDecl*> builtinMethods_;
+    std::unordered_map<const Node*, size_t> depth_; // how many copies led to each copy
+    size_t depth = 0;                               // the depth of the copy being checked
+    std::string chainStart_;                        // the first copy of the chain being checked
+    const Type* valueError_ = nullptr;              // the prelude's, raised by int(s) and float(s)
+
+    // ---- compile-time evaluation and purity (ConstEval.cpp) ----
+    struct ImpureStep {
+        std::string fn;   // the function doing it; empty for the constant's own expression
+        std::string what; // "calls `print`"
+        SourceSpan at;
+    };
+    struct Impurity { // why something can't run at compile time: a chain of calls, then the reason
+        std::vector<ImpureStep> steps;
+        std::string reason; // ", which does I/O"
+    };
+    std::optional<Impurity> impurityIn(Node* node, const std::string& owner);
+    const std::optional<Impurity>& impurityOf(FuncDecl* fn);
+    void explainImpurity(DiagnosticBuilder& d, const Impurity& impurity);
+    std::optional<ConstValue> computeConst(Expr* init, const Type* type, const std::string& name);
+    std::optional<ConstValue> defineValue(VarDeclStmt* decl, const Type* type, const std::string& text);
+    /// Type-check a function's body now if it hasn't been (a constant needs to run it); false if
+    /// it has errors.
+    bool ensureChecked(FuncDecl* fn);
+    bool ensureClassChecked(Symbol* cls);
+    std::unordered_map<const FuncDecl*, std::optional<Impurity>> purity_;
+    std::unordered_set<const FuncDecl*> purityBusy_;
+    std::unordered_set<const FuncDecl*> checkedBodies_, failedBodies_;
+    std::unordered_set<const ClassDecl*> checkedClasses_, failedClasses_;
+    std::map<std::string, std::string> defines_;
+    std::set<std::string> definesUsed_;
+    int64_t constStepLimit_ = 10'000'000;
 
     // ---- checked errors (TypeCheckerErrors.cpp) ----
     struct Handler { // an enclosing `try:` block, while its body is walked

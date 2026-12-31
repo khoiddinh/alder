@@ -7,6 +7,8 @@
 # RUN: %alderc --rc-stats %s -o %t
 # RUN: %t 2>&1 | %FileCheck %s
 
+from gc import gc_collect
+
 interface Thing:
     fn name(self) -> string
 

@@ -2,7 +2,7 @@
 #
 # RUN: not %alderc --dump-ast %s 2>&1 >/dev/null | %FileCheck %s
 
-fn no_arrow():
+fn no_arrow_is_fine():
     pass
 
 print("at top level")
@@ -26,7 +26,6 @@ interface I:
     fn m(self) -> int:
         return 1
 
-# CHECK: error: expected '->' and a return type, found ':' (write `-> void` if the function returns nothing)
 # CHECK: error: only declarations can appear at the top level of a file
 # CHECK-NEXT:  8 | print("at top level")
 # CHECK-NEXT:    | ^~~~~~~~~~~~~~~~~~~~
@@ -35,4 +34,4 @@ interface I:
 # CHECK: error: structs can't inherit from a base class
 # CHECK: error: write the modifier before the name, like `final x: Type`
 # CHECK: error: interface methods have no body
-# CHECK: 6 errors generated.
+# CHECK: 5 errors generated.

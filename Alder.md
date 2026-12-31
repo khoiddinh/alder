@@ -29,13 +29,14 @@ Each feature below comes with a short **Design note** explaining why it works th
 17. [Generics](#generics)
 18. [Optionals](#optionals)
 19. [Errors](#errors)
-20. [Builtins (the prelude)](#builtins-the-prelude)
-21. [Memory model](#memory-model)
-22. [Threads](#threads)
-23. [Performance](#performance)
-24. [Standard library and FFI (internals)](#standard-library-and-ffi-internals)
-25. [Full example](#full-example)
-26. [Design decisions at a glance](#design-decisions-at-a-glance)
+20. [Modules and imports](#modules-and-imports)
+21. [Builtins (the prelude)](#builtins-the-prelude)
+22. [Memory model](#memory-model)
+23. [Threads](#threads)
+24. [Performance](#performance)
+25. [Standard library and FFI (internals)](#standard-library-and-ffi-internals)
+26. [Full example](#full-example)
+27. [Design decisions at a glance](#design-decisions-at-a-glance)
 
 ---
 
@@ -63,7 +64,7 @@ Developer and debugging flags:
 | `-g` | include debug info |
 | `--sanitize=address\|thread` | build with AddressSanitizer (available now) / ThreadSanitizer (§22) |
 | `--rc-stats` | at exit, print how many heap objects were allocated, freed and still live (available now) |
-| `--no-perftime` | compile `@perftime` and `with perftime(...)` away (available now) |
+| `--no-perftime` | compile `with perftime(...)` away (available now) |
 | `-D NAME=value` | override a top-level `const` (see [Build configuration](#build-configuration-with--d)) |
 
 `alderc` needs no external C++ compiler. It uses LLVM to produce machine code, then links it with Alder's small runtime library using the system C compiler (`cc`) as the linker driver, since `cc` knows where the C library is. On macOS that's the Xcode command-line tools.
@@ -105,7 +106,7 @@ total = add(first_value,
 
 **Plain values** are stored directly in the variable and copied on assignment. **Heap objects** are referenced: a variable holds a reference, and assigning or passing it shares the same object (see [Memory model](#memory-model)).
 
-### Size modifiers (optional) *(planned, §17)*
+### Size modifiers (optional)
 
 Plain `int` and `float` are the normal way to write Alder. When you need a specific width (binary formats, C interop, saving memory in huge lists), add a modifier:
 
@@ -122,7 +123,7 @@ big = int(small)            # converting between sizes is explicit
 narrow = int{32}(big)
 ```
 
-Literals take on whatever size the context expects (`pixels` above). Mixed-size arithmetic like `small + big` is an error until you convert one side. Integer overflow **traps** in debug builds (`-O0`) and wraps in optimised builds.
+Literals take on whatever size the context expects (`pixels` above), and so does arithmetic on literals alone (`mask: uint{64} = 1 << 63`, `hour: int{32} = 60 * 60`), which must fit. Mixed-size arithmetic like `small + big` is an error until you convert one side. Integer overflow in `+`, `-`, `*`, negation and `MIN / -1` **panics** in debug builds (`-O0`, "integer overflow: the result of `+` doesn't fit `int{8}`") and wraps in optimised builds. Converting to a smaller size (`int{8}(x)`) always wraps, and a float converts to an integer by dropping the fraction; shifts drop the bits shifted out.
 
 > **Design note.** Python has a single `int`, and most Alder code should too. Widths are an opt-in modifier rather than a zoo of names (`i32`, `u8`, …), so they stay out of your way until you need them.
 
@@ -269,13 +270,11 @@ p.norm2()                 # ok
 p.move(1)                 # error: `move` may modify `self`, but `p` is final
 ```
 
-Builtins follow the same rule: `len`, `print`, `str` and indexing accept final values; `.append`, `.pop` and `x[i] = …` don't.
+Builtins and the standard library's methods follow the same rule: `len`, `print`, `str`, indexing, `index` and `count` accept final values; `.append`, `.pop`, `.sort` and `x[i] = …` don't.
 
 **A final value stays final.** Assigning one to a new variable makes that variable read-only too (`alias = nums` can't be appended to), and so are loop variables over a final list's elements. A final value can't go anywhere it could be modified from later: it can't be stored in a field or a non-final variable, appended to a list, put in a list literal, returned, or passed to a non-`final` parameter. Use `copy(x)` to get a modifiable copy (a `copy` parameter does this for you).
 
 ### `const`: compile-time constants
-
-*(planned: §16)*
 
 ```python
 const MAX_USERS = 100
@@ -293,11 +292,9 @@ match code:
         print("ok")
 ```
 
-A `const` must be computable at compile time. It is typed, checked and scoped like any other declaration, and it is deeply unmodifiable like `final`. A `const` heap value (string or list) lives in the binary's read-only data: it is never allocated, counted or freed.
+A `const` must be computable at compile time. It is typed, checked and scoped like any other declaration, and it is deeply unmodifiable like `final`. A `const` heap value (string or list) lives in the binary's read-only data: it is never allocated, counted or freed. A constant can hold numbers, strings, lists, tuples, structs and optionals; not objects (they can change: use a struct, or a `final` variable), and not yet maps or sets.
 
-### Compile-time functions and `@pure`
-
-*(planned: §16)*
+### Compile-time functions
 
 Any function **without side effects** can be called while computing a `const`. The compiler simply runs it:
 
@@ -328,21 +325,11 @@ error: `FIB_30` must be computable at compile time
   note: `fib` calls `print` (line 3), which does I/O
 ```
 
-Compile-time evaluation is capped (10 million steps by default), so an accidental infinite loop gives an error instead of hanging the compiler.
-
-**`@pure` locks the promise in.** Marking a function `@pure` makes the compiler check, *at the function itself*, that it has no side effects, so a later edit can't silently break `const`s elsewhere. It's optional and mainly for library code:
-
-```python
-@pure
-fn clamp(x: int, lo: int, hi: int) -> int:
-    return max(lo, min(x, hi))
-```
+Compile-time evaluation is capped (10 million steps by default; `--const-steps=N` changes it), so an accidental infinite loop gives an error instead of hanging the compiler. Anything that would panic at run time (an index out of range, a failed `assert`, `panic(...)`) is a compile error instead, and so is integer overflow, as in debug builds. Classes can be used along the way (build a result with a helper object), as long as the constant itself doesn't hold one.
 
 ### Build configuration with `-D`
 
-*(planned: §16)*
-
-Any top-level `const` can be overridden when compiling; the new value must have the same type:
+Any top-level `const` of type `int`, `float`, `bool` or `string` can be overridden when compiling; the new value must fit the same type:
 
 ```python
 const DEBUG = false
@@ -389,6 +376,7 @@ A `.` after an integer only starts a fraction when a digit follows, so `1.bits` 
 | String | `+` concatenates two strings |
 | Comparison | `== != < <= > >=` |
 | Logical | `and or not` (short-circuit) |
+| Conditional | `a if cond else b` (only the chosen side is evaluated) |
 | Membership | `x in c`, `x not in c` for maps (keys), sets, lists and strings (substrings) |
 | Shifts | `<<`, `>>` (arithmetic), `>>>` (logical); shifting by a negative amount or by the type's width or more panics |
 | Assignment | `=` (targets: variable, `a[i]`, `obj.field`) |
@@ -411,11 +399,14 @@ Classes can define these operators for their own types with [dunder methods](#du
 | 3 | `<`, `<=`, `>`, `>=`, `==`, `!=` (chainable) |
 | 2 | `and` |
 | 1 | `or` |
-| 0 | `=` |
+| 0 | `a if c else b` |
+| — | `=` (a statement, not an operator) |
 
 Binary operators group left to right (`a - b - c` is `(a - b) - c`). `not` binds as tightly as unary minus, so `not a == b` means `(not a) == b`; write `not (a == b)` (or `a != b`) to negate a comparison.
 
 Comparisons chain as in Python: `0 <= i < len(xs)` means `0 <= i and i < len(xs)`, and each middle operand is evaluated only once. Any mix of the six comparison operators can chain (`a < b == c`); parentheses break a chain (`(a < b) < c` compares a `bool`).
+
+**Conditional expressions** work as in Python: `label = "even" if n % 2 == 0 else "odd"`. The condition must be a `bool`, and only the side it picks is evaluated. Both sides need the same type, with the usual adjustments: a number literal takes the other side's type (`x if ok else 0`), `none` on one side makes the result optional (`xs[i] if i < len(xs) else none` is a `T?`), and a class with its base class gives the base. A conditional binds looser than every operator (`a + 1 if c else b` is `(a + 1) if c else b`) and chains to the right: `"neg" if n < 0 else "zero" if n == 0 else "pos"`.
 
 `try` and `try?` apply to the whole expression after them; `spawn` takes a single call (`spawn f(x)`, `spawn obj.run()`).
 
@@ -427,11 +418,23 @@ Comparisons chain as in Python: `0 <= i < len(xs)` means `0 <= i and i < len(xs)
 fn add(x: int, y: int) -> int:
     return x + y
 
-fn greet(name: string) -> void:
+fn greet(name: string):          # no `-> T`: returns nothing (`-> void` may be written too)
     print("hello", name)
 ```
 
-Parameter and return types are always written out. Functions can be called before they are defined, in any order. Every path through a non-`void` function must `return` a value, or compilation fails. There are no lambdas or closures.
+Parameter types are always written out, and so is the return type of a function that returns a value. Functions can be called before they are defined, in any order. Every path through a function with a return type must `return` a value, or compilation fails. There are no lambdas or closures.
+
+**Default values** make trailing parameters optional:
+
+```python
+fn greet(name: string, greeting: string = "hello", times: int = 1):
+    ...
+
+greet("ann")                     # greeting "hello", times 1
+greet("bo", "hey", 3)
+```
+
+A default is evaluated **at each call** that leaves the argument out, as if the caller had written it. So `fn f(xs: list[int] = [])` gets a fresh list every time, unlike Python's shared default. Defaults can use constants, globals and other functions, but not the function's other parameters. Only trailing parameters can have them, and `ref` parameters can't. *(Keyword arguments, `greet("ann", times=2)`, are planned in §25.)*
 
 > **Design note.** Inference stops at function boundaries, as in Rust, Go and Swift. Signatures document the code, keep error messages local, and keep compilation fast.
 
@@ -522,21 +525,6 @@ Rules:
 - `ref` can't be combined with `final` or `copy`.
 
 > **Design note.** Python-style references are the default because they're cheap and familiar. `final`, `copy` and `ref` say in the *signature* what a function does with its argument: read it only, take its own copy, or change the caller's variable. In Python this information lives only in docstrings. `ref` is also required at the call site (like C#'s `ref`, or Swift's `&`), so you can see where a variable may change without opening the function. Write-back for fields and elements follows Swift's `inout`, which keeps `ref` memory-safe.
-
-### Attributes
-
-```python
-@nogc
-fn dot(a: list[float], b: list[float]) -> float:
-    ...
-```
-
-| Attribute | Meaning |
-|---|---|
-| `@nogc` | no reference-counting work; see [`@nogc` functions](#nogc-functions) |
-| `@pure` | no side effects, checked; can always run at compile time; see [Compile-time functions](#compile-time-functions-and-pure) |
-| `@perftime` | time every call; see [Timing code](#timing-code-perftime) |
-| `@inline`, `@noinline`, `@unchecked`, `@fastmath`, `@cold` | performance controls; see [Performance](#performance) |
 
 ---
 
@@ -877,6 +865,8 @@ fn main() -> int:
 A `struct` is a **value type**: like an `int`, it's stored directly in variables, fields and lists, and copied on assignment. There's no header, no reference count and no heap allocation. Use structs for small data such as points, colours, ranges and records, where C++ would use a plain `struct`.
 
 ```python
+from math import sqrt
+
 struct Vec3{Printable}:                  # structs can implement interfaces (in {})
     x: float
     y: float
@@ -1077,7 +1067,7 @@ An optional **must be opened with `match`** (OCaml-style). Using `n.value` direc
 
 ## Errors
 
-*(panics from `panic`, `assert`, division and modulo by zero, bad shifts and a zero `range` step, out-of-range indexes, `pop` on an empty list, missing map keys and changing a map during a loop available now, §6–8b; errors (`raise`, `try`) §12; integer overflow §17; stack traces §24)*
+*(panics from `panic`, `assert`, division and modulo by zero, bad shifts and a zero `range` step, out-of-range indexes, `pop` on an empty list, missing map keys and changing a map during a loop available now, §6–8b; errors (`raise`, `try`) §12; integer overflow at `-O0` §17; stack traces §24)*
 
 Alder separates two kinds of errors:
 
@@ -1196,6 +1186,41 @@ An error is returned like a second return value: one branch after each raising c
 
 ---
 
+## Modules and imports
+
+A program can be split into files, each a **module**. `import` makes another module's names available:
+
+```python
+import geometry                     # geometry.adr: its names as `geometry.name`
+import shapes.circle                # shapes/circle.adr: `shapes.circle.Circle`
+import shapes.circle as c           # ...or under a shorter name: `c.Circle`
+from geometry import Point, distance as dist   # names used directly
+from geometry import (Point, Shape,            # a long list can be in parentheses
+                      distance)
+
+fn main() -> void:
+    p = Point(3, 4)
+    print(geometry.distance(p, geometry.ORIGIN), dist(p, Point(0, 0)))
+    k: c.Circle = c.Circle(2.0)
+```
+
+- **Where modules come from.** `import a.b` reads `a/b.adr`, looked for next to the importing file, then in the program's own folder (the main file's), then in the standard library (`import math`). A file of your own with a standard library module's name hides it. The standard library is built into `alderc`, so it needs no files beside it; `--std-dir=DIR` uses the `.adr` files in `DIR` in place of the built-in ones.
+- **Imports go at the top** of a file, before anything else, one module per `import` line. `from m import *` isn't supported: list the names you use.
+- **Private names.** A top-level name starting with `_` is private to its module: other modules can't import it or use it as `m._name`.
+- **A module's name is taken.** In a file that does `import geometry`, nothing else can be called `geometry`, and a module isn't a value (`x = geometry` is an error).
+- **Each module is loaded once**, however many files import it, and modules may import each other in a cycle. Their globals are initialised before the code that imports them runs (in a cycle, in the order they were first imported).
+- **One program.** All modules are compiled together, so calling into another module costs the same as calling a function in your own file: it can be inlined. Only the main file's `main` starts the program.
+
+The prelude (the builtins and `Error` classes below) is imported into every module automatically, underneath the module's own names: a file can declare its own `print`, and still reach the original as `builtins.print`. `builtins` works like an imported module in every file (so nothing else can be called `builtins`):
+
+```python
+fn print(message: string) -> void:
+    builtins.print("[log] " + message)     # the builtin, not this function
+
+class ParseError(builtins.Error):
+    pass
+```
+
 ## Builtins (the prelude)
 
 These are always available with no import. *(Implemented in Alder itself from §19; see [internals](#standard-library-and-ffi-internals).)*
@@ -1217,7 +1242,36 @@ last = nums.pop()       # remove and return the last element (panics if empty)
 first = nums.pop(0)     # remove and return the element at an index
 n = len(nums)           # number of elements (also works on strings, and on classes with __len__)
 ```
-`append` and `pop` are list methods, as in Python (they'll be written in Alder in the standard library, §19). `len` is a function, also as in Python, so it works the same on lists, strings, maps, sets and classes that define `__len__`. Maps and sets have their own methods (see [Maps and sets](#maps-and-sets)).
+More list methods, as in Python:
+```python
+xs.insert(0, 9)         # put 9 before index 0
+xs.remove(9)            # remove the first 9 (panics if there's none)
+i = xs.index(3)         # where the first 3 is (panics if there's none; `3 in xs` says whether)
+n = xs.count(3)         # how many 3s
+xs.extend(ys)           # append every element of ys
+xs.reverse()            # in place
+xs.sort()               # in place, smallest first; stable
+ys = sorted(xs)         # a sorted copy
+xs.clear()              # remove everything
+```
+`sort`, `sorted` need `Comparable` elements (numbers, strings, or a class with `__lt__` and the other comparisons); `remove`, `index` and `count` need `Equatable` ones. They're all written in Alder in the standard library, `append` and `pop` included (on one internal primitive that resizes a list; at `-O2` they compile to the same code a built-in would). `len` is a function, also as in Python, so it works the same on lists, strings, maps, sets and classes that define `__len__`. Maps and sets have their own methods (see [Maps and sets](#maps-and-sets)).
+
+### Strings
+```python
+s = "  hello, world "
+s.strip()                  # "hello, world"   (also lstrip, rstrip: whitespace)
+s.split(",")               # ["  hello", " world "]
+"a b\tc".words()           # ["a", "b", "c"]: split on runs of whitespace
+"x\ny\n".lines()           # ["x", "y"]
+", ".join(["a", "b"])      # "a, b"
+s.find("o")                # 6, the first index; -1 if absent (also rfind)
+s.count("l")               # 3
+s.replace("world", "you")  # "  hello, you "
+s.startswith("  he")       # true (also endswith)
+"Hi".upper()               # "HI" (also lower; ASCII letters)
+"42".isdigit()             # true (also isalpha, isalnum, isspace)
+```
+These are methods of `string`, written in Alder in the standard library (`std/builtins.adr`). Strings can't be changed, so each returns a new string. Indexes count characters, not bytes. `sub in s` says whether `sub` occurs. *(`split()` with no separator is planned in §25; until then `words()` splits on whitespace.)*
 
 ### Ranges
 ```python
@@ -1233,23 +1287,35 @@ n = int(3.9)       # 3 (truncates)
 f = float(10)      # 10.0
 n = try int("42")  # parsing a string raises ValueError on bad input
 f = try float("2.5")
+ord("A")           # 65: a one-character string's code point
+chr(233)           # "é": the character with this code point
 ```
 
 ### Math
-`abs(x)`, `min(a, b)`, `max(a, b)`, `pow(b, e)`, `sqrt(x)`, `floor(x)`, `ceil(x)`
+`abs(x)`, `min(a, b)`, `max(a, b)` are builtins. `min` and `max` take two or more values of the same type (numbers or strings), or a single list.
 
-`min` and `max` take two or more values of the same type (numbers or strings), or a single list. `sqrt` takes a `float`. `floor` and `ceil` take a `float` and return an `int`, as in Python.
+The rest is in the `math` module (`from math import sqrt`, or `import math` and `math.sqrt(x)`): `pow(b, e)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, the constants `PI`, `E` and `TAU`, `gcd`, `lcm`, `clamp`, `radians` and `degrees`. `sqrt` takes a `float`. `floor` and `ceil` take a `float` and return an `int`, as in Python. (`sqrt`, `pow`, `floor` and `ceil` are still compiled to machine instructions; living in a module costs nothing.)
+
+### Standard library modules
+| Module | What's in it |
+|---|---|
+| `math` | `sqrt`, `pow`, `floor`, `ceil`, `PI`, `E`, `TAU`, `gcd`, `lcm`, `clamp`, `radians`, `degrees` |
+| `gc` | `gc_collect()`: run the cycle collector now |
+| `perf` | `perftime("label")` for `with perftime(...):` |
+| `atomic` | *(planned, §22)* `load`, `store`, `swap`, `cas`, `add`, `sub` and the memory orders `RELAXED` … `SEQ_CST`, for lock-free code (`unsafe` only) |
+
+Using one of these names without importing it is an error that says which module it's in.
 
 ### Memory and threads
-`panic(msg)` and `assert cond, msg` stop the program (see [Panics](#panics)); `copy(x)` makes a deep copy (see [Passing arguments](#passing-arguments-value-reference-final-copy-ref)); `gc_collect()` runs the cycle collector now and returns how many objects it freed; `channel[T]()` creates a thread channel (see [Threads](#threads)).
+`panic(msg)` and `assert cond, msg` stop the program (see [Panics](#panics)); `copy(x)` makes a deep copy (see [Passing arguments](#passing-arguments-value-reference-final-copy-ref)); `gc_collect()` (from the `gc` module) runs the cycle collector now and returns how many objects it freed; `channel[T]()` creates a thread channel (see [Threads](#threads)).
 
 ---
 
 ## Memory model
 
-*(reference counting and the cycle collector available now; `region:` §20, `@nogc` §21, `unsafe` §18)*
+*(all available now)*
 
-**In short:** like Python, you don't free memory. Heap objects are **reference counted** and freed the moment nothing refers to them; a **cycle collector** cleans up objects that only refer to each other. For speed or control there are three opt-in tools: `region:` blocks, `@nogc` functions and `unsafe` code.
+**In short:** like Python, you don't free memory. Heap objects are **reference counted** and freed the moment nothing refers to them; a **cycle collector** cleans up objects that only refer to each other. For speed or control there are two opt-in tools: `region:` blocks and `unsafe` code.
 
 ### What lives where
 
@@ -1359,7 +1425,7 @@ When `a` and `b` go out of scope, each object still has rc=1 (from the other). T
 2. Subtract references coming from *inside* that set: b→a makes a=0; a→b makes b=0.
 3. Anything still above 0 is referenced from outside, so it survives, along with everything it reaches. Everything else is garbage. Here both are freed.
 
-The collector runs automatically every so many allocations, and you can call `gc_collect()` to run it right away (it returns how many objects it freed). Objects whose reference count reaches 0 are still freed at once; the collector only finds the ones a cycle keeps alive.
+The collector runs automatically every so many allocations, and you can call `gc_collect()` (`from gc import gc_collect`) to run it right away (it returns how many objects it freed). Objects whose reference count reaches 0 are still freed at once; the collector only finds the ones a cycle keeps alive.
 
 **Only types that can form a cycle take part.** The compiler works this out from the types: `Node` with a field `next: Node?` can, and so can a `list[Node]` that a `Node` holds. A class whose fields are numbers, strings or classes that can't lead back to it can't, and neither can a list of such things; those are never tracked and cost the collector nothing. Most classes are like that.
 
@@ -1367,25 +1433,27 @@ The collector runs automatically every so many allocations, and you can call `gc
 
 ### `region:` blocks: objects that die together
 
-*(planned, §20)*
-
-Reference counting costs a little on every assignment. In a hot loop that creates many short-lived objects, a `region:` block removes that cost:
+Reference counting costs a little on every assignment, and every object is a separate `malloc` and `free`. In a hot loop that creates many short-lived objects, a `region:` block removes both costs:
 
 ```python
 fn longest(words: list[string]) -> int:
     best = 0
     for w in words:
         region:
-            parts = split(w, "-")      # allocated in the region: no counting
-            joined = join(parts, "")
+            parts = w.split("-")       # allocated in the region: no counting
+            joined = "".join(parts)
             if len(joined) > best:
                 best = len(joined)     # int: a plain value, safe to keep
     return best
 ```
 
-- Entering a `region:` starts an **arena**, a large block where each allocation is just a pointer bump.
+- Entering a `region:` starts an **arena**, a large block where each allocation is just a pointer bump. A list's elements go in the arena too.
 - Objects inside are never counted.
-- At the end of the block the **whole arena is freed at once**.
+- At the end of the block the **whole arena is freed at once**. That happens however the block is left: at its end, or by `return`, `break`, `continue` or an error.
+- Everything made while the block runs goes in the arena, including what the functions it calls make. Regions can be nested; each has its own arena.
+- An arena from a finished region is kept for the next one, so a region inside a loop costs almost nothing to enter.
+
+In the binary-trees benchmark, wrapping each short-lived tree in a `region:` takes the run from 600 ms to 360 ms (C++ with `new`/`delete`: 290 ms).
 
 **Safety:** the compiler refuses to let region objects escape:
 
@@ -1398,30 +1466,28 @@ region:
     keep.append(s[0])     # ok: s[0] is an int (a plain value)
 ```
 
-Escaping by being returned, stored in an outer variable, list or field, or assigned to a `static` field is also caught, including through calls into other functions.
+These are all errors when the value may have been made in the region:
 
-### `@nogc` functions
+- assigning it to a variable declared outside the region, a parameter, or a global;
+- returning it;
+- storing it in a field, element or map key of an object made outside the region (`box.v = s`, `outer.append(s)`, `counts[w] = 1`, a `for ref` loop variable), or in a `static` field;
+- in a nested region, storing it in a container of the outer region;
+- passing it to a function that does one of those with its argument, found from the function's body. That includes `ref` parameters, every class's version of a method called through an interface or a base class, and the standard library's methods (`names.extend(...)`, `names.insert(...)`);
+- calling, inside the region, a function that stores objects *it* makes somewhere outside (a method that sets `self.v = [n]` on an object made outside).
 
-*(planned, §21)*
+The way out is `copy(x)`, or a `copy` parameter: the copy is made in normal memory, and so is everything it holds. A number, `bool` or struct of plain values is copied anyway, and a string literal lives in the program itself, so they are always fine to keep.
 
-```python
-@nogc
-fn dot(a: list[float], b: list[float]) -> float:
-    s = 0.0
-    for i in range(len(a)):
-        s = s + a[i] * b[i]
-    return s
-```
+The check is conservative: it follows what a variable *might* hold, so `counts[w] = counts.get(w, 0) + 1` is refused for a string `w` made in the region even when `w` is already a key. Write `counts[copy(w)] = ...`, or count outside the region.
 
-`@nogc` is a promise that the compiler checks: the function allocates nothing outside a `region:` and calls only other `@nogc` functions. In exchange it contains **zero** reference-counting work. Writing `tmp = [1.0]` inside it is a compile error.
+An error raised inside a region is copied out of the arena as it leaves, so `except` outside catches it as usual.
 
 ### `unsafe` code
 
-*(planned, §18)*
+Raw memory (`ptr[T]`, `alloc`, `free`) exists for the standard library and for calling C. **Regular Alder code never needs it.** It's only allowed inside `unsafe fn` or `unsafe:` blocks (and in std): `alloc`, `free`, indexing a pointer, pointer arithmetic, `ptr[U](p)` and calls to `extern fn` or `unsafe fn` are errors anywhere else, and only an `unsafe fn` can take or return a pointer.
 
-Raw memory (`ptr[T]`, `alloc`, `free`) exists for the standard library and for calling C. **Regular Alder code never needs it.** It's only allowed inside `unsafe fn` or `unsafe:` blocks (and in std). Even there, the compiler enforces cleanup (RAII):
+A pointer is just an address, as in C: there are no ownership rules, and freeing memory is up to you. (Tracking owners would mean unique, shared and weak pointer kinds; for memory that manages itself, use a list.) Two tools make cleanup easy:
 
-**1. Prefer scoped allocations, which are freed automatically on every path:**
+**Scoped allocations** are freed automatically when their block is left, by any path:
 ```python
 unsafe fn sum_squares(n: int) -> int:
     with buf = alloc[int](n):
@@ -1433,25 +1499,18 @@ unsafe fn sum_squares(n: int) -> int:
         return total            # buf is freed before returning
 ```
 
-**2. Otherwise, every allocation must be freed or handed off exactly once on every path:**
+**`defer`** runs a statement when the block it's in is left, however that happens: the end of the block, `return`, `break`, `continue` or an error. Several run in reverse order. At the top of a function, that's when the function exits; in a loop, at the end of each iteration. A deferred statement can't itself `return`, `break`, `continue` or raise. `defer` works in any code, not just `unsafe`.
 ```python
-unsafe fn bad(n: int) -> void:
+unsafe fn first_square(n: int) -> int:
     p = alloc[int](n)
-    if n > 10:
-        free(p)
-    # error: `p` (allocated at line 2) is never freed when `n > 10` is false
-    #  help: add `defer free(p)` right after the allocation
-
-unsafe fn worse(n: int) -> int:
-    p = alloc[int](n)
-    defer free(p)               # runs when the function exits, by any path
-    free(p)                     # error: `p` freed twice (also freed by the defer)
-    return p[0]                 # error: `p` used after free
+    defer free(p)               # runs however the function exits
+    p[0] = n * n
+    return p[0]
 ```
 
-**3. Pointers derived from an allocation can't outlive it** (the same escape check as `region:`).
+`alloc[T](n)` gives zeroed memory, and panics if `n` is negative. Pointer arithmetic works in elements: `p + 4`, `p - 1`, and `q - p` is how many elements apart they are.
 
-**4. Debug builds** add a runtime check on every pointer use that catches anything the static checks can't see, such as pointer arithmetic gone wrong.
+**Debug builds** (`-O0`) check every pointer use at run time: an access outside the allocation it points into, a use after free, freeing twice, or freeing a pointer that isn't the start of an allocation all panic instead of corrupting memory. Optimised builds don't check.
 
 ### Summary
 
@@ -1460,8 +1519,7 @@ unsafe fn worse(n: int) -> int:
 | Reference counting | nothing | count updates on assignments; calls are free | automatic |
 | Cycle collector | nothing | occasional scan of objects that can hold references | automatic |
 | `region:` | one block keyword | near zero; bulk free | escapes are compile errors |
-| `@nogc` | one attribute | zero | compiler-checked |
-| `unsafe` + `ptr` | std / C interop only | zero | every path checked + debug runtime checks |
+| `unsafe` + `ptr` | std / C interop only | zero | debug-build runtime checks; scoped `with` and `defer` for cleanup |
 
 > **Design note.** Reference counting gives Python's "objects are references, memory just works" model with predictable, pause-free freeing. The opt-in tools give control exactly where it's needed, and each comes with a compile-time check so it can't silently corrupt memory.
 
@@ -1570,7 +1628,9 @@ with threads:
     a = spawn crunch(data)        # data is copied for this thread; data itself stays unshared
 ```
 
-**Rules the compiler enforces:** objects from a `region:` can't be passed to `spawn` (regions belong to one thread) unless the parameter is `copy`, and `@nogc` functions can't `spawn`.
+**Atomics** for building lock-free structures in `unsafe` code come from the std's `atomic` module (`import atomic`, or `from atomic import load, cas`): `atomic.load(x, order)`, `atomic.store(x, v, order)`, `atomic.swap(x, v, order)`, `atomic.cas(x, expected, new, order)` (returns whether it swapped), `atomic.add`/`atomic.sub` (return the old value). They work on `int`, `bool` and `ptr[T]` fields and pointer targets. `order` is one of the module's constants `RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST`; it may be left out, meaning `SEQ_CST`. A misspelled order is a compile error, and so is an order that makes no sense for the operation (`RELEASE` on a `load`). (Turning automatic locking off for a lock-free structure needs a way to mark it; that waits for attributes, see the plan's TODO.)
+
+**Rules the compiler enforces:** objects from a `region:` can't be passed to `spawn` (regions belong to one thread) unless the parameter is `copy`.
 
 ### What it costs
 
@@ -1606,46 +1666,21 @@ Alder aims for C++-level speed. Most of it is automatic; the rest is opt-in.
   text = sb.build()
   ```
 
-### Performance attributes
-
-*(planned, §23)*
-
-| Attribute | Effect |
-|---|---|
-| `@inline` / `@noinline` | always / never inline this function |
-| `@unchecked` | no bounds or overflow checks inside this function; only use it where indexes are proven safe |
-| `@fastmath` | allow the compiler to reorder floating-point maths (enables SIMD; results may differ in the last bits) |
-| `@cold` | rarely called (error paths); keeps it out of the hot code |
-| `@nogc` | no reference counting; see [`@nogc` functions](#nogc-functions) |
-
-```python
-@inline
-@fastmath
-fn dot(a: view[float], b: view[float]) -> float:
-    s = 0.0
-    for i in range(len(a)):
-        s = s + a[i] * b[i]
-    return s
-```
-
-Combined with `struct`, `region:`, `@nogc` and `unsafe`, these give C++-level control exactly where you ask for it, while the rest of the program stays simple.
-
-### Timing code: `@perftime`
+### Timing code: `perftime`
 
 *(available now, §9; threads §22)*
 
-Mark a function or a block to time it. A summary is printed to stderr when the program exits:
+Wrap a block in `with perftime("label"):` to time it. A summary is printed to stderr when the program exits:
 
 ```python
-@perftime
-fn solve(grid: list[int]) -> int:
-    ...
+from perf import perftime
 
 fn main() -> int:
     with perftime("parse step"):
         data = parse(text)
     for i in range(120):
-        solve(data)
+        with perftime("solve"):
+            solve(data)
     return 0
 ```
 
@@ -1655,11 +1690,11 @@ solve                 120   812.4 ms    6.77 ms    5.91 ms   11.02 ms
 parse step              1    43.1 ms    43.1 ms    43.1 ms    43.1 ms
 ```
 
-- Rows are sorted by total time. A block is also timed when `break`, `continue` or `return` leaves it. The table is printed after a panic too, without the call that panicked.
+- Rows are sorted by total time. A block is also timed when `break`, `continue` or `return` leaves it. The table is printed after a panic too, without the block that panicked.
 - A label must be a constant string, since each label is one row.
-- Each timed call costs about 20 ns (one high-resolution clock read at each end).
+- Each timed block costs about 20 ns (one high-resolution clock read at each end).
 - Measurements from all threads are combined into one table.
-- `alderc --no-perftime` compiles every `@perftime` away, for production builds.
+- `alderc --no-perftime` compiles every `with perftime(...)` away, for production builds.
 
 ### Benchmarks
 
@@ -1671,7 +1706,7 @@ The repository keeps a benchmark suite (`bench/`, run with `make bench`): each p
 
 ## Standard library and FFI (internals)
 
-*(planned, §18–19)* Regular Alder users never need this section.
+*(`extern fn` available now; the standard library moves into Alder in §19)* Regular Alder users never need this section.
 
 The builtins are mostly **written in Alder** (`std/*.adr`), on top of a very small C core (`runtime/core.c`) that handles allocation, the cycle collector, arenas, threads and raw I/O:
 
@@ -1691,7 +1726,27 @@ unsafe fn print_bytes(s: string) -> void:
     write(1, s.data, s.len)
 ```
 
-When `alderc` is built, the std library is compiled to LLVM bitcode and embedded in the compiler. Every program is merged with it, so the optimiser can inline std functions straight into your code. `extern`, `ptr` and `unsafe` are only allowed in std and in `unsafe` code.
+An `extern fn` takes and returns C types only: numbers (`int{8}` is C's `int8_t`, and so on), `bool`, `ptr[T]`, and `ptr[T]?` for a pointer that may be null (`none`); small integers and `bool` are widened as C expects. It's called by its C name, and the program is linked with the C library.
+
+The std library's source is built into `alderc` (and can be replaced with `--std-dir`). Its modules are compiled together with the program like any imported module, so the optimiser can inline std functions straight into your code. *(Later: a bitcode cache of the non-generic parts, for compile speed.)* `extern`, `ptr` and `unsafe` are only allowed in std and in `unsafe` code.
+
+**Methods of built-in types** are ordinary functions in a std module whose first parameter is `self` with that type:
+
+```python
+# std/builtins.adr
+fn startswith(self: string, prefix: string) -> bool:
+    return len(prefix) <= len(self) and self[:len(prefix)] == prefix
+```
+
+`s.startswith("ab")` is then the call `startswith(s, "ab")`: the type checker rewrites it, so it's compiled, inlined and evaluated in constants like any function. Such a function isn't a name in scope (a program can have its own `startswith`), and one starting with `_` can only be called from the standard library. A generic one works the same way: `fn sort[T: Comparable](self: list[T])` is `xs.sort()`, with `T` taken from the list. A method whose `self` isn't `final` changes its receiver, so it can't be used on a `final` list. *(For `string` and `list` now.)*
+
+A panic inside the standard library is reported at the program's line that called into it, then where in the library:
+
+```
+panic: `remove`: the value isn't in the list
+  at main (shop.adr:12)
+  in the standard library's remove[int] (builtins.adr:272)
+```
 
 > **Design note.** Keeping builtins out of the compiler means adding a builtin is just writing Alder. The same `extern fn` mechanism lets Alder call any C library.
 
@@ -1753,14 +1808,14 @@ fn main() -> int:
 | Errors | checked `raises A, B`; `try`, `try?`, `try`/`except`/`finally`; uncatchable panics for bugs | Python syntax, no surprise exceptions, bugs stay loud |
 | Unmodifiable | `final`: deep, runtime; functions opt in with `final` params / `final self` | safe sharing without locks; explicit read-only APIs |
 | Argument passing | plain values by value; heap objects by reference; `final` (read-only), `copy` (deep, private, free when unique) and `ref` (change the caller's variable; `ref` at the call site too) params | Python default, with intent stated in the signature |
-| Constants | `const` + compile-time evaluation of side-effect-free functions; optional `@pure`; `-D` overrides; no macros | typed, scoped, checked replacement for macros and `constexpr` |
+| Constants | `const` + compile-time evaluation of side-effect-free functions; `-D` overrides; no macros | typed, scoped, checked replacement for macros and `constexpr` |
 | Value types | `struct`: inline, copied, no refcount; `ref self` to modify | contiguous data and no per-object overhead, like C++ |
 | Maps and sets | `map[K, V]`, `set[T]` hash tables by default; `{ordered}` for sorted B-trees | fast by default, sorted with range queries when asked |
 | Tuples | immutable anonymous structs `(int, string)`; constant indexes, unpacking | multiple returns and swaps with no heap allocation |
 | Generics | `[T: Constraint]`, one compiled copy per type, constraints are interfaces | template speed, checked once with clear errors |
 | Views | `xs{a:b}` zero-copy `view[T]`; `[]` slices still copy | `std::span` speed with Python defaults |
-| Performance | automatic inlining, devirtualisation, stack allocation, RC optimisation; opt-in `@inline`/`@unchecked`/`@fastmath`/`@cold`; `@perftime` | fast by default, manual control when asked |
+| Performance | automatic inlining, devirtualisation, stack allocation, RC optimisation; `with perftime(...)` | fast by default, manual control when asked |
 | Memory | refcounting + cycle collector | Python semantics, predictable, no pauses |
-| Manual memory | `region:`, `@nogc`, `unsafe` (RAII-checked) | control where it matters, checked by the compiler |
+| Manual memory | `region:`, `unsafe` (raw pointers, `with`/`defer` cleanup, debug checks) | control where it matters |
 | Threads | structured `with threads:`, `spawn`, auto-locking | Python ease, no data races, no move/borrow rules |
 | Std library | written in Alder over a small C core via `extern fn` | builtins aren't compiler special cases |

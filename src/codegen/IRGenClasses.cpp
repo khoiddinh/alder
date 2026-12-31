@@ -86,7 +86,7 @@ void IRGen::declareClasses(ModuleNode* module) {
                 llvm::Type* type = lower(f->symbol->type);
                 slots_[f->symbol] = new llvm::GlobalVariable(
                     *module_, type, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
-                    llvm::Constant::getNullValue(type), "alder.static." + cls->name + "." + f->name);
+                    llvm::Constant::getNullValue(type), "alder.static." + irName(cls->symbol) + "." + f->name);
             }
     }
     for (ClassDecl* cls : decls) emitClassInfo(layoutOf(cls->symbol));
@@ -144,7 +144,7 @@ void IRGen::declareConstructor(ClassDecl* cls) {
     if (init && !checker_.signature(init).raises.empty())
         ret = llvm::StructType::get(context_, {builder_.getPtrTy(), builder_.getPtrTy()});
     auto* f = llvm::Function::Create(llvm::FunctionType::get(ret, params, false), llvm::Function::InternalLinkage,
-                                     "alder." + cls->name + ".new", module_.get());
+                                     "alder." + irName(cls->symbol) + ".new", module_.get());
     layout.ctor = f;
     layout.init = init;
 }
@@ -367,7 +367,7 @@ llvm::FunctionType* IRGen::functionType(const Signature& sig, bool method) {
 // ============================================================================
 
 llvm::Constant* IRGen::itable(const Symbol* cls, const Symbol* iface) {
-    std::string key = cls->name + "." + iface->name;
+    std::string key = irName(cls) + "." + irName(iface);
     auto it = itables_.find(key);
     if (it != itables_.end()) return it->second;
     std::vector<llvm::Constant*> entries;
@@ -383,7 +383,7 @@ llvm::Constant* IRGen::itable(const Symbol* cls, const Symbol* iface) {
 
 llvm::Function* IRGen::virtualThunk(const Symbol* cls, FuncDecl* fn) {
     // For an itable: call `fn` through the object's vtable, passing the arguments along.
-    std::string name = "alder." + cls->name + "." + fn->name + ".virtual";
+    std::string name = "alder." + irName(cls) + "." + fn->name + ".virtual";
     if (llvm::Function* f = module_->getFunction(name)) return f;
     llvm::FunctionType* type = functions_.at(fn)->getFunctionType();
     return helperFunction(name, type, [&](llvm::Function* f) {

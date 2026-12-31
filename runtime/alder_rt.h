@@ -72,6 +72,7 @@ enum {
     ALDER_OBJ_SHARED = 1u << 1,   // reachable from more than one thread: atomic counts (§22)
     ALDER_OBJ_FROZEN = 1u << 2,   // deeply unmodifiable (§8)
     ALDER_OBJ_IMMORTAL = 1u << 3, // static data (literals, constants): never counted or freed
+    ALDER_OBJ_ARENA_DATA = 1u << 4, // a list in a region whose elements are in its arena too
 };
 
 /// The header at the start of every heap object (40 bytes).
@@ -133,7 +134,12 @@ typedef struct AlderLoc {
     const char* fn;
     const char* file;
     int32_t line;
+    int32_t std; // in the standard library: reported at `alder_std_caller`
 } AlderLoc;
+
+/// Where the program last called into the standard library (set by generated code), so a
+/// panic inside it is reported at the program's line.
+extern _Thread_local const AlderLoc* alder_std_caller;
 
 /// Text being formatted for `print` or `str()`. Generated code keeps it on the stack.
 typedef struct AlderBuf {
@@ -163,6 +169,10 @@ int64_t alder_str_cmp(const AlderString* a, const AlderString* b);
 /// `needle in haystack`: whether `needle` occurs in `haystack` (the empty string always does).
 int8_t alder_str_contains(const AlderString* needle, const AlderString* haystack);
 AlderString* alder_str_index(const AlderString* s, int64_t index, const AlderLoc* loc);
+/// `ord(c)`: the code point of a one-character string (panics otherwise).
+int64_t alder_str_ord(const AlderString* s, const AlderLoc* loc);
+/// `chr(n)`: the one-character string with code point `n` (panics if there's none).
+AlderString* alder_str_chr(int64_t code, const AlderLoc* loc);
 AlderString* alder_str_substr(const AlderString* s, int64_t start, int64_t count);
 AlderString* alder_input(const AlderString* prompt);
 
@@ -172,7 +182,9 @@ void alder_list_grow(AlderList* list, int64_t min_cap);
 AlderList* alder_list_copy_range(const AlderList* list, int64_t start, int64_t count);
 AlderList* alder_list_concat(const AlderList* a, const AlderList* b);
 void alder_list_extend(AlderList* dst, const AlderList* src, int64_t start, int64_t count);
-void alder_list_remove(AlderList* list, int64_t index);
+/// Shrink a list to `n` elements, releasing the references the dropped ones held (the std's
+/// `_list_set_len`, when it shrinks; growing is generated inline).
+void alder_list_truncate(AlderList* list, int64_t n);
 
 // ---- maps and sets (§8b) ----
 // Keys and values are passed by pointer to their inline bytes. A value passed in is owned: the
@@ -214,7 +226,7 @@ int8_t alder_map_eq(AlderMap* a, AlderMap* b, int8_t (*value_eq)(const void*, co
 
 // ---- timing (§9) ----
 
-/// The totals for one `@perftime` function or `perftime("label")`. Generated code emits one
+/// The totals for one `perftime("label")`. Generated code emits one
 /// zero-initialised (apart from `name`) static per site.
 typedef struct AlderPerfSite {
     const char* name;
@@ -243,6 +255,14 @@ void alder_free(AlderObject* obj);
 /// A deep copy (+1), preserving sharing inside the copied structure. Strings are immutable,
 /// so they're shared rather than copied. These three take NULL (`none`) and return it.
 AlderObject* alder_deep_copy(AlderObject* obj);
+
+// ---- regions (§20) ----
+/// Start a `region:`: until the matching exit, objects are made in its arena.
+void alder_region_enter(void);
+/// End the innermost region: everything made in it is freed.
+void alder_region_exit(void);
+/// An error leaving a region: copied out of the arena if it was made there.
+AlderObject* alder_region_rescue(AlderObject* obj);
 /// Takes one count on `obj`. Returns it if nothing else can see it or anything inside it,
 /// else a deep copy (releasing `obj`). This is how `copy` hands an object over for free.
 AlderObject* alder_take_or_copy(AlderObject* obj);
@@ -258,6 +278,18 @@ void alder_rc_stats(void);
 int64_t alder_gc_collect(void);
 /// How many objects the cycle collector is tracking.
 int64_t alder_gc_tracked(void);
+
+// ---- raw memory (§18): `alloc[T](n)` and `free(p)` in `unsafe` code ----
+
+/// `n` zeroed elements of `size` bytes; panics if `n` is negative or the memory runs out.
+void* alder_raw_alloc(int64_t n, int64_t size, const AlderLoc* loc);
+void alder_raw_free(void* p);
+/// The debug build's: recorded, so that `alder_raw_check` can check each use.
+void* alder_raw_alloc_checked(int64_t n, int64_t size, const AlderLoc* loc);
+void alder_raw_free_checked(void* p, const AlderLoc* loc);
+/// Panics if `bytes` at `p` are in freed memory, or past either end of the allocation `p`
+/// points into. Memory `alloc` didn't make (from C) isn't checked.
+void alder_raw_check(void* p, int64_t bytes, const AlderLoc* loc);
 
 // ---- classes (§10) ----
 

@@ -39,6 +39,8 @@ struct Symbol {
     ParamMode paramMode = ParamMode::Default;
     bool isStatic = false;
     bool isBuiltin = false;
+    bool inPrelude = false; // a top-level function of the prelude: hidden by a local, like a builtin
+    std::string module;     // top-level names of an imported module: its name (`geometry.shapes`)
 
     // Classes, structs and interfaces.
     std::unordered_map<std::string, Symbol*> members;

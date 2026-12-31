@@ -1,0 +1,80 @@
+# Raw memory and C calls: `strlen` and `memcpy` on memory from `alloc`, a `with` buffer,
+# pointer arithmetic and comparison, `ptr[T]?` from a C function that may return null,
+# small integers passed to C, and `defer` running in reverse when each block is left (a loop
+# iteration, a `continue`, the function), the same at -O0 (with pointer checks) and -O2.
+#
+# RUN: %alderc %s -o %t && %t | %FileCheck %s
+# RUN: %alderc -O2 %s -o %t.opt && %t.opt | %FileCheck %s
+
+extern fn strlen(s: ptr[uint{8}]) -> uint{64}
+extern fn memcpy(dst: ptr[uint{8}], src: ptr[uint{8}], n: uint{64}) -> ptr[uint{8}]
+extern fn getenv(name: ptr[uint{8}]) -> ptr[uint{8}]?
+extern fn abs(x: int{32}) -> int{32}
+
+unsafe fn c_string(codes: list[int]) -> ptr[uint{8}]:
+    p = alloc[uint{8}](len(codes) + 1)
+    for i in range(len(codes)):
+        p[i] = uint{8}(codes[i])
+    return p
+
+unsafe fn sum_squares(n: int) -> int:
+    with buf = alloc[int](n):
+        for i in range(n):
+            buf[i] = i * i
+        total = 0
+        for i in range(n):
+            total = total + buf[i]
+        return total
+
+unsafe fn copy_demo() -> void:
+    src = c_string([104, 101, 108, 108, 111, 44, 32, 119, 111, 114, 108, 100])
+    defer free(src)
+    n = strlen(src)
+    dst = alloc[uint{8}](int(n) + 1)
+    defer free(dst)
+    memcpy(dst, src, n + 1)
+    dst[0] = 74
+    print(n, strlen(dst), dst[0], dst[4])
+    end = dst + int(n)
+    print(end - dst, end[0], (end - 1)[0], dst < end, dst == dst + 0)
+
+unsafe fn env() -> void:
+    name = c_string([90, 90, 81, 95, 85, 78, 83, 69, 84])
+    defer free(name)
+    match getenv(name):
+        case none:
+            print("unset")
+        case v:
+            print("set", strlen(v))
+
+fn order() -> void:
+    defer print("deferred 1")
+    defer print("deferred 2")
+    for i in range(3):
+        defer print("end of iteration", i)
+        if i == 1:
+            continue
+        print("body", i)
+    print("leaving")
+
+fn main() -> void:
+    unsafe:
+        print(sum_squares(10))
+        copy_demo()
+        env()
+        print(abs(-5))
+    order()
+
+# CHECK:      285
+# CHECK-NEXT: 12 12 74 111
+# CHECK-NEXT: 12 0 100 true true
+# CHECK-NEXT: unset
+# CHECK-NEXT: 5
+# CHECK-NEXT: body 0
+# CHECK-NEXT: end of iteration 0
+# CHECK-NEXT: end of iteration 1
+# CHECK-NEXT: body 2
+# CHECK-NEXT: end of iteration 2
+# CHECK-NEXT: leaving
+# CHECK-NEXT: deferred 2
+# CHECK-NEXT: deferred 1

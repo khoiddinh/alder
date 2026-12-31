@@ -12,11 +12,11 @@ class Job{Worker}:
 
 const job_size = 1000
 
-@perftime
 fn main() -> void:
     num_threads = 10
     with threads:
+        worker_list = []
         for (i: int) in range(num_threads):
-            spawn Job(1000).work()
-    
+            worker_list.append(spawn Job(1000).work())
         
+    

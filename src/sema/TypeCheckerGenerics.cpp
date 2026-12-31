@@ -316,6 +316,7 @@ Symbol* TypeChecker::instantiateType(Symbol* generic, const std::vector<const Ty
     Cloner cloner(*ast_, *symbolTable_, b);
     if (auto* cls = dyn_cast<ClassDecl>(generic->decl)) {
         ClassDecl* copy = cloner.cloneClass(cls, name);
+        copy->symbol->module = generic->module; // named like the generic in the IR
         instances_[key] = copy;
         resolveInterfaceArgs(copy);
         depth_[copy] = depth + 1;
@@ -354,6 +355,8 @@ FuncDecl* TypeChecker::instantiateFunction(FuncDecl* fn, const std::vector<const
     Cloner cloner(*ast_, *symbolTable_, b);
     FuncDecl* copy = cloner.cloneFunction(fn, name, owner);
     copy->typeParams.clear();
+    copy->builtinMethod = fn->builtinMethod;
+    if (copy->symbol && fn->symbol) copy->symbol->module = fn->symbol->module; // named like the generic in the IR
     instances_[key] = copy;
     depth_[copy] = depth + 1;
     signature(copy);

@@ -1,20 +1,22 @@
-# The table is printed after a panic too, with the calls that finished.
+# The table is printed after a panic too, with the blocks that finished.
 #
 # RUN: %alderc %s -o %t
 # RUN: %exitcode %t 2>&1 | %FileCheck %s
 
-@perftime
+from perf import perftime
+
 fn check(n: int) -> int:
     assert n < 3, "too big"
     return n
 
 fn main() -> void:
     for i in range(5):
-        print(check(i))
+        with perftime("check"):
+            print(check(i))
 
 # CHECK:      2
 # CHECK-NEXT: panic: assertion failed: too big
-# CHECK-NEXT:   at check ({{.*}}panic.adr:8)
+# CHECK-NEXT:   at check ({{.*}}panic.adr:9)
 # CHECK-NEXT: perftime {{ *}}calls
 # CHECK-NEXT: check {{ *}}3 {{.*}}
 # CHECK-NEXT: exit code: 101

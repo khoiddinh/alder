@@ -21,6 +21,7 @@ const char* nodeKindName(NodeKind kind) {
     case NodeKind::Unary: return "Unary";
     case NodeKind::Binary: return "Binary";
     case NodeKind::CompareChain: return "CompareChain";
+    case NodeKind::Conditional: return "Conditional";
     case NodeKind::Call: return "Call";
     case NodeKind::Index: return "Index";
     case NodeKind::Slice: return "Slice";
@@ -54,6 +55,7 @@ const char* nodeKindName(NodeKind kind) {
     case NodeKind::UnsafeStmt: return "UnsafeStmt";
     case NodeKind::DeferStmt: return "DeferStmt";
     case NodeKind::FuncDecl: return "FuncDecl";
+    case NodeKind::ImportDecl: return "ImportDecl";
     case NodeKind::ClassDecl: return "ClassDecl";
     case NodeKind::InterfaceDecl: return "InterfaceDecl";
     case NodeKind::FieldDecl: return "FieldDecl";
@@ -121,6 +123,12 @@ const char* binaryOpDunder(BinaryOp op) {
     }
 }
 
+std::string ImportDecl::dotted() const {
+    std::string out;
+    for (const std::string& part : path) out += (out.empty() ? "" : ".") + part;
+    return out;
+}
+
 void forEachChild(Expr* expr, const std::function<void(Expr*)>& visit) {
     switch (expr->kind()) {
     case NodeKind::Tuple:
@@ -148,6 +156,13 @@ void forEachChild(Expr* expr, const std::function<void(Expr*)>& visit) {
     case NodeKind::CompareChain:
         for (Expr* e : static_cast<CompareChainExpr*>(expr)->operands) visit(e);
         return;
+    case NodeKind::Conditional: { // in evaluation order
+        auto* c = static_cast<ConditionalExpr*>(expr);
+        visit(c->cond);
+        visit(c->then);
+        visit(c->otherwise);
+        return;
+    }
     case NodeKind::Call: {
         auto* call = static_cast<CallExpr*>(expr);
         visit(call->callee);

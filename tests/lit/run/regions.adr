@@ -1,0 +1,121 @@
+# `region:` blocks: objects made inside are allocated in an arena, never counted, and freed
+# together when the block ends (also when it's left by `return`, `break` or an error). A copy
+# leaves in normal memory; an error raised inside is copied out as it leaves; a list of an outer
+# region can still grow inside an inner one. Nothing is leaked (`--rc-stats` counts only
+# objects made outside regions).
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+# RUN: %alderc -O2 %s -o %t2 && %t2 | %FileCheck %s --check-prefix=OUT
+
+class Node:
+    value: int
+    next: Node?
+    fn __init__(self, value: int) -> void:
+        self.value = value
+        self.next = none
+
+fn longest(words: list[string]) -> int:
+    best = 0
+    for w in words:
+        region:
+            parts = w.split("-")
+            joined = "".join(parts)
+            if len(joined) > best:
+                best = len(joined)
+    return best
+
+fn parse(s: string) -> int raises ValueError:
+    region:
+        parts = s.split(",")
+        total = 0
+        for p in parts:
+            total += try int(p)
+        return total
+
+fn main() -> void:
+    print(longest(["a-b-c", "hello-world", "x"]))
+    outer = "kept"
+    names: list[string] = ["a"]
+    total = 0
+    for i in range(1000):
+        region:
+            xs: list[int] = []
+            for j in range(100):
+                xs.append(j)
+            m: map[string, int] = {}
+            m[str(i)] = len(xs)
+            n = Node(i)
+            n.next = Node(i + 1)
+            local = [outer, outer + "!"]
+            total += xs[99] + len(local) + len(m)
+            kept = copy(local)
+            names.append(kept[1])
+    print(total, len(names), names[1], names[1000])
+    print(try? parse("1,2,3"), try? parse("1,x"))
+    match try? parse("4,x"):
+        case none:
+            print("bad")
+        case v:
+            print(v)
+    try:
+        print(try parse("5,y"))
+    except ValueError as e:
+        print("caught:", e.message)
+    print(nested(), early([5, 6]))
+    region:
+        s = [1, 2, 3]
+        remember(s) # a `copy` parameter: the caller copies it out of the region
+        s.append(4)
+    print(KEPT, first_long(["ab", "cde", "fghi"]))
+
+KEPT: list[list[int]] = []
+
+fn remember(copy xs: list[int]) -> void:
+    KEPT.append(xs)
+
+fn first_long(words: list[string]) -> int:
+    i = 0
+    while true:
+        region:
+            if len(words[i] + "!") > 3:
+                break
+        i += 1
+    return i
+
+fn nested() -> int:
+    total = 0
+    region:
+        outer: list[list[int]] = []
+        for i in range(3):
+            region:
+                xs = [i, i + 1]
+                total += len(xs)
+            outer.append([i])
+            for j in range(100):
+                outer[i].append(j)
+        total += len(outer) + len(outer[2])
+    return total
+
+fn early(xs: list[int]) -> int:
+    for x in xs:
+        region:
+            parts = str(x).split("5")
+            if len(parts) == 2:
+                return x
+    return -1
+
+# CHECK:      10
+# CHECK-NEXT: 102000 1001 kept! kept!
+# CHECK-NEXT: 6 none
+# CHECK-NEXT: bad
+# CHECK-NEXT: caught: invalid literal for int(): 'y'
+# CHECK-NEXT: 110 5
+# CHECK-NEXT: {{\[\[}}1, 2, 3]] 1
+# CHECK-NEXT: rc-stats: {{[0-9]+}} allocated, [[N:[0-9]+]] freed, 0 live
+# OUT:      10
+# OUT-NEXT: 102000 1001 kept! kept!
+# OUT-NEXT: 6 none
+# OUT-NEXT: bad
+# OUT-NEXT: caught: invalid literal for int(): 'y'
+# OUT-NEXT: 110 5
+# OUT-NEXT: {{\[\[}}1, 2, 3]] 1

@@ -1,0 +1,95 @@
+# Objects made in a `region:` can't outlive it. Each way out is an error: an outer variable, a
+# `ref` parameter, the result, a global or static field, a field or element of an object made
+# outside (also reached through a list, or by a `for ref` loop variable; a map key too), a container of an
+# outer region from an inner one; and through calls: a function or method that stores its
+# argument (or objects it makes) somewhere that outlives the region, found from its body, an
+# interface method by every implementation's, a std method (`extend`, `insert`) by its Alder
+# source. Copies, numbers, string literals and objects that stay inside are fine.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+interface Sink:
+    fn put(self, s: string) -> void
+
+class Keeper{Sink}:
+    items: list[string] = []
+    fn put(self, s: string) -> void:
+        self.items.append(s)
+
+class Dropper{Sink}:
+    n: int = 0
+    fn put(self, s: string) -> void:
+        self.n += len(s)
+
+class Box:
+    v: list[int] = []
+    static last: list[int] = []
+    fn note(self, n: int) -> void:
+        self.v = [n]
+
+ALL: list[list[int]] = []
+
+fn remember(xs: list[int]) -> void:
+    ALL.append(xs)
+
+fn fill(ref out: list[int]) -> void:
+    out = [1, 2]
+
+fn make() -> list[int]:
+    region:
+        xs = [1, 2, 3]
+        return xs
+
+fn main() -> void:
+    keep: list[int] = []
+    box = Box()
+    names: list[string] = []
+    sink: Sink = Dropper()
+    region:
+        s = [1, 2, 3]
+        keep = s
+        keep = copy(s)
+        keep.append(s[0])
+        ALL = [s]
+        Box.last = s
+        box.v = s
+        l = [box]
+        l[0].v = [1, 2]
+        names.extend(["x" + "y"])
+        names.insert(0, str(3))
+        for ref n in names:
+            n = str(2)
+        remember(s)
+        fill(ref keep)
+        box.note(1)
+        sink.put(str(7))
+        sink.put("literal")
+        mine: list[string] = []
+        mine.extend(names)
+        local: list[int] = []
+        fill(ref local)
+        outer_region: list[list[int]] = []
+        region:
+            outer_region.append([9])
+            inner: list[list[int]] = []
+            inner.append([8])
+    counts: map[string, int] = {}
+    region:
+        counts[str(4)] = 1
+        n = counts.get(str(4), 0)
+# CHECK: regions.adr:41:9: error: `xs` may be made in this `region:`, so it can't be returned
+# CHECK: regions.adr:50:9: error: `s` may be made in this `region:`, so it can't be assigned to `keep`, declared outside it
+# CHECK: regions.adr:53:9: error: `[s]` may be made in this `region:`, so it can't be assigned to `ALL`, a global
+# CHECK: regions.adr:54:9: error: `s` may be made in this `region:`, so it can't be stored in a static field
+# CHECK: regions.adr:55:9: error: `s` may be made in this `region:`, so it can't be stored in `box`, which may have been made outside it
+# CHECK: regions.adr:57:9: error: `[1, 2]` may be made in this `region:`, so it can't be stored in `l[0]`, which may have been made outside it
+# CHECK: regions.adr:58:9: error: `["x" + "y"]` may be made in this `region:`, and `extend` stores it in `names`, which may have been made outside it
+# CHECK: regions.adr:59:9: error: `str(3)` may be made in this `region:`, and `insert` stores it in `names`, which may have been made outside it
+# CHECK: regions.adr:61:13: error: `str(2)` may be made in this `region:`, so it can't be stored in `names`, which may have been made outside it
+# CHECK: regions.adr:62:9: error: `s` may be made in this `region:`, and `remember` stores it in a global
+# CHECK: regions.adr:63:9: error: `fill` stores objects it makes in `keep` (passed as `ref`), which is declared outside it, and in this `region:` they'd be made in its arena
+# CHECK: regions.adr:64:9: error: `note` stores objects it makes in `box`, which may have been made outside it, and in this `region:` they'd be made in its arena
+# CHECK: regions.adr:65:9: error: `str(7)` may be made in this `region:`, and `put` stores it in `sink`, which may have been made outside it
+# CHECK: regions.adr:73:13: error: `[9]` may be made in this `region:`, and `append` stores it in `outer_region`, which may have been made outside it
+# CHECK: regions.adr:78:16: error: `str(4)` may be made in this `region:`, so it can't be stored in `counts`, which may have been made outside it
+# CHECK: 15 errors and 2 warnings generated.

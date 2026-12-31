@@ -16,6 +16,22 @@ void* rt_alloc_object(const AlderTypeInfo* type, size_t size);
 /// Count a freed object (for `--rc-stats`).
 void rt_count_free(void);
 
+// ---- regions (§20) ----
+typedef struct RtArena RtArena;
+/// The innermost `region:` running on this thread, or null.
+extern _Thread_local RtArena* rt_arena;
+/// While a deep copy takes something out of a region: strings in the arena are copied too.
+extern _Thread_local int rt_copying_out;
+/// `size` bytes from the current arena; `keep` if the object must be taken apart at the end.
+void* rt_arena_alloc(size_t size, int keep);
+/// Whether only one region is running on this thread (so an arena object belongs to it).
+int rt_arena_single(void);
+/// Release what an object holds and free its buffers, but not the object itself.
+void rt_free_contents(AlderObject* obj);
+/// A reference to `obj` for a copy: `obj` counted again, or while copying out of a region, a
+/// new string in place of one in the arena.
+AlderObject* rt_share(AlderObject* obj);
+
 enum { RT_SLOW_FLAGS = ALDER_OBJ_SHARED | ALDER_OBJ_IMMORTAL };
 
 // A null reference is `none` (an optional, §11): counting, copying and freezing skip it.
@@ -79,6 +95,7 @@ typedef struct RtThread {
     int gc_ready;
     int gc_paused;           // runtime code holding uncounted references (a deep copy) is running
     int gc_collecting;
+    int64_t arena_allocs; // objects made in regions (never counted or freed one by one)
 } RtThread;
 
 extern _Thread_local RtThread rt_thread;

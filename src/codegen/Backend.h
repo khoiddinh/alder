@@ -10,6 +10,9 @@
 
 namespace alder {
 
+/// Marks a function of the standard library in the IR, so the backend can drop it if unused.
+inline constexpr const char* kLibraryAttr = "alder-library";
+
 /// What the compiler writes.
 enum class OutputKind {
     Executable, // the default: object code linked with the runtime

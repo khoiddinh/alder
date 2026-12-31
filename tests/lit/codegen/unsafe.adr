@@ -1,0 +1,37 @@
+# An `extern fn` is declared under its C name, with C's widening of small integers and
+# `bool`. A debug build allocates through the runtime's record and checks each `p[i]`; an
+# optimised one calls plain calloc and free, and indexes directly (here, all inlined into
+# `main`). `ptr[T]?` is the bare
+# pointer (null is `none`).
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc %s --emit-llvm -o - | %FileCheck %s --check-prefixes=CHECK,DEBUG
+# RUN: %alderc -O1 %s --emit-llvm -o - | %FileCheck %s --check-prefixes=CHECK,OPT
+
+extern fn put(c: int{8}, flag: bool, n: uint{16}) -> uint{8}
+extern fn find(p: ptr[int]) -> ptr[int]?
+
+unsafe fn third(p: ptr[int]) -> int:
+    return p[2]
+
+fn main() -> void:
+    unsafe:
+        with buf = alloc[int](4):
+            print(third(buf), put(1, true, 2))
+            match find(buf):
+                case none:
+                    pass
+                case q:
+                    print(q[0])
+
+# CHECK-DAG: declare{{.*}} zeroext i8 @put(i8 signext, i1 zeroext, i16 zeroext)
+# CHECK-DAG: declare{{.*}} ptr @find(ptr)
+# DEBUG-LABEL: define internal i64 @alder.third(ptr
+# DEBUG:       call void @alder_raw_check(
+# DEBUG-LABEL: define internal void @alder.main()
+# DEBUG:       call ptr @alder_raw_alloc_checked(i64 4, i64 8
+# DEBUG:       call void @alder_raw_free_checked(
+# OPT-NOT:     alder_raw_check
+# OPT:         call ptr @alder_raw_alloc(i64 4, i64 8
+# OPT:         call void @alder_raw_free(

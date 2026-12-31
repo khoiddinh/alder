@@ -1,0 +1,33 @@
+# Mathematical functions and constants. `sqrt`, `pow`, `floor` and `ceil` are built into the
+# compiler (they become single machine instructions where the processor has one); `abs`,
+# `min` and `max` are builtins, available everywhere.
+
+const PI = 3.141592653589793
+const E = 2.718281828459045
+const TAU = 6.283185307179586
+
+# The greatest common divisor; never negative, and gcd(0, 0) is 0.
+fn gcd(a: int, b: int) -> int:
+    x = abs(a)
+    y = abs(b)
+    while y != 0:
+        t = x % y
+        x = y
+        y = t
+    return x
+
+# The least common multiple; 0 if either is 0.
+fn lcm(a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    return abs(a / gcd(a, b) * b)
+
+# `x`, kept within `lo` to `hi`.
+fn clamp(x: int, lo: int, hi: int) -> int:
+    return min(max(x, lo), hi)
+
+fn radians(degrees: float) -> float:
+    return degrees * PI / 180.0
+
+fn degrees(radians: float) -> float:
+    return radians * 180.0 / PI

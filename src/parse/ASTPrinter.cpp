@@ -48,6 +48,7 @@ std::string ASTPrinter::print(const ModuleNode* module) {
     indent_ = 0;
     for (const Node* item : module->items) {
         if (auto* cls = llvm::dyn_cast<ClassDecl>(item); cls && cls->builtin) continue; // the prelude's
+        if (auto* fn = llvm::dyn_cast<FuncDecl>(item); fn && fn->builtinMethod) continue;
         if (auto* iface = llvm::dyn_cast<InterfaceDecl>(item); iface && iface->builtin) continue;
         printItem(item);
     }
@@ -62,7 +63,7 @@ std::string ASTPrinter::printType(const TypeExpr* type) {
     if (auto* tuple = dyn_cast<TupleTypeExpr>(type))
         return "(" + join(tuple->elements, ", ", [&](const TypeExpr* t) { return printType(t); }) + ")";
     auto* named = cast<NamedTypeExpr>(type);
-    std::string out = named->name;
+    std::string out = (named->qualifier.empty() ? "" : named->qualifier + ".") + named->name;
     if (!named->modifier.empty()) out += "{" + named->modifier + "}";
     if (!named->args.empty())
         out += "[" + join(named->args, ", ", [&](const TypeExpr* t) { return printType(t); }) + "]";
@@ -80,7 +81,10 @@ std::string ASTPrinter::printExpr(const Expr* expr) {
     case NodeKind::StringLiteral: return quote(cast<StringLiteralExpr>(expr)->value);
     case NodeKind::BoolLiteral: return cast<BoolLiteralExpr>(expr)->value ? "true" : "false";
     case NodeKind::NoneLiteral: return "none";
-    case NodeKind::Name: return cast<NameExpr>(expr)->name;
+    case NodeKind::Name: {
+        auto* name = cast<NameExpr>(expr);
+        return (name->qualifier.empty() ? "" : name->qualifier + ".") + name->name;
+    }
     case NodeKind::ErrorExpr: return "<error>";
     case NodeKind::Tuple: {
         auto* tuple = cast<TupleExpr>(expr);
@@ -114,6 +118,10 @@ std::string ASTPrinter::printExpr(const Expr* expr) {
     case NodeKind::Binary: {
         auto* b = cast<BinaryExpr>(expr);
         return std::string("(") + binaryOpSpelling(b->op) + " " + printExpr(b->lhs) + " " + printExpr(b->rhs) + ")";
+    }
+    case NodeKind::Conditional: {
+        auto* c = cast<ConditionalExpr>(expr);
+        return "(if " + printExpr(c->cond) + " " + printExpr(c->then) + " " + printExpr(c->otherwise) + ")";
     }
     case NodeKind::CompareChain: {
         auto* chain = cast<CompareChainExpr>(expr);
@@ -189,7 +197,6 @@ std::string ASTPrinter::typeParams(const std::vector<TypeParam>& params) {
 
 std::string ASTPrinter::funcSignature(const FuncDecl* fn) {
     std::string out;
-    for (const Attribute& a : fn->attributes) out += "@" + a.name + " ";
     if (fn->isStatic) out += "static ";
     if (fn->isUnsafe) out += "unsafe ";
     if (fn->isExtern) out += "extern ";
@@ -197,9 +204,9 @@ std::string ASTPrinter::funcSignature(const FuncDecl* fn) {
     out += join(fn->params, ", ", [&](const Param& p) {
         std::string mode = p.mode == ParamMode::Default ? "" : std::string(paramModeSpelling(p.mode)) + " ";
         if (p.isSelf) return mode + p.name;
-        return mode + p.name + ": " + printType(p.type);
+        return mode + p.name + ": " + printType(p.type) + (p.defaultValue ? " = " + printExpr(p.defaultValue) : "");
     });
-    out += ") -> " + printType(fn->returnType);
+    out += ") -> " + (fn->returnType ? printType(fn->returnType) : std::string("void"));
     if (!fn->raises.empty())
         out += " raises " + join(fn->raises, ", ", [&](const TypeExpr* t) { return printType(t); });
     return out;
@@ -237,6 +244,13 @@ void ASTPrinter::printItem(const Node* node) {
     if (auto* fn = dyn_cast<FuncDecl>(node)) return printFunc(fn);
     if (auto* cls = dyn_cast<ClassDecl>(node)) return printClass(cls);
     if (auto* iface = dyn_cast<InterfaceDecl>(node)) return printInterface(iface);
+    if (auto* imp = dyn_cast<ImportDecl>(node)) {
+        if (!imp->isFrom) return line("Import " + imp->dotted() + (imp->alias.empty() ? "" : " as " + imp->alias));
+        std::string names;
+        for (const ImportedName& n : imp->names)
+            names += (names.empty() ? "" : ", ") + n.name + (n.alias.empty() ? "" : " as " + n.alias);
+        return line("FromImport " + imp->dotted() + ": " + names);
+    }
     if (auto* stmt = dyn_cast<Stmt>(node)) return printStmt(stmt);
     line("<?" + std::string(nodeKindName(node->kind())) + ">");
 }

@@ -1,0 +1,21 @@
+# Mistakes with list methods: a method that changes the list on a read-only one, an element
+# type without the constraint the method needs, a misspelling.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+class Box:
+    v: int = 0
+
+fn main() -> void:
+    final xs = [3, 1]
+    xs.sort()
+    print(xs.count(1))
+    boxes = [Box()]
+    boxes.sort()
+    boxes.revers()
+
+# CHECK: list-methods.adr:11:5: error: `xs` is final, so it can't be changed by `sort`
+# CHECK-NOT: list-methods.adr:12
+# CHECK: list-methods.adr:14:5: error: `Box` can't be `T` in `sort`: it isn't `Comparable`
+# CHECK: list-methods.adr:15:11: error: `list[Box]` has no member `revers`
+# CHECK: help: did you mean `reverse`?

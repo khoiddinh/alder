@@ -1,4 +1,4 @@
-// `@perftime` and `with perftime("label"):` (§9).
+// `with perftime("label"):` (§9).
 //
 // Generated code keeps one AlderPerfSite per timed function or label (a static global),
 // reads the clock at the start, and calls alder_perf_record at the end. The first record

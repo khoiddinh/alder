@@ -137,7 +137,11 @@ void Resolver::popScope() {
 Symbol* Resolver::lookup(const std::string& name) const {
     for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
         auto found = (*it)->names.find(name);
-        if (found != (*it)->names.end()) return found->second;
+        if (found == (*it)->names.end()) continue;
+        Symbol* sym = found->second;
+        if (stdOnly_ && (*it)->kind == ScopeKind::Module && !sources_.isLibrary(sym->span.file))
+            continue; // the program's own, invisible to the standard library
+        return sym;
     }
     return nullptr;
 }
@@ -165,6 +169,12 @@ Symbol* Resolver::builtin(const std::string& name) const {
 unsigned Resolver::line(SourceSpan span) const { return sources_.lineColumn(span.file, span.begin).line; }
 
 // Temporary prelude (§19 replaces it with std written in Alder).
+const std::vector<std::pair<std::string, std::vector<const char*>>> Resolver::kHomedBuiltins = {
+    {"math", {"sqrt", "pow", "floor", "ceil"}},
+    {"gc", {"gc_collect"}},
+    {"perf", {"perftime"}},
+};
+
 void Resolver::declarePrelude() {
     auto add = [&](SymbolKind kind, const char* name) {
         Symbol* sym = symbols_.make(kind, name);
@@ -175,9 +185,16 @@ void Resolver::declarePrelude() {
     for (const char* t :
          {"int", "uint", "float", "bool", "string", "void", "list", "view", "map", "set", "ptr", "thread", "channel"})
         add(SymbolKind::BuiltinType, t);
-    for (const char* f : {"print", "input", "len", "range", "str", "abs", "min", "max", "pow", "sqrt", "floor", "ceil",
-                          "enumerate", "panic", "gc_collect", "alloc", "free", "perftime"})
+    for (const char* f : {"print", "input", "len", "range", "str", "abs", "min", "max", "enumerate", "panic", "alloc",
+                          "free", "ord", "chr", "_list_set_len"})
         add(SymbolKind::BuiltinFunction, f);
+    // Built into the compiler, but found in a standard library module (`from math import sqrt`).
+    for (auto& [module, names] : kHomedBuiltins)
+        for (const char* f : names) {
+            Symbol* sym = symbols_.make(SymbolKind::BuiltinFunction, f);
+            sym->isBuiltin = true;
+            homed_[module].push_back(sym);
+        }
     add(SymbolKind::BuiltinValue, "threads");
 
     for (const char* i : {"Equatable", "Comparable", "Hashable", "Printable", "Number"}) add(SymbolKind::Interface, i);
@@ -188,9 +205,132 @@ void Resolver::declarePrelude() {
 // ============================================================================
 
 void Resolver::resolve(ModuleNode* module) {
+    // A file on its own (unit tests): every builtin is in scope, even those that live in a
+    // standard library module, since there are no modules to import.
+    for (auto& [module, syms] : homed_)
+        for (Symbol* sym : syms) prelude_->names.emplace(sym->name, sym);
     ScopeGuard moduleScope(*this, ScopeKind::Module);
+    qualifiers_.clear();
+    qualifiers_["builtins"] = {prelude_, "builtins"};
     collectTopLevel(module);
+    resolveModuleBody(module);
+}
 
+void Resolver::resolveProgram(Program& program) {
+    // Every module's top-level names first, so modules can use each other's, in any order.
+    std::vector<std::unique_ptr<Scope>> scopes(program.units.size());
+    for (int u : program.order) {
+        ModuleUnit& unit = program.units[u];
+        pushScope(ScopeKind::Module);
+        if (unit.isStd) // the builtins that live in this module
+            if (auto it = homed_.find(unit.name); it != homed_.end())
+                for (Symbol* sym : it->second) insert(sym);
+        stdModule_ = unit.isStd ? unit.name : "";
+        collectTopLevel(unit.node);
+        stdModule_.clear();
+        if (unit.isPrelude)
+            for (Symbol* sym : current().order) sym->inPrelude = sym->kind == SymbolKind::Function;
+        if (!unit.isMain && !unit.isPrelude)
+            for (Symbol* sym : current().order) sym->module = unit.name;
+        scopes[u] = std::move(scopes_.back());
+        scopes_.pop_back();
+    }
+    pendingGlobals_.clear();
+
+    for (int u : program.order) {
+        ModuleUnit& unit = program.units[u];
+        // In scope: the builtins, the prelude's declarations, then the module's own.
+        if (!unit.isPrelude) scopes_.push_back(std::move(scopes[program.prelude]));
+        scopes_.push_back(std::move(scopes[u]));
+        qualifiers_.clear();
+        // `builtins.print`: the prelude's names, even where the module hides them.
+        qualifiers_["builtins"] = {unit.isPrelude ? scopes_.back().get() : scopes_[scopes_.size() - 2].get(),
+                                   "builtins"};
+        for (Node* item : unit.node->items) {
+            auto* imp = dyn_cast<ImportDecl>(item);
+            if (!imp || imp->unit < 0) continue;
+            Scope* target = imp->unit == u ? scopes_.back().get() : scopes[imp->unit].get();
+            const std::string& targetName = program.units[imp->unit].name;
+            if (imp->isFrom)
+                bindFromImport(imp, target, targetName);
+            else
+                qualifiers_[imp->qualifier()] = {target, targetName};
+        }
+        for (Symbol* sym : current().order) checkNotQualifier(sym->name, sym->span);
+        for (Node* item : unit.node->items) { // this module's globals start uninitialised
+            if (auto* decl = dyn_cast<VarDeclStmt>(item); decl && decl->symbol) pendingGlobals_.insert(decl->symbol);
+            if (auto* assign = dyn_cast<AssignStmt>(item); assign && assign->declared)
+                pendingGlobals_.insert(assign->declared);
+        }
+        resolveModuleBody(unit.node);
+        pendingGlobals_.clear();
+        scopes[u] = std::move(scopes_.back());
+        scopes_.pop_back();
+        if (!unit.isPrelude) {
+            scopes[program.prelude] = std::move(scopes_.back());
+            scopes_.pop_back();
+        }
+    }
+    qualifiers_.clear();
+}
+
+void Resolver::bindFromImport(ImportDecl* imp, Scope* target, const std::string& targetName) {
+    for (ImportedName& n : imp->names) {
+        auto it = target->names.find(n.name);
+        if (it == target->names.end()) {
+            diags_.error(n.span, "`" + targetName + "` has no " + quoted(n.name));
+            continue;
+        }
+        if (n.name[0] == '_') {
+            diags_.error(n.span, quoted(n.name) + " is private to `" + targetName + "`")
+                .note(it->second->span, "it's declared here; names starting with `_` can't be imported");
+            continue;
+        }
+        const std::string& as = n.alias.empty() ? n.name : n.alias;
+        SourceSpan at = n.alias.empty() ? n.span : n.aliasSpan;
+        if (auto prev = current().names.find(as); prev != current().names.end()) {
+            diags_.error(at, quoted(as) + " is already declared")
+                .note(prev->second->span, "the " + std::string(symbolKindName(prev->second->kind)) + " " + quoted(as) +
+                                              " is declared here");
+            continue;
+        }
+        current().names[as] = it->second;
+    }
+}
+
+Symbol* Resolver::lookupQualified(const std::string& qualifier, const std::string& name, SourceSpan span) {
+    auto q = qualifiers_.find(qualifier);
+    if (q == qualifiers_.end() || !q->second.scope) return nullptr; // the import failed (reported)
+    auto find = [](const Scope* scope, const std::string& n) -> Symbol* {
+        auto it = scope->names.find(n);
+        return it == scope->names.end() ? nullptr : it->second;
+    };
+    Symbol* sym = find(q->second.scope, name);
+    if (!sym && qualifier == "builtins") sym = find(prelude_, name); // the built-in table beneath
+    if (!sym) {
+        diags_.error(span, "`" + qualifier + "` has no " + quoted(name));
+        return nullptr;
+    }
+    if (name[0] == '_') {
+        diags_.error(span, quoted(name) + " is private to `" + q->second.name + "`")
+            .note(sym->span, "it's declared here; names starting with `_` are only for their own module");
+        return nullptr;
+    }
+    return sym;
+}
+
+void Resolver::checkNotQualifier(const std::string& name, SourceSpan span) {
+    for (auto& [qualifier, imported] : qualifiers_) {
+        std::string first = qualifier.substr(0, qualifier.find('.'));
+        if (first == name) {
+            diags_.error(span, quoted(name) + " is already the name of an imported module")
+                .help("pick another name, or import the module under another: `import " + imported.name + " as other`");
+            return;
+        }
+    }
+}
+
+void Resolver::resolveModuleBody(ModuleNode* module) {
     std::vector<ClassDecl*> classes;
     for (Node* item : module->items) {
         if (auto* cls = dyn_cast<ClassDecl>(item)) {
@@ -212,14 +352,19 @@ void Resolver::resolve(ModuleNode* module) {
     pendingGlobals_.clear();
 
     for (Node* item : module->items) {
-        if (auto* fn = dyn_cast<FuncDecl>(item))
+        if (auto* fn = dyn_cast<FuncDecl>(item)) {
+            // A std method sees only the standard library's names (with a file on its own, the
+            // prelude shares the file's scope).
+            llvm::SaveAndRestore isolated(stdOnly_, fn->builtinMethod);
             resolveFunction(fn, nullptr);
-        else if (auto* cls = dyn_cast<ClassDecl>(item))
+        } else if (auto* cls = dyn_cast<ClassDecl>(item))
             resolveClassBody(cls);
         else if (auto* iface = dyn_cast<InterfaceDecl>(item))
             resolveInterfaceBody(iface);
     }
 }
+
+bool Resolver::hidable(const Symbol* sym) { return sym->kind == SymbolKind::BuiltinFunction || sym->inPrelude; }
 
 void Resolver::declareTopLevel(Symbol* sym) {
     auto it = current().names.find(sym->name);
@@ -237,6 +382,14 @@ void Resolver::collectTopLevel(ModuleNode* module) {
     for (Node* item : module->items) {
         if (auto* fn = dyn_cast<FuncDecl>(item)) {
             fn->symbol = symbols_.make(SymbolKind::Function, fn->name, fn->nameSpan, fn);
+            // In the standard library, `fn split(self: string, ...)` is a method of `string`.
+            // (`addPrelude` marks them itself, for a file on its own.)
+            if (fn->builtinMethod ||
+                (!stdModule_.empty() && !fn->params.empty() && fn->params[0].name == "self" && fn->params[0].type)) {
+                fn->builtinMethod = true;
+                fn->symbol->module = (stdModule_.empty() ? "builtins" : stdModule_) + ".method"; // its own IR name
+                continue;
+            }
             declareTopLevel(fn->symbol);
         } else if (auto* cls = dyn_cast<ClassDecl>(item)) {
             cls->symbol =
@@ -457,6 +610,24 @@ void Resolver::resolveFunctionBody(FuncDecl* fn, Symbol* ownerType) {
         diags_.error(fn->nameSpan, "method " + quoted(fn->name) + " needs `self` as its first parameter")
             .help("add `self`, or write `static fn " + fn->name + "` if it doesn't use an instance");
 
+    // Defaults first: they're evaluated by the caller, so they can't see the parameters.
+    for (Param& p : fn->params) {
+        if (!p.defaultValue) continue;
+        bool usesParam = false;
+        std::function<void(Expr*)> mentions = [&](Expr* e) {
+            if (auto* n = dyn_cast<NameExpr>(e))
+                for (const Param& q : fn->params)
+                    if (q.name == n->name) {
+                        diags_.error(n->span, "a default can't use the parameter " + quoted(q.name))
+                            .note(q.span, "defaults are worked out by the caller, before the function starts");
+                        usesParam = true;
+                        return;
+                    }
+            forEachChild(e, mentions);
+        };
+        mentions(p.defaultValue);
+        if (!usesParam) resolveExpr(p.defaultValue);
+    }
     for (Param& p : fn->params) {
         if (p.type) resolveType(p.type);
         if (current().names.count(p.name)) {
@@ -485,6 +656,7 @@ Symbol* Resolver::declareLocal(SymbolKind kind, const std::string& name, SourceS
                                const char* what) {
     Symbol* sym = symbols_.make(kind, name, span, decl);
     if (name == "_") return sym; // `_` is a throwaway name: never visible, never warned about
+    checkNotQualifier(name, span);
 
     if (Symbol* prev = lookupInFunction(name)) {
         diags_.error(span, quoted(name) + " already exists in this function")
@@ -494,7 +666,7 @@ Symbol* Resolver::declareLocal(SymbolKind kind, const std::string& name, SourceS
         return sym;
     }
     if (Symbol* outer = lookup(name)) {
-        if (outer->kind == SymbolKind::BuiltinFunction) {
+        if (hidable(outer)) {
             diags_.warning(span, "this " + std::string(what) + " hides the builtin function " + quoted(name))
                 .note("`" + name + "(...)` can't be called in this scope");
         } else if (!outer->isVariable()) {
@@ -607,7 +779,7 @@ void Resolver::resolveStmt(Stmt* stmt) {
                                               [](const UnpackTarget& t) { return t.declares; });
         if (isa<VarDeclStmt>(body) || (assign && assign->declares) || declares)
             diags_.error(body->span, "`defer` can't declare a variable")
-                .note("the deferred statement runs when the function exits, after every other use");
+                .note("the deferred statement runs when the block is left, after every other use");
         return;
     }
     default: return;
@@ -663,7 +835,7 @@ void Resolver::resolveAssign(AssignStmt* assign) {
     }
 
     Symbol* sym = target->name == "_" ? nullptr : lookup(target->name);
-    if (sym && sym->kind == SymbolKind::BuiltinFunction) sym = nullptr; // `max = 0` makes a new local
+    if (sym && hidable(sym)) sym = nullptr; // `max = 0` makes a new local
     if (sym) {
         target->symbol = sym;
         if (auto reason = notAssignableReason(sym, "reassigned")) {
@@ -691,8 +863,8 @@ void Resolver::resolveUnpack(UnpackStmt* unpack) {
                 break;
             }
         Symbol* sym = lookup(t.name);
-        if (sym && sym->kind == SymbolKind::BuiltinFunction) sym = nullptr; // a new local, as with `=`
-        if (sym && (t.isFinal || t.type)) { // `final` and typed names declare, so each must be new
+        if (sym && hidable(sym)) sym = nullptr; // a new local, as with `=`
+        if (sym && (t.isFinal || t.type)) {     // `final` and typed names declare, so each must be new
             diags_
                 .error(t.nameSpan, quoted(t.name) + " already exists, so it can't be declared " +
                                        (t.isFinal ? "`final` here" : "with a type here"))
@@ -784,6 +956,13 @@ void Resolver::resolveExpr(Expr* expr) {
     case NodeKind::CompareChain:
         for (Expr* e : cast<CompareChainExpr>(expr)->operands) resolveExpr(e);
         return;
+    case NodeKind::Conditional: {
+        auto* c = cast<ConditionalExpr>(expr);
+        resolveExpr(c->cond);
+        resolveExpr(c->then);
+        resolveExpr(c->otherwise);
+        return;
+    }
     case NodeKind::Call: {
         auto* call = cast<CallExpr>(expr);
         resolveExpr(call->callee);
@@ -837,6 +1016,17 @@ void Resolver::resolveName(NameExpr* name) {
         return;
     }
 
+    if (!name->qualifier.empty()) { // `geometry.area`
+        if (Symbol* sym = lookupQualified(name->qualifier, name->name, name->span)) {
+            if (sym->isType() && sym->kind != SymbolKind::Class && sym->kind != SymbolKind::Struct) {
+                diags_.error(name->span, "`" + name->qualifier + "." + name->name + "` is a type, not a value");
+                return;
+            }
+            name->symbol = sym;
+            sym->read = true;
+        }
+        return;
+    }
     Symbol* sym = lookup(name->name);
     if (!sym) {
         reportUndefined(name->name, name->span, /*wantType=*/false);
@@ -921,9 +1111,10 @@ void Resolver::resolveType(TypeExpr* type) {
         named->symbol = typeOwner_;
         return;
     }
-    Symbol* sym = lookup(named->name);
+    Symbol* sym =
+        named->qualifier.empty() ? lookup(named->name) : lookupQualified(named->qualifier, named->name, named->span);
     if (!sym) {
-        reportUndefined(named->name, named->span, /*wantType=*/true);
+        if (named->qualifier.empty()) reportUndefined(named->name, named->span, /*wantType=*/true);
         return;
     }
     if (!sym->isType()) {
@@ -959,6 +1150,14 @@ std::string Resolver::suggest(const std::string& name, bool wantType, const Symb
 }
 
 void Resolver::reportUndefined(const std::string& name, SourceSpan span, bool wantType) {
+    for (auto& [module, names] : kHomedBuiltins)
+        for (const char* f : names)
+            if (name == f) {
+                diags_.error(span, quoted(name) + " is in the `" + module + "` module")
+                    .help("add `from " + module + " import " + name + "` at the top of the file (or `import " + module +
+                          "` and write `" + module + "." + name + "`)");
+                return;
+            }
     if (name == "self") {
         if (fn_ && fn_->ownerType && fn_->fn->isStatic)
             diags_.error(span, "static methods don't have `self`")

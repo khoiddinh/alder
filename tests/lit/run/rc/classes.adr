@@ -21,7 +21,6 @@ class Counter{Visitor}:
     fn me(self) -> Counter:
         return self
 
-    @perftime
     fn deep(self, n: int) -> int:
         if n == 0:
             return 0

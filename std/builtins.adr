@@ -1,0 +1,400 @@
+# The prelude: imported into every module automatically, underneath the module's own names,
+# and reachable as `builtins.name` (Alder.md, "Modules and imports"). The functions `print`,
+# `len`, `range`, ... are built into the compiler, so they aren't declared here.
+
+class Error:
+    message: string
+
+    fn __init__(self, message: string) -> void:
+        self.message = message
+
+    fn __str__(final self) -> string:
+        return self.message
+
+class ValueError(Error):
+    pass
+
+class IOError(Error):
+    pass
+
+class RuntimeError(Error):
+    pass
+
+interface Equatable:
+    fn __eq__(self, other: Self) -> bool
+
+interface Comparable:
+    fn __eq__(self, other: Self) -> bool
+    fn __lt__(self, other: Self) -> bool
+    fn __le__(self, other: Self) -> bool
+    fn __gt__(self, other: Self) -> bool
+    fn __ge__(self, other: Self) -> bool
+
+interface Hashable:
+    fn __hash__(self) -> int
+
+interface Printable:
+    fn __str__(self) -> string
+
+interface Number:
+    fn __add__(self, other: Self) -> Self
+    fn __sub__(self, other: Self) -> Self
+    fn __mul__(self, other: Self) -> Self
+    fn __div__(self, other: Self) -> Self
+    fn __neg__(self) -> Self
+
+# ---- Methods of `string` ----
+# A function here whose first parameter is `self: string` is a method: `s.startswith("ab")`.
+# Indexes count characters (code points), as everywhere in Alder.
+
+# Whether the string starts with `prefix`.
+fn startswith(self: string, prefix: string) -> bool:
+    return len(prefix) <= len(self) and self[:len(prefix)] == prefix
+
+# Whether the string ends with `suffix`.
+fn endswith(self: string, suffix: string) -> bool:
+    return len(suffix) <= len(self) and self[len(self) - len(suffix):] == suffix
+
+# Whether `sub` occurs at index `i`.
+fn _matches_at(self: string, sub: string, i: int) -> bool:
+    j = 0
+    while j < len(sub):
+        if self[i + j] != sub[j]:
+            return false
+        j += 1
+    return true
+
+# The index of the first `sub` in the string, or -1 if there's none. (`sub in s` says whether.)
+fn find(self: string, sub: string) -> int:
+    i = 0
+    while i + len(sub) <= len(self):
+        if self._matches_at(sub, i):
+            return i
+        i += 1
+    return -1
+
+# The index of the last `sub` in the string, or -1 if there's none.
+fn rfind(self: string, sub: string) -> int:
+    i = len(self) - len(sub)
+    while i >= 0:
+        if self._matches_at(sub, i):
+            return i
+        i -= 1
+    return -1
+
+# How many times `sub` occurs, not overlapping. An empty `sub` is counted between every two
+# characters and at both ends, as in Python.
+fn count(self: string, sub: string) -> int:
+    if len(sub) == 0:
+        return len(self) + 1
+    n = 0
+    i = 0
+    while i + len(sub) <= len(self):
+        if self._matches_at(sub, i):
+            n += 1
+            i += len(sub)
+        else:
+            i += 1
+    return n
+
+# The string with every `old` replaced by `new` (left to right, not overlapping).
+fn replace(self: string, old: string, new: string) -> string:
+    if len(old) == 0:
+        panic("`replace` needs a non-empty string to replace")
+    out = ""
+    start = 0
+    i = 0
+    while i + len(old) <= len(self):
+        if self._matches_at(old, i):
+            out += self[start:i]
+            out += new
+            i += len(old)
+            start = i
+        else:
+            i += 1
+    out += self[start:]
+    return out
+
+# The pieces between each `sep`: `"a,b,,c".split(",")` is `["a", "b", "", "c"]`.
+fn split(self: string, sep: string) -> list[string]:
+    if len(sep) == 0:
+        panic("`split` needs a non-empty separator")
+    parts: list[string] = []
+    start = 0
+    i = 0
+    while i + len(sep) <= len(self):
+        if self._matches_at(sep, i):
+            parts.append(self[start:i])
+            i += len(sep)
+            start = i
+        else:
+            i += 1
+    parts.append(self[start:])
+    return parts
+
+# The words: the pieces between runs of whitespace, with none empty.
+fn words(self: string) -> list[string]:
+    parts: list[string] = []
+    i = 0
+    while i < len(self):
+        while i < len(self) and self[i].isspace():
+            i += 1
+        start = i
+        while i < len(self) and not self[i].isspace():
+            i += 1
+        if i > start:
+            parts.append(self[start:i])
+    return parts
+
+# The lines, without their line endings (`\n` or `\r\n`); no empty line after a final `\n`.
+fn lines(self: string) -> list[string]:
+    parts: list[string] = []
+    start = 0
+    for i in range(len(self)):
+        if self[i] == "\n":
+            end = i
+            if end > start and self[end - 1] == "\r":
+                end -= 1
+            parts.append(self[start:end])
+            start = i + 1
+    if start < len(self):
+        parts.append(self[start:])
+    return parts
+
+# `parts` joined, with the string between each two: `", ".join(["a", "b"])` is `"a, b"`.
+fn join(self: string, parts: list[string]) -> string:
+    out = ""
+    for i in range(len(parts)):
+        if i > 0:
+            out += self
+        out += parts[i]
+    return out
+
+# The string without whitespace at either end.
+fn strip(self: string) -> string:
+    return self.lstrip().rstrip()
+
+# The string without whitespace at the start.
+fn lstrip(self: string) -> string:
+    i = 0
+    while i < len(self) and self[i].isspace():
+        i += 1
+    return self[i:]
+
+# The string without whitespace at the end.
+fn rstrip(self: string) -> string:
+    n = len(self)
+    while n > 0 and self[n - 1].isspace():
+        n -= 1
+    return self[:n]
+
+# The string in upper case (ASCII letters only; others are kept).
+fn upper(self: string) -> string:
+    out = ""
+    for c in self:
+        code = ord(c)
+        if code >= 97 and code <= 122:
+            out += chr(code - 32)
+        else:
+            out += c
+    return out
+
+# The string in lower case (ASCII letters only; others are kept).
+fn lower(self: string) -> string:
+    out = ""
+    for c in self:
+        code = ord(c)
+        if code >= 65 and code <= 90:
+            out += chr(code + 32)
+        else:
+            out += c
+    return out
+
+# Whether every character is whitespace (space, tab, newline, carriage return, vertical tab,
+# form feed), and there's at least one.
+fn isspace(self: string) -> bool:
+    if len(self) == 0:
+        return false
+    for c in self:
+        code = ord(c)
+        if code != 32 and (code < 9 or code > 13):
+            return false
+    return true
+
+# Whether every character is an ASCII digit, and there's at least one.
+fn isdigit(self: string) -> bool:
+    if len(self) == 0:
+        return false
+    for c in self:
+        code = ord(c)
+        if code < 48 or code > 57:
+            return false
+    return true
+
+# Whether every character is an ASCII letter, and there's at least one.
+fn isalpha(self: string) -> bool:
+    if len(self) == 0:
+        return false
+    for c in self:
+        code = ord(c)
+        if code < 65 or (code > 90 and code < 97) or code > 122:
+            return false
+    return true
+
+# Whether every character is an ASCII letter or digit, and there's at least one.
+fn isalnum(self: string) -> bool:
+    if len(self) == 0:
+        return false
+    for c in self:
+        if not c.isalpha() and not c.isdigit():
+            return false
+    return true
+
+# ---- Methods of `list` ----
+# All written in Alder. The one primitive under them is `_list_set_len(xs, n)`: growing adds
+# empty slots (made room for by doubling, so `append` takes constant time on average),
+# shrinking drops the last elements.
+
+# Add `x` at the end.
+fn append[T](self: list[T], x: T):
+    n = len(self)
+    _list_set_len(self, n + 1)
+    self[n] = x
+
+# Remove and return the element at index `i` (negative counts from the end); the last one by
+# default. Panics if the list is empty or `i` is out of range.
+fn pop[T](self: list[T], i: int = -1) -> T:
+    n = len(self)
+    if n == 0:
+        panic("pop from an empty list")
+    x = self[i]
+    if i < 0:
+        i += n
+    while i + 1 < n:
+        self[i] = self[i + 1]
+        i += 1
+    _list_set_len(self, n - 1)
+    return x
+
+# Put `x` before index `i` (negative counts from the end; past either end, at that end).
+fn insert[T](self: list[T], i: int, x: T) -> void:
+    n = len(self)
+    if i < 0:
+        i += n
+    i = max(0, min(i, n))
+    self.append(x)
+    j = n
+    while j > i:
+        self[j] = self[j - 1]
+        j -= 1
+    self[i] = x
+
+# Remove the first element equal to `x`; panics if there's none.
+fn remove[T: Equatable](self: list[T], x: T) -> void:
+    i = 0
+    while i < len(self) and self[i] != x:
+        i += 1
+    if i == len(self):
+        panic("`remove`: the value isn't in the list")
+    while i + 1 < len(self):
+        self[i] = self[i + 1]
+        i += 1
+    self.pop()
+
+# The index of the first element equal to `x`; panics if there's none. (`x in xs` says whether.)
+fn index[T: Equatable](final self: list[T], x: T) -> int:
+    for i in range(len(self)):
+        if self[i] == x:
+            return i
+    panic("`index`: the value isn't in the list")
+
+# How many elements equal `x`.
+fn count[T: Equatable](final self: list[T], x: T) -> int:
+    n = 0
+    for v in self:
+        if v == x:
+            n += 1
+    return n
+
+# Add every element of `other` to the end.
+fn extend[T](self: list[T], other: list[T]) -> void:
+    for i in range(len(other)):
+        self.append(other[i])
+
+# Remove every element.
+fn clear[T](self: list[T]) -> void:
+    while len(self) > 0:
+        self.pop()
+
+# Reverse the order of the elements, in place.
+fn reverse[T](self: list[T]) -> void:
+    i = 0
+    j = len(self) - 1
+    while i < j:
+        t = self[i]
+        self[i] = self[j]
+        self[j] = t
+        i += 1
+        j -= 1
+
+# Sort in place, smallest first. Stable: equal elements keep their order. (A merge sort of
+# insertion-sorted runs: O(n log n) comparisons, n extra slots.)
+fn sort[T: Comparable](self: list[T]) -> void:
+    n = len(self)
+    run = 16
+    start = 0
+    while start < n:
+        end = min(start + run, n)
+        for i in range(start + 1, end):
+            x = self[i]
+            j = i
+            while j > start and x < self[j - 1]:
+                self[j] = self[j - 1]
+                j -= 1
+            self[j] = x
+        start = end
+    if n <= run:
+        return
+    src = self
+    dst = copy(self)
+    in_self = true # whether `src` is `self`
+    width = run
+    while width < n:
+        lo = 0
+        while lo < n:
+            mid = min(lo + width, n)
+            hi = min(lo + 2 * width, n)
+            i = lo
+            j = mid
+            k = lo
+            while i < mid and j < hi:
+                if src[j] < src[i]:
+                    dst[k] = src[j]
+                    j += 1
+                else:
+                    dst[k] = src[i]
+                    i += 1
+                k += 1
+            while i < mid:
+                dst[k] = src[i]
+                i += 1
+                k += 1
+            while j < hi:
+                dst[k] = src[j]
+                j += 1
+                k += 1
+            lo = hi
+        t = src
+        src = dst
+        dst = t
+        in_self = not in_self
+        width *= 2
+    if not in_self:
+        for i in range(n):
+            self[i] = src[i]
+
+# A sorted copy of `xs`, smallest first (stable).
+fn sorted[T: Comparable](final xs: list[T]) -> list[T]:
+    out = copy(xs)
+    out.sort()
+    return out

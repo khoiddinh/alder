@@ -1,0 +1,42 @@
+# Raw memory, C calls and `defer` are checked by the type checker: each is only allowed in
+# `unsafe` code; a C function takes and returns C types; only an `unsafe fn` mentions `ptr`
+# in its signature; a deferred statement can't leave the block or raise.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+extern fn strlen(s: ptr[uint{8}]) -> uint{64}
+extern fn bad(s: string) -> list[int]
+extern fn getenv(name: ptr[uint{8}]) -> ptr[uint{8}]?
+
+fn safe(p: ptr[int]) -> int:
+    return 0
+
+unsafe fn ok(n: int) -> int:
+    p = alloc[int](n)
+    q = p + 2
+    d = q - p
+    b = ptr[uint{8}](p)
+    x = strlen(b)
+    p[0] = 1
+    free(p)
+    return d
+
+fn main() -> void:
+    p = alloc[int](3)
+    p[0] = 1
+    print(ok(3))
+    unsafe:
+        print(ok(3))
+    defer return
+
+# CHECK: unsafe.adr:8:18: error: a C function takes numbers, `bool` and pointers, but this is `string`
+# CHECK: help: strings and lists are passed by their data: a `ptr[uint{8}]` and a length
+# CHECK: unsafe.adr:8:29: error: a C function returns a number, `bool`, a pointer or `void`, but this is `list[int]`
+# CHECK: unsafe.adr:11:12: error: only an `unsafe fn` can take a pointer
+# CHECK: help: mark it `unsafe fn safe`
+# CHECK: unsafe.adr:25:9: error: `alloc` is only allowed in `unsafe` code
+# CHECK: help: put it in an `unsafe:` block, or mark the function `unsafe fn`
+# CHECK: unsafe.adr:26:5: error: indexing a pointer is only allowed in `unsafe` code
+# CHECK: unsafe.adr:27:11: error: calling the `unsafe fn` `ok` is only allowed in `unsafe` code
+# CHECK: unsafe.adr:30:11: error: a deferred statement can't `return`
+# CHECK: note: it runs while the block is already being left

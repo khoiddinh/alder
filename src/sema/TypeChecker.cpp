@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 using llvm::cast;
 using llvm::dyn_cast;
@@ -80,6 +81,12 @@ std::string ConstValue::str() const {
         for (size_t k = 0; k < items.size(); ++k) out += (k ? ", " : "") + items[k].str();
         return out + "]";
     }
+    case Kind::Record: {
+        std::string out = "(";
+        for (size_t k = 0; k < items.size(); ++k) out += (k ? ", " : "") + items[k].str();
+        return out + ")";
+    }
+    case Kind::None: return "none";
     }
     return "?";
 }
@@ -98,6 +105,15 @@ void TypeChecker::noteDeclaredHere(DiagnosticBuilder& d, const Symbol* sym) {
 
 void TypeChecker::check(ModuleNode* module) {
     registerGenerics(module);
+    for (Node* item : module->items) // the standard library's methods of built-in types
+        if (auto* fn = dyn_cast<FuncDecl>(item); fn && fn->builtinMethod) {
+            const Signature& sig = signature(fn);
+            const Type* self = sig.params[0];
+            if (self->is(TypeKind::String) || self->is(TypeKind::List))
+                builtinMethods_[{self->kind, fn->name}] = fn;
+            else if (!self->isError())
+                diags_.error(fn->params[0].span, "a standard library method can only be of `string` or `list` for now");
+        }
     for (Node* item : module->items)
         if (auto* cls = dyn_cast<ClassDecl>(item)) resolveInterfaceArgs(cls);
     for (Node* item : module->items) {
@@ -121,6 +137,10 @@ void TypeChecker::check(ModuleNode* module) {
     // Copies of generic code for the type arguments it's used with, checked as ordinary code
     // and compiled like the rest.
     checkInstances();
+    for (auto& [name, value] : defines_)
+        if (!definesUsed_.count(name))
+            diags_.error("`-D " + name + "=" + value + "`: there's no top-level `const " + name + "` to set")
+                .help("`-D` can only change a constant declared at the top level of the program");
     module->items.insert(module->items.end(), newItems_.begin(), newItems_.end());
     newItems_.clear();
     for (auto& [cls, fn] : newMethods_) cls->methods.push_back(fn);
@@ -331,8 +351,10 @@ const Signature& TypeChecker::signature(FuncDecl* fn) {
         sig.params.push_back(t);
         sig.modes.push_back(p.mode);
         sig.names.push_back(p.name);
+        sig.defaults.push_back(p.defaultValue);
     }
     sig.minArgs = sig.params.size();
+    while (sig.minArgs > 0 && sig.defaults[sig.minArgs - 1]) --sig.minArgs;
     sig.ret = fn->returnType ? typeFrom(fn->returnType) : types_.voidType();
     for (TypeExpr* r : fn->raises) {
         const Type* t = typeFrom(r);
@@ -358,6 +380,8 @@ void TypeChecker::checkGlobal(Stmt* stmt) {
 void TypeChecker::checkClass(ClassDecl* cls) {
     Symbol* sym = cls->symbol;
     if (!sym) return;
+    if (!checkedClasses_.insert(cls).second) return; // a constant needed it earlier
+    size_t errors = diags_.errorCount();
     for (FieldDecl* f : cls->fields) {
         if (!f->symbol) continue;
         const Type* t = fieldType(f->symbol);
@@ -365,10 +389,19 @@ void TypeChecker::checkClass(ClassDecl* cls) {
     }
     for (FuncDecl* m : cls->methods) checkFunction(m, sym);
     checkClassRules(cls);
+    if (diags_.errorCount() > errors) failedClasses_.insert(cls);
 }
 
 void TypeChecker::checkFunction(FuncDecl* fn, Symbol* ownerType) {
+    if (!checkedBodies_.insert(fn).second) return; // a constant needed it earlier
+    size_t errors = diags_.errorCount();
+    checkFunctionBody(fn, ownerType);
+    if (diags_.errorCount() > errors) failedBodies_.insert(fn);
+}
+
+void TypeChecker::checkFunctionBody(FuncDecl* fn, Symbol* ownerType) {
     const Signature& sig = signature(fn);
+    checkUnsafeSignature(fn, sig);
 
     // Parameters.
     size_t i = 0;
@@ -394,6 +427,12 @@ void TypeChecker::checkFunction(FuncDecl* fn, Symbol* ownerType) {
         const Type* t = i < sig.params.size() ? sig.params[i] : types_.errorType();
         ++i;
         p.symbol->type = t;
+        // A generic function's defaults are checked in each copy, with the type arguments.
+        if (p.defaultValue && fn->typeParams.empty() && !sig.generic) {
+            size_t before = diags_.errorCount();
+            checkExpr(p.defaultValue, t, "the default of `" + p.name + "`");
+            if (diags_.errorCount() > before) badDefaults_.insert(p.defaultValue);
+        }
         p.symbol->readOnly = p.mode == ParamMode::Final;
         if (p.mode == ParamMode::Copy && (t->isPlainScalar() || t->is(TypeKind::String)))
             diags_.warning(p.span, "`copy` has no effect on " + quoted(t) + " parameters")
@@ -404,6 +443,7 @@ void TypeChecker::checkFunction(FuncDecl* fn, Symbol* ownerType) {
     if (!fn->body) return;
 
     llvm::SaveAndRestore current(fn_, FunctionState{fn, ownerType, sig.ret});
+    llvm::SaveAndRestore inUnsafe(unsafe_, fn->isUnsafe ? 1 : 0);
     checkBlock(fn->body);
     if (!sig.ret->is(TypeKind::Void) && !sig.ret->isError() && !blockExits(fn->body))
         diags_.error(fn->nameSpan, quoted(fn->name) + " doesn't return a value on every path")
@@ -499,8 +539,36 @@ void TypeChecker::checkStmt(Stmt* stmt) {
     }
     case NodeKind::WithStmt: return checkWith(cast<WithStmt>(stmt));
     case NodeKind::RegionStmt: return checkBlock(cast<RegionStmt>(stmt)->body);
-    case NodeKind::UnsafeStmt: return checkBlock(cast<UnsafeStmt>(stmt)->body);
-    case NodeKind::DeferStmt: return checkStmt(cast<DeferStmt>(stmt)->body);
+    case NodeKind::UnsafeStmt: {
+        ++unsafe_;
+        checkBlock(cast<UnsafeStmt>(stmt)->body);
+        --unsafe_;
+        return;
+    }
+    case NodeKind::DeferStmt: {
+        // It runs while the block is being left: it can't leave by another way.
+        Stmt* body = cast<DeferStmt>(stmt)->body;
+        const char* leaves = isa<ReturnStmt>(body)     ? "return"
+                             : isa<BreakStmt>(body)    ? "break"
+                             : isa<ContinueStmt>(body) ? "continue"
+                             : isa<RaiseStmt>(body)    ? "raise"
+                                                       : nullptr;
+        if (leaves) {
+            diags_.error(body->span, std::string("a deferred statement can't `") + leaves + "`")
+                .note("it runs while the block is already being left");
+            return;
+        }
+        checkStmt(body);
+        std::function<void(Expr*)> noTry = [&](Expr* e) {
+            if (auto* t = dyn_cast<TryExpr>(e); t && !t->optional)
+                diags_.error(t->span, "a deferred statement can't raise")
+                    .help("handle the error inside it, with `try?`");
+            forEachChild(e, noTry);
+        };
+        if (auto* es = dyn_cast<ExprStmt>(body)) noTry(es->expr);
+        if (auto* as = dyn_cast<AssignStmt>(body)) noTry(as->value);
+        return;
+    }
     default: return;
     }
 }
@@ -608,10 +676,13 @@ void TypeChecker::checkVarDecl(VarDeclStmt* decl, bool topLevel) {
     sym->type = t;
     sym->readOnly = decl->storage != Storage::Var || (readOnlyReason(decl->init) && t->isModifiableHeap());
 
-    if (decl->storage == Storage::Const) {
-        if (std::optional<ConstValue> v = evalConst(decl->init, true)) constValues_[sym] = *v;
+    if (decl->storage == Storage::Const && !t->isError()) {
+        auto define = topLevel ? defines_.find(decl->name) : defines_.end();
+        std::optional<ConstValue> v =
+            define != defines_.end() ? defineValue(decl, t, define->second) : computeConst(decl->init, t, decl->name);
+        if (define != defines_.end()) definesUsed_.insert(decl->name);
+        if (v) constValues_[sym] = *v;
     }
-    (void)topLevel;
 }
 
 void TypeChecker::checkCompoundAssign(AssignStmt* assign) {
@@ -766,7 +837,12 @@ void TypeChecker::checkReturn(ReturnStmt* ret) {
         return;
     }
     if (expected->is(TypeKind::Void)) {
-        synth(ret->value);
+        const Type* t = synth(ret->value);
+        if (fn_.fn && !fn_.fn->returnType && !t->isError() && !t->is(TypeKind::Void)) {
+            diags_.error(ret->value->span, fnName + " has no return type, so `return` can't have a value")
+                .help("say what it returns after the parameters: `-> " + t->str() + "`");
+            return;
+        }
         diags_.error(ret->value->span, fnName + " returns `void`, so `return` can't have a value")
             .help("change the return type to the value's type, or remove the value");
         return;

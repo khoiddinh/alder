@@ -1,4 +1,5 @@
 // Expression typing, literals and constants, and the assignability / `final` rules.
+#include "sema/Clone.h"
 #include "sema/TypeChecker.h"
 
 #include <llvm/ADT/StringRef.h>
@@ -6,6 +7,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 
 using llvm::cast;
 using llvm::dyn_cast;
@@ -146,6 +148,10 @@ Symbol* TypeChecker::rootSymbol(Expr* expr) const {
 }
 
 std::optional<std::string> TypeChecker::readOnlyReason(Expr* expr) const {
+    if (auto* c = dyn_cast<ConditionalExpr>(expr)) { // it may be either side
+        if (auto reason = readOnlyReason(c->then)) return reason;
+        return readOnlyReason(c->otherwise);
+    }
     // Fields, elements and views of something read-only are read-only too (deep `final`).
     Expr* e = expr;
     // Whether the place is stored inline in `e` (a struct, or a field of one): changing it then
@@ -253,6 +259,26 @@ bool TypeChecker::isAdaptableLiteral(const Expr* expr) const {
     if (auto* un = dyn_cast<UnaryExpr>(expr))
         return un->op == UnaryOp::Neg && (isa<IntLiteralExpr>(un->operand) || isa<FloatLiteralExpr>(un->operand));
     return false;
+}
+
+bool TypeChecker::isLiteralArithmetic(const Expr* expr) const {
+    auto operand = [&](const Expr* e) {
+        return isa<IntLiteralExpr>(e) || isa<FloatLiteralExpr>(e) || isLiteralArithmetic(e);
+    };
+    if (auto* un = dyn_cast<UnaryExpr>(expr)) return un->op == UnaryOp::Neg && isLiteralArithmetic(un->operand);
+    auto* bin = dyn_cast<BinaryExpr>(expr);
+    if (!bin) return false;
+    switch (bin->op) {
+    case BinaryOp::Add:
+    case BinaryOp::Sub:
+    case BinaryOp::Mul:
+    case BinaryOp::Div:
+    case BinaryOp::Mod:
+    case BinaryOp::Shl:
+    case BinaryOp::Shr:
+    case BinaryOp::LShr: return operand(bin->lhs) && operand(bin->rhs);
+    default: return false;
+    }
 }
 
 /// Check an int or float literal (possibly negated) against a numeric target type.
@@ -456,6 +482,11 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
         }
         return std::nullopt;
     }
+    if (auto* c = dyn_cast<ConditionalExpr>(expr)) {
+        std::optional<ConstValue> cond = evalConst(c->cond, report);
+        if (!cond || cond->kind != K::Bool) return std::nullopt;
+        return evalConst(cond->b ? c->then : c->otherwise, report);
+    }
     if (auto* chain = dyn_cast<CompareChainExpr>(expr)) {
         out.kind = K::Bool;
         out.b = true;
@@ -524,6 +555,12 @@ const Type* TypeChecker::checkExpr(Expr* expr, const Type* expected, const std::
     }
     const Type* target = expected->is(TypeKind::Optional) ? expected->elem : expected;
 
+    if (auto* c = dyn_cast<ConditionalExpr>(expr)) { // each side is checked against what's expected
+        checkCondition(c->cond, "the condition of `... if ... else ...`");
+        const Type* a = checkExpr(c->then, expected, context);
+        const Type* b = checkExpr(c->otherwise, expected, context);
+        return expr->type = a->isError() || b->isError() ? types_.errorType() : expected;
+    }
     if (isa<NoneLiteralExpr>(expr)) {
         if (expected->is(TypeKind::Optional)) return expr->type = expected;
         synth(expr);
@@ -562,11 +599,38 @@ const Type* TypeChecker::checkExpr(Expr* expr, const Type* expected, const std::
     }
     if (isAdaptableLiteral(expr) && !isa<ListLiteralExpr>(expr) && target->isNumeric()) {
         if (literalFits(expr, target)) {
-            synth(expr); // sets operand types
+            // Not synthesized: on its own the literal would be an `int`, which it may not fit.
             expr->type = target;
             if (auto* un = dyn_cast<UnaryExpr>(expr)) un->operand->type = target;
             return target;
         }
+    }
+    // Arithmetic on literals alone (`1 << 63`, `60 * 60`) takes the expected type too.
+    if (isLiteralArithmetic(expr) && target->isNumeric()) {
+        if (auto* un = dyn_cast<UnaryExpr>(expr)) {
+            checkExpr(un->operand, target, context);
+        } else {
+            auto* bin = cast<BinaryExpr>(expr);
+            checkExpr(bin->lhs, target, context);
+            checkExpr(bin->rhs, target, context);
+        }
+        expr->type = target;
+        std::function<bool(const Expr*)> shifts = [&](const Expr* e) {
+            if (auto* un = dyn_cast<UnaryExpr>(e)) return shifts(un->operand);
+            auto* b = dyn_cast<BinaryExpr>(e);
+            return b && (b->op == BinaryOp::Shl || b->op == BinaryOp::Shr || b->op == BinaryOp::LShr ||
+                         shifts(b->lhs) || shifts(b->rhs));
+        };
+        // Known now, so it must fit now (shifts drop bits instead, as at run time).
+        if (target->isInteger() && !shifts(expr))
+            if (std::optional<ConstValue> v = evalConst(expr, false); v && v->kind == ConstValue::Kind::Int) {
+                __int128 lo = target->isSigned ? -(static_cast<__int128>(1) << (target->bits - 1)) : 0;
+                __int128 hi = (static_cast<__int128>(1) << (target->isSigned ? target->bits - 1 : target->bits)) - 1;
+                if (v->i < lo || v->i > hi)
+                    diags_.error(expr->span, "this is " + int128Str(v->i) + ", which doesn't fit in " + quoted(target))
+                        .note(quoted(target) + " holds " + int128Str(lo) + " to " + int128Str(hi));
+            }
+        return target;
     }
     const Type* t = synth(expr);
     if (!assignable(t, expected)) {
@@ -612,6 +676,7 @@ const Type* TypeChecker::synthInner(Expr* expr) {
     case NodeKind::Unary: return synthUnary(cast<UnaryExpr>(expr));
     case NodeKind::Binary: return synthBinary(cast<BinaryExpr>(expr));
     case NodeKind::CompareChain: return synthCompareChain(cast<CompareChainExpr>(expr));
+    case NodeKind::Conditional: return synthConditional(cast<ConditionalExpr>(expr));
     case NodeKind::Call: return synthCall(cast<CallExpr>(expr));
     case NodeKind::Index: return synthIndex(cast<IndexExpr>(expr));
     case NodeKind::Slice: return synthSlice(cast<SliceExpr>(expr));
@@ -846,6 +911,20 @@ const Type* TypeChecker::synthMember(MemberExpr* member) {
         return types_.errorType();
     }
     auto d = diags_.error(member->memberSpan, quoted(base) + " has no member " + quoted(member->member));
+    if (base->is(TypeKind::String) || base->is(TypeKind::List)) { // did you mean one of its methods?
+        std::string best;
+        size_t bestDistance = member->member.size() / 3 + 1;
+        for (auto& [key, fn] : builtinMethods_) {
+            const std::string& name = key.second;
+            if (key.first != base->kind) continue;
+            size_t dist = llvm::StringRef(member->member).edit_distance_insensitive(name);
+            if (name[0] != '_' && (dist < bestDistance || (dist == bestDistance && name < best))) {
+                bestDistance = dist;
+                best = name;
+            }
+        }
+        if (!best.empty()) d.help("did you mean " + quoted(best) + "?");
+    }
     if (member->member == "len" && (base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::String)))
         d.help("`len` is a function, as in Python: write `len(" + std::string(sources_.text(member->base->span)) +
                ")`");
@@ -913,6 +992,7 @@ const Type* TypeChecker::synthIndex(IndexExpr* index) {
         return types_.errorType();
     }
     const Type* elem = nullptr;
+    if (base->is(TypeKind::Ptr)) requireUnsafe(index->span, "indexing a pointer");
     if (base->is(TypeKind::List) || base->is(TypeKind::View) || base->is(TypeKind::Ptr))
         elem = base->elem;
     else if (base->is(TypeKind::String))
@@ -1063,6 +1143,7 @@ const Type* TypeChecker::comparisonResult(Expr* lhs, const Type* lt, BinaryOp op
         if (equality && (assignable(rt, lt) || assignable(lt, rt))) return boolT; // identity
     }
     if (equality && lt->is(TypeKind::Interface) && lt == rt) return boolT; // identity of the objects
+    if (lt == rt && lt->is(TypeKind::Ptr)) return boolT;                   // addresses
     if (lt == rt && lt->is(TypeKind::Tuple)) {                             // element by element, as in Python
         if (equality || orderable(lt)) return boolT;
         diags_.error(span, quoted(lt) + " values can't be compared with `" + sym + "`")
@@ -1140,6 +1221,11 @@ const Type* TypeChecker::synthBinary(BinaryExpr* bin) {
         if (lt->isNumeric()) return lt;
         if (bin->op == BinaryOp::Add && (lt->is(TypeKind::String) || lt->is(TypeKind::List))) return lt;
     }
+    if (lt->is(TypeKind::Ptr) && (bin->op == BinaryOp::Add || bin->op == BinaryOp::Sub)) {
+        requireUnsafe(bin->span, "pointer arithmetic");
+        if (rt->isInteger()) return lt;                                    // `p + n`: n elements on
+        if (rt == lt && bin->op == BinaryOp::Sub) return types_.intType(); // `q - p`: elements apart
+    }
     // An optional operand: the value has to come out with `match` first.
     Expr* maybeNone = lt->is(TypeKind::Optional) ? bin->lhs : rt->is(TypeKind::Optional) ? bin->rhs : nullptr;
     auto optionalHelp = [&](DiagnosticBuilder& d) {
@@ -1171,6 +1257,66 @@ const Type* TypeChecker::synthBinary(BinaryExpr* bin) {
         d.help("define `" + std::string(dunderName(bin->op) ? dunderName(bin->op) : "?") + "` in " + quoted(lt) +
                " to support `" + sym + "`");
     return types_.errorType();
+}
+
+const Type* TypeChecker::synthConditional(ConditionalExpr* c) {
+    checkCondition(c->cond, "the condition of `... if ... else ...`");
+    // As in a list literal: a side that isn't an adaptable literal decides the type (`x if c
+    // else 0` is `x`'s), then the other side is checked against it. Two number literals make a
+    // `float` if either is one; `none` on one side makes the other's type optional.
+    Expr* sides[2] = {c->then, c->otherwise};
+    auto isNone = [](Expr* e) { return isa<NoneLiteralExpr>(e); };
+    auto isFloat = [](Expr* e) {
+        if (auto* un = dyn_cast<UnaryExpr>(e)) e = un->operand;
+        return isa<FloatLiteralExpr>(e);
+    };
+    int decides = !isAdaptableLiteral(sides[0]) ? 0 : !isAdaptableLiteral(sides[1]) ? 1 : isNone(sides[0]) ? 1 : 0;
+    Expr* first = sides[decides];
+    Expr* other = sides[1 - decides];
+    if (isNone(first)) {
+        diags_.error(c->span, "can't tell the type of this from `none` alone")
+            .help("give the variable a type, like `x: int? = none if c else none`");
+        return types_.errorType();
+    }
+    const Type* type = isFloat(other) && !isNone(first) && isAdaptableLiteral(first) ? types_.floatType() : nullptr;
+    if (type)
+        checkExpr(first, type);
+    else
+        type = synth(first);
+    if (type->isError()) {
+        synth(other);
+        return type;
+    }
+    if (type->is(TypeKind::Void)) {
+        diags_.error(first->span, "this produces no value (`void`), so it can't be a side of `... if ... else ...`");
+        synth(other);
+        return types_.errorType();
+    }
+    if (isNone(other) && !type->is(TypeKind::Optional)) type = types_.optional(type);
+    auto differ = [&] {
+        diags_
+            .error(c->span, "the two sides of `... if ... else ...` have different types: " + quoted(c->then->type) +
+                                " and " + quoted(c->otherwise->type))
+            .help("give both sides the same type; for different classes, give the variable their common base "
+                  "class or interface");
+        return types_.errorType();
+    };
+    if (isAdaptableLiteral(other)) { // a literal takes the other side's type (`x if c else 0`)
+        const Type* target = type->is(TypeKind::Optional) ? type->elem : type;
+        bool fits =
+            isNone(other) || (isa<ListLiteralExpr>(other) ? target->is(TypeKind::List) || target->is(TypeKind::View)
+                                                          : target->isNumeric());
+        if (!fits) {
+            synth(other);
+            return differ();
+        }
+        if (checkExpr(other, type, "the other side of `... if ... else ...`")->isError()) return types_.errorType();
+        return type;
+    }
+    const Type* t = synth(other);
+    if (t->isError() || assignable(t, type)) return t->isError() ? t : type;
+    if (assignable(type, t)) return t; // `Dog() if c else Animal()` is an `Animal`
+    return differ();
 }
 
 const Type* TypeChecker::synthCompareChain(CompareChainExpr* chain) {
@@ -1209,7 +1355,25 @@ const Type* TypeChecker::synthCompareChain(CompareChainExpr* chain) {
 // ============================================================================
 
 const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const std::string& calleeName) {
+    // Arguments left out get their parameters' defaults: a copy of the default expression,
+    // checked and compiled as if the caller had written it.
+    if (ast_ && symbolTable_ && call->args.size() >= sig.minArgs && call->args.size() < sig.params.size()) {
+        bool all = true;
+        for (size_t k = call->args.size(); k < sig.params.size(); ++k)
+            all = all && k < sig.defaults.size() && sig.defaults[k];
+        if (all) {
+            Cloner cloner(*ast_, *symbolTable_, {});
+            for (size_t k = call->args.size(); k < sig.params.size(); ++k)
+                call->args.push_back(CallArg{cloner.cloneExpr(sig.defaults[k])});
+        }
+    }
     size_t n = call->args.size();
+    size_t written = n; // before defaults were added
+    if (ast_ && symbolTable_)
+        while (written > 0 && written - 1 < sig.defaults.size() && sig.defaults[written - 1] &&
+               call->args[written - 1].value->span.begin == sig.defaults[written - 1]->span.begin &&
+               call->args[written - 1].value->span.file == sig.defaults[written - 1]->span.file)
+            --written;
     if (n < sig.minArgs || n > sig.params.size()) {
         std::string expected = sig.minArgs == sig.params.size()
                                    ? std::to_string(sig.params.size())
@@ -1222,6 +1386,10 @@ const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const s
     for (size_t k = 0; k < n; ++k) {
         CallArg& arg = call->args[k];
         if (k >= sig.params.size()) {
+            synthOnce(arg.value);
+            continue;
+        }
+        if (k >= written && badDefaults_.count(sig.defaults[k])) { // reported at the declaration
             synthOnce(arg.value);
             continue;
         }
@@ -1297,6 +1465,7 @@ const Type* TypeChecker::synthCall(CallExpr* call) {
         switch (sym->kind) {
         case SymbolKind::Function: {
             auto* fn = cast<FuncDecl>(sym->decl);
+            checkUnsafeCallee(call, fn);
             const Signature& sig = signature(fn);
             if (!fn->typeParams.empty()) {
                 Bindings b;
@@ -1472,6 +1641,7 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
             return types_.errorType();
         }
         auto* fn = cast<FuncDecl>(m->decl);
+        checkUnsafeCallee(call, fn);
         return checkArgs(call, signature(fn), quoted(m->owner->name + "." + fn->name));
     }
     if (auto* baseName = dyn_cast<NameExpr>(callee->base); baseName && baseName->symbol && baseName->symbol->isType()) {
@@ -1488,9 +1658,18 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
         for (CallArg& a : call->args) synth(a.value);
         if (!call->args.empty()) diags_.error(call->span, std::string("`") + method + "()` takes no arguments");
     };
-    if ((base->is(TypeKind::List) || base->is(TypeKind::View)) &&
-        (callee->member == "append" || callee->member == "pop"))
-        return synthListMethod(call, callee, base);
+    if (base->is(TypeKind::View))
+        if (FuncDecl* fn = builtinMethod(types_.list(base->elem), callee->member)) {
+            for (CallArg& a : call->args) synth(a.value);
+            if (!fn->params.empty() && fn->params[0].mode == ParamMode::Default) // it changes the list
+                diags_.error(callee->memberSpan, "a view can't " + callee->member + ": it has a fixed size")
+                    .help("`" + callee->member + "` the list the view comes from");
+            else
+                diags_.error(callee->memberSpan, "`" + callee->member + "` works on lists, not views (yet)")
+                    .help("call it on the list the view comes from");
+            return signature(fn).ret && !hasTypeParams(signature(fn).ret) ? signature(fn).ret : base->elem;
+        }
+    if (FuncDecl* fn = builtinMethod(base, callee->member)) return synthBuiltinMethod(call, callee, base, fn);
     if (base->isMapOrSet()) return synthMapMethod(call, callee, base);
     if (base->is(TypeKind::Thread) && callee->member == "join") {
         noArgs("join");
@@ -1544,6 +1723,7 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
         Symbol* m = base->decl->findMember(callee->member);
         if (m && m->kind == SymbolKind::Method) {
             auto* fn = cast<FuncDecl>(m->decl);
+            checkUnsafeCallee(call, fn);
             if (!fn->typeParams.empty() && !m->isStatic) { // a generic method: its own type arguments
                 std::string what = quoted(callee->member);
                 if (base->is(TypeKind::Interface)) {
@@ -1592,40 +1772,73 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
     return types_.errorType();
 }
 
-/// `xs.append(v)`, `xs.pop()` and `xs.pop(i)`. (Written in Alder in the standard library from
-/// §19; built in until then.)
-const Type* TypeChecker::synthListMethod(CallExpr* call, MemberExpr* callee, const Type* base) {
-    const std::string& method = callee->member;
-    if (base->is(TypeKind::View)) {
-        for (CallArg& a : call->args) synth(a.value);
-        diags_.error(callee->memberSpan, "a view can't " + method + ": it has a fixed size")
-            .help("`" + method + "` the list the view comes from");
-        return method == "pop" ? base->elem : types_.voidType();
-    }
-    if (method == "append") {
-        if (call->args.size() != 1) {
-            for (CallArg& a : call->args) synth(a.value);
-            diags_.error(call->span, "`append` takes one value");
-            return types_.voidType();
+FuncDecl* TypeChecker::builtinMethod(const Type* base, const std::string& name) const {
+    auto it = builtinMethods_.find({base->kind, name});
+    if (it == builtinMethods_.end()) return nullptr;
+    if (name[0] == '_' && !(fn_.fn && fn_.fn->builtinMethod)) return nullptr; // the standard library's own
+    return it->second;
+}
+
+/// `s.split(",")`: a method of a built-in type written in the standard library. From here on
+/// it's the plain call `split(s, ",")`, so nothing after the checker knows the difference.
+const Type* TypeChecker::synthBuiltinMethod(CallExpr* call, MemberExpr* callee, const Type* base, FuncDecl* fn) {
+    auto withoutSelf = [](Signature sig) { // for the arguments written in the call
+        sig.params.erase(sig.params.begin());
+        sig.modes.erase(sig.modes.begin());
+        sig.names.erase(sig.names.begin());
+        if (!sig.defaults.empty()) sig.defaults.erase(sig.defaults.begin());
+        if (sig.minArgs > 0) --sig.minArgs;
+        return sig;
+    };
+    std::string what = quoted(callee->member);
+    const Signature& sig = signature(fn);
+    checkUnsafeCallee(call, fn);
+    FuncDecl* target = fn;
+    const Type* type;
+    if (fn->typeParams.empty()) {
+        type = checkArgs(call, withoutSelf(sig), what);
+    } else {
+        // `xs.reverse()`: `T` from the list's type, any others from the arguments.
+        Bindings b;
+        std::vector<std::pair<const Symbol*, const Type*>> conflicts;
+        unify(sig.params[0], base, b, fn->typeParams, conflicts);
+        // When the list settles every type parameter (`T` of `xs.append(x)`), the arguments are
+        // just checked against it ("argument 1 should be `int`"), not used to infer.
+        bool settled = std::all_of(fn->typeParams.begin(), fn->typeParams.end(),
+                                   [&](const TypeParam& tp) { return b.count(tp.symbol) > 0; });
+        if (!settled && !inferTypeArgs(call, withoutSelf(sig), fn->typeParams, b, what)) return types_.errorType();
+        std::vector<const Type*> args;
+        for (const TypeParam& tp : fn->typeParams) args.push_back(b.at(tp.symbol));
+        auto fail = [&] {
+            for (CallArg& a : call->args) presynthesized_.erase(a.value);
+            return types_.errorType();
+        };
+        if (!checkConstraints(fn->typeParams, args, call->span, what)) return fail();
+        if (std::any_of(args.begin(), args.end(), [](const Type* a) { return hasTypeParams(a); })) {
+            // Inside generic code: the copy made for each use checks the call again.
+            type = checkArgs(call, withoutSelf(substitute(sig, b)), what);
+        } else {
+            FuncDecl* inst = instantiateFunction(fn, args, nullptr, call->span);
+            if (!inst) return fail();
+            target = inst;
+            call->instance = inst;
+            type = checkArgs(call, withoutSelf(signature(inst)), what);
         }
-        Expr* value = call->args[0].value;
-        requireModifiable(callee->base, "appended to", callee->base->span);
-        checkExpr(value, base->elem, "the appended value");
-        if (escapes(base->elem))
-            if (auto reason = readOnlyReason(value))
-                diags_.error(value->span, *reason + ", so it can't be added to a list that allows modification")
-                    .help("append `copy(" + std::string(sources_.text(value->span)) + ")` instead");
-        return types_.voidType();
     }
-    // pop
-    if (call->args.size() > 1) {
-        for (CallArg& a : call->args) synth(a.value);
-        diags_.error(call->span, "`pop` takes at most one index");
-        return base->elem;
+    // A method that changes the list (its `self` isn't `final`) can't be used on a read-only one.
+    if (sig.modes[0] == ParamMode::Default && escapes(base)) {
+        if (sources_.isLibrary(fn->nameSpan.file)) // pointing into the std wouldn't help
+            requireModifiable(callee->base, "changed by " + what, callee->base->span);
+        else if (auto reason = readOnlyReason(callee->base))
+            diags_.error(callee->base->span, *reason + ", but " + what + " changes it")
+                .note(fn->params[0].span, "its `self` isn't `final`");
     }
-    if (call->args.size() == 1) checkExpr(call->args[0].value, types_.intType(), "the index");
-    requireModifiable(callee->base, "popped from", callee->base->span);
-    return base->elem;
+    if (!ast_) return type;
+    auto* name = ast_->make<NameExpr>(callee->memberSpan, target->name);
+    name->symbol = target->symbol;
+    call->args.insert(call->args.begin(), CallArg{callee->base});
+    call->callee = name;
+    return type;
 }
 
 const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* callee) {
@@ -1670,7 +1883,22 @@ const Type* TypeChecker::synthTypeApplicationCall(CallExpr* call, IndexExpr* cal
         if (args[0]->isError()) return args[0];
         return sym->name == "list" ? types_.list(args[0]) : types_.channel(args[0]);
     }
+    if (sym && sym->kind == SymbolKind::BuiltinType && sym->name == "ptr") { // `ptr[uint{8}](p)`: reinterpret
+        requireUnsafe(call->span, "converting a pointer");
+        std::vector<const Type*> args = argsAsTypes();
+        if (call->args.size() != 1) {
+            for (CallArg& a : call->args) synth(a.value);
+            diags_.error(call->span, "`ptr[T](p)` converts one pointer");
+            return types_.errorType();
+        }
+        const Type* from = synth(call->args[0].value);
+        if (!from->isError() && !from->is(TypeKind::Ptr))
+            diags_.error(call->args[0].value->span, "`ptr[T](...)` converts a pointer, but this is " + quoted(from));
+        if (args.size() != 1 || args[0]->isError()) return types_.errorType();
+        return types_.ptr(args[0]);
+    }
     if (sym && sym->kind == SymbolKind::BuiltinFunction && sym->name == "alloc") {
+        requireUnsafe(call->span, "`alloc`");
         std::vector<const Type*> args = argsAsTypes();
         if (call->args.size() != 1) {
             for (CallArg& a : call->args) synth(a.value);
@@ -1721,6 +1949,9 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     const std::string& n = builtin->name;
     auto& args = call->args;
     std::string fname = "`" + n + "`";
+    // A `_name` is the standard library's own, for builtins as for its functions.
+    if (n[0] == '_' && !sources_.isLibrary(call->span.file))
+        diags_.error(call->span, fname + " is internal to the standard library");
     auto arity = [&](size_t lo, size_t hi) {
         if (args.size() >= lo && args.size() <= hi) return true;
         for (CallArg& a : args) synth(a.value);
@@ -1891,11 +2122,30 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
         if (arity(1, 1)) checkExpr(value(0), types_.stringType(), "the panic message");
         return types_.voidType();
     }
+    if (n == "_list_set_len") { // the standard library's `append` and `pop` are built on it
+        if (arity(2, 2)) {
+            const Type* t = synth(value(0));
+            if (!t->is(TypeKind::List) && !t->isError())
+                diags_.error(value(0)->span, "`_list_set_len` takes a list, but this is " + quoted(t));
+            requireModifiable(value(0), "resized", value(0)->span);
+            checkExpr(value(1), types_.intType(), "the new length");
+        }
+        return types_.voidType();
+    }
+    if (n == "ord") { // a character's code point
+        if (arity(1, 1)) checkExpr(value(0), types_.stringType(), "the argument of `ord`");
+        return types_.intType();
+    }
+    if (n == "chr") { // the character with this code point
+        if (arity(1, 1)) checkExpr(value(0), types_.intType(), "the argument of `chr`");
+        return types_.stringType();
+    }
     if (n == "gc_collect") { // how many objects in cycles it freed
         arity(0, 0);
         return types_.intType();
     }
     if (n == "free") {
+        requireUnsafe(call->span, "`free`");
         if (!arity(1, 1)) return types_.voidType();
         const Type* t = synth(value(0));
         if (!t->isError() && !t->is(TypeKind::Ptr))
@@ -1924,6 +2174,73 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
     }
     for (CallArg& a : args) synth(a.value);
     return types_.errorType();
+}
+
+// ============================================================================
+// Unsafe code (§18)
+// ============================================================================
+
+void TypeChecker::requireUnsafe(SourceSpan at, const std::string& what) {
+    if (unsafe_ > 0) return;
+    diags_.error(at, what + " is only allowed in `unsafe` code")
+        .help("put it in an `unsafe:` block, or mark the function `unsafe fn`");
+}
+
+void TypeChecker::checkUnsafeCallee(CallExpr* call, FuncDecl* fn) {
+    if (fn->isExtern)
+        requireUnsafe(call->span, "calling the C function " + quoted(fn->name));
+    else if (fn->isUnsafe)
+        requireUnsafe(call->span, "calling the `unsafe fn` " + quoted(fn->name));
+}
+
+namespace {
+bool mentionsPtr(const Type* t) {
+    if (!t) return false;
+    if (t->is(TypeKind::Ptr)) return true;
+    if (mentionsPtr(t->elem) || mentionsPtr(t->key)) return true;
+    for (const Type* e : t->elems)
+        if (mentionsPtr(e)) return true;
+    return false;
+}
+
+/// What C can pass: numbers, `bool`, pointers (`ptr[T]?` is a pointer that may be null).
+bool isCType(const Type* t) {
+    if (t->isNumeric() || t->is(TypeKind::Bool) || t->is(TypeKind::Ptr)) return true;
+    return t->is(TypeKind::Optional) && t->elem->is(TypeKind::Ptr);
+}
+} // namespace
+
+void TypeChecker::checkUnsafeSignature(FuncDecl* fn, const Signature& sig) {
+    if (fn->instanceOf) return; // a generic copy: `T` may stand for a pointer type
+    size_t i = 0;
+    for (Param& p : fn->params) {
+        if (p.isSelf) continue;
+        const Type* t = i < sig.params.size() ? sig.params[i] : nullptr;
+        ++i;
+        if (!t || t->isError()) continue;
+        if (fn->isExtern) {
+            if (!isCType(t))
+                diags_
+                    .error(p.type ? p.type->span : p.span,
+                           "a C function takes numbers, `bool` and pointers, but this is " + quoted(t))
+                    .help("strings and lists are passed by their data: a `ptr[uint{8}]` and a length");
+            if (p.mode != ParamMode::Default)
+                diags_.error(p.span, "a C function's parameters are plain values; remove the mode");
+        } else if (mentionsPtr(t) && !fn->isUnsafe) {
+            diags_.error(p.type ? p.type->span : p.span, "only an `unsafe fn` can take a pointer")
+                .help("mark it `unsafe fn " + fn->name + "`");
+        }
+    }
+    if (!sig.ret || sig.ret->isError()) return;
+    SourceSpan at = fn->returnType ? fn->returnType->span : fn->nameSpan;
+    if (fn->isExtern) {
+        if (!sig.ret->is(TypeKind::Void) && !isCType(sig.ret))
+            diags_.error(at,
+                         "a C function returns a number, `bool`, a pointer or `void`, but this is " + quoted(sig.ret));
+        if (!fn->typeParams.empty()) diags_.error(fn->nameSpan, "a C function can't be generic");
+    } else if (mentionsPtr(sig.ret) && !fn->isUnsafe) {
+        diags_.error(at, "only an `unsafe fn` can return a pointer").help("mark it `unsafe fn " + fn->name + "`");
+    }
 }
 
 } // namespace alder

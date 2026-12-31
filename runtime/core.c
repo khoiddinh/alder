@@ -44,6 +44,19 @@ void rt_count_free(void) { ++rt_thread.frees; }
 
 void* rt_alloc_object(const AlderTypeInfo* type, size_t size) {
     RtThread* t = &rt_thread;
+    if (rt_arena) { // in a region: never counted, never tracked, freed with the arena
+        // Strings, and objects whose fields are all plain values, have nothing to take apart.
+        int keep = type->kind != ALDER_KIND_STRING &&
+                   !(type->kind == ALDER_KIND_CLASS && ((const AlderClassInfo*)type)->ref_count == 0);
+        AlderObject* obj = rt_arena_alloc(size, keep);
+        obj->rc = 1;
+        obj->gc_prev = NULL;
+        obj->gc_next = NULL;
+        obj->type = type;
+        obj->flags = ALDER_OBJ_ARENA | ALDER_OBJ_IMMORTAL;
+        obj->reserved = 0;
+        return obj;
+    }
     int gc_tracked = type->flags & ALDER_TYPE_GC;
     if (gc_tracked) rt_gc_before_alloc(t);
     AlderObject* obj = rt_malloc(size);
@@ -108,6 +121,11 @@ void alder_free(AlderObject* obj) {
     RtThread* t = &rt_thread;
     ++t->frees;
     if (obj->gc_next) rt_gc_untrack(t, obj);
+    rt_free_contents(obj);
+    free(obj);
+}
+
+void rt_free_contents(AlderObject* obj) {
     if (rt_is_object(obj)) {
         rt_object_free_fields(obj);
     } else if (obj->type->kind == ALDER_KIND_MAP || obj->type->kind == ALDER_KIND_SET) {
@@ -118,9 +136,8 @@ void alder_free(AlderObject* obj) {
         int64_t refs = rt_ref_count(elem);
         for (int64_t i = 0; i < list->len; ++i)
             for (int64_t k = 0; k < refs; ++k) release(*rt_ref_at(elem, element_at(list, i), k));
-        free(list->data);
+        if (!(obj->flags & ALDER_OBJ_ARENA_DATA)) free(list->data);
     }
-    free(obj);
 }
 
 // ---- deep copy ----
@@ -167,11 +184,8 @@ void rt_memo_put(CopyMemo* memo, AlderObject* key, AlderObject* value) {
 /// `nested` is set for objects reached through another one: those may be reached twice, so
 /// they go in the memo. (A flat list copied on its own doesn't need it.)
 AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
-    if (!obj) return NULL;                      // `none`
-    if (obj->type->kind == ALDER_KIND_STRING) { // immutable: share it
-        retain(obj);
-        return obj;
-    }
+    if (!obj) return NULL;                                          // `none`
+    if (obj->type->kind == ALDER_KIND_STRING) return rt_share(obj); // immutable: shared
     AlderObject* seen = memo_get(memo, obj);
     if (seen) {
         retain(seen);
@@ -197,6 +211,13 @@ AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
                 *slot = rt_deep_copy(*slot, memo, 1); // a view's start and length are kept as they are
             }
         }
+    } else if (rt_copying_out) { // strings, out of a region
+        int64_t refs = rt_ref_count(elem);
+        for (int64_t i = 0; i < copy->len; ++i)
+            for (int64_t k = 0; k < refs; ++k) {
+                AlderObject** slot = rt_ref_at(elem, (char*)copy->data + i * size, k);
+                *slot = rt_share(*slot);
+            }
     } else {
         retain_elements(copy, 0, copy->len);
     }
@@ -205,9 +226,16 @@ AlderObject* rt_deep_copy(AlderObject* obj, CopyMemo* memo, int nested) {
 
 AlderObject* alder_deep_copy(AlderObject* obj) {
     CopyMemo memo = {NULL, NULL, 0, 0};
+    // A copy is made in normal memory, even in a region (that's how a value leaves one).
+    RtArena* region = rt_arena;
+    int copying_out = rt_copying_out;
+    rt_arena = NULL;
+    rt_copying_out = copying_out || region != NULL;
     rt_gc_pause(); // a copy holds its original's references, uncounted, until they're copied too
     AlderObject* copy = rt_deep_copy(obj, &memo, 0);
     rt_gc_resume();
+    rt_arena = region;
+    rt_copying_out = copying_out;
     free(memo.keys);
     free(memo.values);
     return copy;
@@ -270,9 +298,13 @@ AlderObject* alder_freeze(AlderObject* obj) {
 // ============================================================================
 
 /// Stop the program: a bug, not an error that can be handled. Exit code 101.
+_Thread_local const AlderLoc* alder_std_caller;
+
 _Noreturn void alder_panic(const char* msg, int64_t len, const AlderLoc* loc) {
     fflush(stdout);
-    fprintf(stderr, "panic: %.*s\n  at %s (%s:%d)\n", (int)len, msg, loc->fn, loc->file, loc->line);
+    const AlderLoc* at = loc->std && alder_std_caller ? alder_std_caller : loc;
+    fprintf(stderr, "panic: %.*s\n  at %s (%s:%d)\n", (int)len, msg, at->fn, at->file, at->line);
+    if (at != loc) fprintf(stderr, "  in the standard library's %s (%s:%d)\n", loc->fn, loc->file, loc->line);
     exit(101);
 }
 
@@ -447,6 +479,48 @@ AlderString* alder_str_index(const AlderString* s, int64_t index, const AlderLoc
     return alder_str_new(s->data + begin, end - begin);
 }
 
+int64_t alder_str_ord(const AlderString* s, const AlderLoc* loc) {
+    if (s->chars != 1) {
+        char msg[96];
+        int n = snprintf(msg, sizeof msg, "`ord` needs a string of one character, but this one has %lld",
+                         (long long)s->chars);
+        alder_panic(msg, n, loc);
+    }
+    unsigned char lead = (unsigned char)s->data[0];
+    if (lead < 0x80) return lead;
+    int width = lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+    int64_t code = lead & (0xFF >> (width + 1));
+    for (int k = 1; k < width; ++k) code = (code << 6) | ((unsigned char)s->data[k] & 0x3F);
+    return code;
+}
+
+AlderString* alder_str_chr(int64_t c, const AlderLoc* loc) {
+    if (c >= 0 && c < 128) return ascii_char((unsigned char)c);
+    char buf[4];
+    int64_t n;
+    if (c < 0 || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) {
+        char msg[96];
+        int len = snprintf(msg, sizeof msg, "`chr(%lld)`: there's no character with that code", (long long)c);
+        alder_panic(msg, len, loc);
+    } else if (c < 0x800) {
+        buf[0] = (char)(0xC0 | (c >> 6));
+        buf[1] = (char)(0x80 | (c & 0x3F));
+        n = 2;
+    } else if (c < 0x10000) {
+        buf[0] = (char)(0xE0 | (c >> 12));
+        buf[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (c & 0x3F));
+        n = 3;
+    } else {
+        buf[0] = (char)(0xF0 | (c >> 18));
+        buf[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+        buf[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[3] = (char)(0x80 | (c & 0x3F));
+        n = 4;
+    }
+    return alder_str_new(buf, n);
+}
+
 /// `count` code points from `start`; the caller has already clamped both to the string.
 AlderString* alder_str_substr(const AlderString* s, int64_t start, int64_t count) {
     int64_t begin = byte_offset(s, start);
@@ -472,11 +546,22 @@ AlderString* alder_input(const AlderString* prompt) {
 // Lists
 // ============================================================================
 
+/// Room for a list's elements: in the arena for a list in the only running region (a list of
+/// an outer region could otherwise grow into an inner one's arena, freed too soon).
+static void* list_buffer(AlderList* list, size_t bytes) {
+    if ((list->header.flags & ALDER_OBJ_ARENA) && rt_arena_single()) {
+        list->header.flags |= ALDER_OBJ_ARENA_DATA;
+        return rt_arena_alloc(bytes, 0);
+    }
+    list->header.flags &= ~(uint32_t)ALDER_OBJ_ARENA_DATA;
+    return checked_malloc(bytes);
+}
+
 AlderList* alder_list_new(const AlderTypeInfo* type, int64_t cap) {
     AlderList* list = alder_alloc(type, sizeof(AlderList));
     list->len = 0;
     list->cap = cap;
-    list->data = checked_malloc((size_t)(cap * type->elem_size));
+    list->data = list_buffer(list, (size_t)(cap * type->elem_size));
     return list;
 }
 
@@ -485,7 +570,17 @@ void alder_list_grow(AlderList* list, int64_t min_cap) {
     if (list->cap >= min_cap) return;
     int64_t cap = list->cap < 4 ? 4 : list->cap * 2;
     if (cap < min_cap) cap = min_cap;
-    list->data = checked_realloc(list->data, (size_t)(cap * list->header.type->elem_size));
+    size_t size = (size_t)list->header.type->elem_size;
+    if (list->header.flags & ALDER_OBJ_ARENA) { // in a region: a new buffer, the old one left to the arena
+        void* old = list->data;
+        int old_in_arena = list->header.flags & ALDER_OBJ_ARENA_DATA;
+        void* fresh = list_buffer(list, (size_t)cap * size);
+        memcpy(fresh, old, (size_t)list->len * size);
+        if (!old_in_arena) free(old);
+        list->data = fresh;
+    } else {
+        list->data = checked_realloc(list->data, (size_t)cap * size);
+    }
     list->cap = cap;
 }
 
@@ -519,11 +614,13 @@ void alder_list_extend(AlderList* dst, const AlderList* src, int64_t start, int6
 
 /// Remove the element at `index` (already checked), moving the rest down. The caller takes over
 /// the removed element's reference.
-void alder_list_remove(AlderList* list, int64_t index) {
-    int64_t size = list->header.type->elem_size;
-    char* at = (char*)list->data + index * size;
-    memmove(at, at + size, (size_t)((list->len - index - 1) * size));
-    --list->len;
+void alder_list_truncate(AlderList* list, int64_t n) {
+    const AlderTypeInfo* elem = list->header.type->elem;
+    int64_t refs = rt_ref_count(elem);
+    int64_t len = list->len;
+    list->len = n; // first, so a release that runs a `__del__`-like path sees a consistent list
+    for (int64_t i = n; i < len; ++i)
+        for (int64_t k = 0; k < refs; ++k) release(*rt_ref_at(elem, element_at(list, i), k));
 }
 
 // ============================================================================
