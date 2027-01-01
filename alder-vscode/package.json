@@ -96,19 +96,38 @@
             }
           },
           {
-            "name": "Alder: blocks (with region unsafe defer, threads)",
+            "name": "Alder: imports (from import as)",
             "scope": [
-              "keyword.control.block.alder",
-              "support.variable.threads.alder"
+              "keyword.control.import.alder"
             ],
             "settings": {
-              "foreground": "#E0AF68"
+              "foreground": "#FF6B9A"
             }
           },
           {
-            "name": "Alder: threads (spawn daemon)",
+            "name": "Alder: blocks (with region lock defer)",
             "scope": [
-              "keyword.control.thread.alder"
+              "keyword.control.block.alder"
+            ],
+            "settings": {
+              "foreground": "#B4A1FF"
+            }
+          },
+          {
+            "name": "Alder: unsafe code (unsafe del)",
+            "scope": [
+              "keyword.control.unsafe.alder"
+            ],
+            "settings": {
+              "foreground": "#FF5370",
+              "fontStyle": "bold"
+            }
+          },
+          {
+            "name": "Alder: threads (spawn daemon, threads)",
+            "scope": [
+              "keyword.control.thread.alder",
+              "support.variable.threads.alder"
             ],
             "settings": {
               "foreground": "#2AC3DE"

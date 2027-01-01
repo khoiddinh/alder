@@ -231,6 +231,53 @@ llvm::Value* IRGen::emitIndex(IndexExpr* index) {
     if (base->type->is(TypeKind::String))
         return builder_.CreateCall(runtime(Runtime::StrIndex),
                                    {baseValue, toIndex(indexValue, i->type), location(index->span)}, "char");
+    const Type* elemType = base->type->is(TypeKind::List) ? base->type->elem : nullptr;
+    if (lockFreeReads() && elemType && readsLockFree(elemType)) {
+        // A number or bool in a list: the length, buffer and element read without a lock
+        // (the element only if it's in range, so a mixed-up read can't go past the buffer).
+        llvm::Type* elemTy = lower(base->type->elem);
+        llvm::Type* i64 = builder_.getInt64Ty();
+        llvm::Value* at = toIndex(indexValue, i->type);
+        auto normalize = [&](llvm::Value* len) {
+            return builder_.CreateSelect(builder_.CreateICmpSLT(at, builder_.getInt64(0)), builder_.CreateAdd(at, len),
+                                         at, "i");
+        };
+        auto* pairTy = llvm::StructType::get(context_, {i64, elemTy});
+        // Read instead of an element out of range: zero, or an object that's never counted.
+        llvm::Constant* spareValue = elemTy->isPointerTy() ? immortalObject() : llvm::Constant::getNullValue(elemTy);
+        auto* spare = new llvm::GlobalVariable(*module_, elemTy, true, llvm::GlobalValue::PrivateLinkage, spareValue,
+                                               "read.spare");
+        bool counted = isCounted(elemType);
+        llvm::Value* read = lockFreeRead(
+            baseValue,
+            [&] {
+                llvm::LoadInst* len =
+                    builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, baseValue, kListLen), "len");
+                len->setAtomic(llvm::AtomicOrdering::Acquire); // then the buffer it needs
+                len->setAlignment(llvm::Align(8));
+                llvm::Value* data = builder_.CreateLoad(
+                    builder_.getPtrTy(), builder_.CreateStructGEP(listTy_, baseValue, kListData), "data");
+                llvm::Value* n = normalize(len);
+                llvm::Value* where = builder_.CreateSelect(builder_.CreateICmpULT(n, len),
+                                                           builder_.CreateInBoundsGEP(elemTy, data, n), spare);
+                llvm::Value* pair = builder_.CreateInsertValue(llvm::PoisonValue::get(pairTy), len, 0);
+                return builder_.CreateInsertValue(pair, builder_.CreateLoad(elemTy, where, "item"), 1);
+            },
+            counted ? std::function<void(llvm::Value*)>(
+                          [&](llvm::Value* v) { emitRetain(builder_.CreateExtractValue(v, 1), elemType); })
+                    : nullptr,
+            counted ? std::function<void(llvm::Value*)>(
+                          [&](llvm::Value* v) { emitRelease(builder_.CreateExtractValue(v, 1), elemType); })
+                    : nullptr);
+        llvm::Value* len = builder_.CreateExtractValue(read, 0, "len");
+        llvm::Constant* loc = location(index->span);
+        // (Out of range, the spare object was counted: nothing to give back, it's never freed.)
+        checkOrPanic(
+            builder_.CreateICmpUGE(normalize(len), len),
+            [&] { builder_.CreateCall(runtime(Runtime::PanicIndex), {at, len, cString("list"), loc}); },
+            "index.out_of_range");
+        return builder_.CreateExtractValue(read, 1, "item");
+    }
     llvm::Value* address = elementAddress(baseValue, base->type, indexValue, i->type, index->span);
     llvm::Value* item = builder_.CreateLoad(lower(base->type->elem), address, "item");
     // An element is read with a count of its own: the list could drop it while it's in use.
@@ -302,6 +349,9 @@ llvm::Value* IRGen::emitLen(llvm::Value* value, const Type* type) {
     if (type->is(TypeKind::View)) return builder_.CreateExtractValue(value, kViewLen, "len");
     if (type->isMapOrSet()) return builder_.CreateLoad(i64, builder_.CreateStructGEP(mapTy_, value, 1), "len");
     if (hasDunders(type)) return emitDunderCall(value, type, "__len__", {});
+    if (lockFreeReads())
+        return lockFreeRead(
+            value, [&] { return builder_.CreateLoad(i64, builder_.CreateStructGEP(listTy_, value, kListLen), "len"); });
     return builder_.CreateLoad(i64, listField(value, kListLen), "len");
 }
 
@@ -397,6 +447,7 @@ void IRGen::emitSequenceLoop(llvm::Value* seqValue, const Type* seqType, SourceS
     builder_.CreateBr(cond);
 
     enter(cond);
+    quiescent(); // each step
     llvm::Value* i = builder_.CreateLoad(i64, counter, "i");
     llvm::Value* len = fixedLen ? fixedLen : emitLen(seqValue, seqType);
     builder_.CreateCondBr(builder_.CreateICmpSLT(i, len), bodyBlock, end);

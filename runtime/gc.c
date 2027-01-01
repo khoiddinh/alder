@@ -23,6 +23,7 @@
 #include "internal.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 void rt_gc_init(RtThread* t) {
@@ -163,6 +164,35 @@ static int64_t collect(RtThread* t, int gen) {
     for (size_t i = 0; i < garbage.len; ++i) {
         rt_gc_untrack(t, garbage.items[i]);
         ++garbage.items[i]->rc; // held, so emptying one can't free another
+    }
+    // Every `__del__` first, while the cycles are still whole (one may look at another). None
+    // may keep a part of the garbage alive: its counts must come out as they went in.
+    int dropped = 0;
+    for (size_t i = 0; i < garbage.len; ++i) {
+        AlderObject* o = garbage.items[i];
+        if (o->type->kind != ALDER_KIND_CLASS || !((const AlderClassInfo*)o->type)->drop) continue;
+        if (!dropped) {
+            rt_gc_pause(); // `__del__` may allocate: no collection inside this one
+            for (size_t k = 0; k < garbage.len; ++k)
+                garbage.items[k]->gc_prev = (AlderObject*)(intptr_t)garbage.items[k]->rc;
+            dropped = 1;
+        }
+        rt_object_drop(o);
+    }
+    if (dropped) {
+        rt_gc_resume();
+        for (size_t k = 0; k < garbage.len; ++k) {
+            if (garbage.items[k]->rc != (int64_t)(intptr_t)garbage.items[k]->gc_prev) {
+                char msg[256];
+                int n = snprintf(msg, sizeof msg,
+                                 "a `__del__` kept a `%s` alive while its cycle was being freed (it stored it where "
+                                 "it's still used)",
+                                 garbage.items[k]->type->name);
+                alder_panic(msg, n, NULL);
+            } else {
+                garbage.items[k]->gc_prev = NULL;
+            }
+        }
     }
     for (size_t i = 0; i < garbage.len; ++i) clear_refs(garbage.items[i]);
     for (size_t i = 0; i < garbage.len; ++i) rt_release(garbage.items[i]); // now only this count is left

@@ -248,7 +248,7 @@ Expr* Cloner::expr(Expr* e) {
     case NodeKind::Call: {
         auto* call = cast<CallExpr>(e);
         auto* c = ast_.make<CallExpr>(e->span, expr(call->callee));
-        for (const CallArg& a : call->args) c->args.push_back({expr(a.value), a.isRef});
+        for (const CallArg& a : call->args) c->args.push_back({expr(a.value), a.isRef, a.name, a.nameSpan, a.written});
         return c;
     }
     case NodeKind::Index: {
@@ -420,6 +420,7 @@ Stmt* Cloner::stmt(Stmt* s) {
         auto* w = cast<WithStmt>(s);
         auto* c = ast_.make<WithStmt>(s->span);
         c->isLock = w->isLock;
+        c->lockFinal = w->lockFinal;
         for (const WithItem& item : w->items) {
             WithItem copy = item;
             copy.value = expr(item.value);
@@ -433,6 +434,12 @@ Stmt* Cloner::stmt(Stmt* s) {
     case NodeKind::RegionStmt: out = ast_.make<RegionStmt>(s->span, block(cast<RegionStmt>(s)->body)); break;
     case NodeKind::UnsafeStmt: out = ast_.make<UnsafeStmt>(s->span, block(cast<UnsafeStmt>(s)->body)); break;
     case NodeKind::DeferStmt: out = ast_.make<DeferStmt>(s->span, stmt(cast<DeferStmt>(s)->body)); break;
+    case NodeKind::DelStmt: {
+        std::vector<Expr*> targets;
+        for (Expr* t : cast<DelStmt>(s)->targets) targets.push_back(expr(t));
+        out = ast_.make<DelStmt>(s->span, std::move(targets));
+        break;
+    }
     default: llvm_unreachable("not a statement");
     }
     nodes_[s] = out;

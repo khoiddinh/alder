@@ -92,9 +92,9 @@ fn main() -> int raises Error:
         tmp = [1, 2, 3]
     unsafe:
         with buf = alloc[int](10):
-            defer free(buf)
+            defer del buf
     with threads:
-        t = spawn work(xs)
+        t = spawn work(xs, scale=2, out=ref n)
         spawn daemon heartbeat()
     with a, b:
         a.append(b.pop())

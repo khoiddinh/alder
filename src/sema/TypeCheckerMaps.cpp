@@ -64,6 +64,10 @@ const Type* TypeChecker::typeFromExpr(Expr* expr) {
         return fail(quoted(n) + " needs type arguments here, like `" + n + (n == "map" ? "[string, int]`" : "[int]`"));
     }
     if (auto* sized = dyn_cast<SizedExpr>(expr)) {
+        if (sized->modifier == "?") { // `T?` as a type argument
+            const Type* inner = typeFromExpr(sized->base);
+            return expr->type = inner->isError() ? inner : types_.optional(inner);
+        }
         const std::string* n = builtinName(sized->base);
         if (n && sized->size && (*n == "int" || *n == "uint" || *n == "float")) {
             std::optional<ConstValue> v = evalConst(sized->size, true);
@@ -99,7 +103,8 @@ const Type* TypeChecker::typeFromExpr(Expr* expr) {
             }
         }
         const std::string* n = builtinName(base);
-        if (!n || (*n != "list" && *n != "view" && *n != "map" && *n != "set")) return fail("expected a type here");
+        if (!n || (*n != "list" && *n != "view" && *n != "map" && *n != "set" && *n != "ptr"))
+            return fail("expected a type here");
         if (!modifier.empty() && *n != "map" && *n != "set")
             return fail("only `map` and `set` take `{" + modifier + "}`");
         size_t wanted = *n == "map" ? 2 : 1;
@@ -112,6 +117,7 @@ const Type* TypeChecker::typeFromExpr(Expr* expr) {
         bool ordered = modifier == "ordered";
         if (*n == "list") return expr->type = types_.list(args[0]);
         if (*n == "view") return expr->type = types_.view(args[0]);
+        if (*n == "ptr") return expr->type = types_.ptr(args[0]); // `alloc[ptr[int]](n)`
         if (*n == "set") {
             checkKeyType(args[0], ordered, index->indices[0]->span, "an element");
             return expr->type = types_.set(args[0], ordered);

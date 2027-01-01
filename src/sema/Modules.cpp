@@ -48,8 +48,9 @@ std::expected<Program, std::string> loadProgram(const std::string& mainPath,
         byPath[key] = index;
         program.units.push_back({name, path, parser.parseModule(), false, false, false});
 
-        // A built-in std module imports from the standard library only.
-        bool embedded = path.starts_with(kEmbedded);
+        // A std module (built in, or from a library folder) imports from the standard library
+        // only: a std file's neighbours are std modules too.
+        bool embedded = path.starts_with(kEmbedded) || library;
         fs::path dir = fs::path(path).parent_path();
         if (dir.empty()) dir = ".";
         for (Node* item : program.units[index].node->items) {

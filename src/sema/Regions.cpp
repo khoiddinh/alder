@@ -357,6 +357,9 @@ void walkStmt(Walker& w, Stmt* s) {
     case NodeKind::RegionStmt: return w.region(cast<RegionStmt>(s));
     case NodeKind::UnsafeStmt: return walkBlock(w, cast<UnsafeStmt>(s)->body);
     case NodeKind::DeferStmt: return walkStmt(w, cast<DeferStmt>(s)->body);
+    case NodeKind::DelStmt:
+        for (Expr* t : cast<DelStmt>(s)->targets) w.eval(t);
+        return;
     default: return;
     }
 }

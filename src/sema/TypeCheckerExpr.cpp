@@ -52,6 +52,9 @@ const char* opSpelling(BinaryOp op) {
     case BinaryOp::Shl: return "<<";
     case BinaryOp::Shr: return ">>";
     case BinaryOp::LShr: return ">>>";
+    case BinaryOp::BitAnd: return "&";
+    case BinaryOp::BitOr: return "|";
+    case BinaryOp::BitXor: return "^";
     }
     return "?";
 }
@@ -223,7 +226,9 @@ std::optional<std::string> TypeChecker::readOnlyReason(Expr* expr) const {
     if (!sym || !sym->readOnly) return std::nullopt;
 
     std::string desc;
-    if (sym->kind == SymbolKind::Param && sym->name == "self")
+    if (std::ranges::find(lockFinalHeld_, sym) != lockFinalHeld_.end())
+        desc = "is held for reading by `lock final`";
+    else if (sym->kind == SymbolKind::Param && sym->name == "self")
         desc = sym->paramMode == ParamMode::Final ? "is read-only in this method (it takes `final self`)"
                                                   : "is read-only in struct methods";
     else if (sym->storage == Storage::Const)
@@ -242,6 +247,8 @@ std::optional<std::string> TypeChecker::readOnlyReason(Expr* expr) const {
 std::optional<std::string> TypeChecker::readOnlyHelp(Expr* expr) const {
     Symbol* sym = rootSymbol(expr);
     if (!sym) return std::nullopt;
+    if (std::ranges::find(lockFinalHeld_, sym) != lockFinalHeld_.end())
+        return "write `lock " + sym->name + ":` instead to change it in the block";
     if (sym->kind == SymbolKind::Param && sym->name == "self")
         return sym->paramMode == ParamMode::Final ? "change `final self` to `self` if this method needs to modify it"
                                                   : "write `ref self` to let this struct method modify `self`";
@@ -308,7 +315,9 @@ bool TypeChecker::isLiteralArithmetic(const Expr* expr) const {
     auto operand = [&](const Expr* e) {
         return isa<IntLiteralExpr>(e) || isa<FloatLiteralExpr>(e) || isLiteralArithmetic(e);
     };
-    if (auto* un = dyn_cast<UnaryExpr>(expr)) return un->op == UnaryOp::Neg && isLiteralArithmetic(un->operand);
+    if (auto* un = dyn_cast<UnaryExpr>(expr)) // `-(1 << 4)`, `~0`
+        return (un->op == UnaryOp::Neg && isLiteralArithmetic(un->operand)) ||
+               (un->op == UnaryOp::Invert && operand(un->operand));
     auto* bin = dyn_cast<BinaryExpr>(expr);
     if (!bin) return false;
     switch (bin->op) {
@@ -319,7 +328,10 @@ bool TypeChecker::isLiteralArithmetic(const Expr* expr) const {
     case BinaryOp::Mod:
     case BinaryOp::Shl:
     case BinaryOp::Shr:
-    case BinaryOp::LShr: return operand(bin->lhs) && operand(bin->rhs);
+    case BinaryOp::LShr:
+    case BinaryOp::BitAnd:
+    case BinaryOp::BitOr:
+    case BinaryOp::BitXor: return operand(bin->lhs) && operand(bin->rhs);
     default: return false;
     }
 }
@@ -404,6 +416,10 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
         }
         if (un->op == UnaryOp::Neg && v->kind == K::Int) {
             v->i = -v->i;
+            return v;
+        }
+        if (un->op == UnaryOp::Invert && v->kind == K::Int) {
+            v->i = ~v->i; // as in Python: `~x` is `-x - 1` (an unsigned type keeps its low bits)
             return v;
         }
         if (un->op == UnaryOp::Neg && v->kind == K::Float) {
@@ -519,6 +535,9 @@ std::optional<ConstValue> TypeChecker::evalConst(Expr* expr, bool report) {
                 if (b->i < 0 || b->i >= 64) return fail("shift amount must be between 0 and 63");
                 out.i = static_cast<__int128>(static_cast<uint64_t>(a->i) >> b->i);
                 break;
+            case BinaryOp::BitAnd: out.i = a->i & b->i; break;
+            case BinaryOp::BitOr: out.i = a->i | b->i; break;
+            case BinaryOp::BitXor: out.i = a->i ^ b->i; break;
             default: return std::nullopt;
             }
             return out;
@@ -658,10 +677,12 @@ const Type* TypeChecker::checkExpr(Expr* expr, const Type* expected, const std::
             checkExpr(bin->rhs, target, context);
         }
         expr->type = target;
+        // Shifts and bit operations work on the bits of the type (`~0` is all ones in a `uint`).
         std::function<bool(const Expr*)> shifts = [&](const Expr* e) {
-            if (auto* un = dyn_cast<UnaryExpr>(e)) return shifts(un->operand);
+            if (auto* un = dyn_cast<UnaryExpr>(e)) return un->op == UnaryOp::Invert || shifts(un->operand);
             auto* b = dyn_cast<BinaryExpr>(e);
             return b && (b->op == BinaryOp::Shl || b->op == BinaryOp::Shr || b->op == BinaryOp::LShr ||
+                         b->op == BinaryOp::BitAnd || b->op == BinaryOp::BitOr || b->op == BinaryOp::BitXor ||
                          shifts(b->lhs) || shifts(b->rhs));
         };
         // Known now, so it must fit now (shifts drop bits instead, as at run time).
@@ -1099,6 +1120,12 @@ const Type* TypeChecker::synthUnary(UnaryExpr* un) {
     }
     const Type* t = synth(un->operand);
     if (t->isError()) return t;
+    if (un->op == UnaryOp::Invert) {
+        if (t->isInteger()) return t;
+        auto d = diags_.error(un->span, "`~` needs an integer, but this is " + quoted(t));
+        if (t->is(TypeKind::Bool)) d.help("for `bool`, use `not`");
+        return types_.errorType();
+    }
     if (t->is(TypeKind::Float) || (t->isInteger() && t->isSigned)) return t;
     if (t->isInteger()) {
         diags_.error(un->span, "can't negate an unsigned number (" + quoted(t) + ")");
@@ -1248,6 +1275,18 @@ const Type* TypeChecker::synthBinary(BinaryExpr* bin) {
         if (lt->isInteger() && rt->isInteger()) return lt;
         diags_.error(bin->span,
                      "`" + sym + "` needs integers, but this is " + quoted(lt) + " " + sym + " " + quoted(rt));
+        return types_.errorType();
+    }
+    if (bin->op == BinaryOp::BitAnd || bin->op == BinaryOp::BitOr || bin->op == BinaryOp::BitXor) {
+        if (lt == rt && lt->isInteger()) return lt;
+        auto d = diags_.error(bin->span, "`" + sym + "` needs two integers of the same type, but this is " +
+                                             quoted(lt) + " " + sym + " " + quoted(rt));
+        if (lt->is(TypeKind::Bool) && rt->is(TypeKind::Bool))
+            d.help(bin->op == BinaryOp::BitXor
+                       ? "for `bool`, `a != b` is exclusive or"
+                       : std::string("for `bool`, use `") + (bin->op == BinaryOp::BitAnd ? "and" : "or") + "`");
+        else if (lt->isInteger() && rt->isInteger())
+            d.help("convert one side, like `" + lt->str() + "(...)`");
         return types_.errorType();
     }
     if (lt->is(TypeKind::Class) || lt->is(TypeKind::TypeParam)) {
@@ -1403,7 +1442,85 @@ const Type* TypeChecker::synthCompareChain(CompareChainExpr* chain) {
 // Calls
 // ============================================================================
 
+bool TypeChecker::placeArgs(CallExpr* call, const Signature& sig, const std::string& calleeName) {
+    auto firstNamed =
+        std::find_if(call->args.begin(), call->args.end(), [](const CallArg& a) { return !a.name.empty(); });
+    if (firstNamed == call->args.end()) return true;
+    placed_.insert(call);
+    // The first time, note where each argument was written (a copy of a checked call keeps it).
+    if (std::none_of(call->args.begin(), call->args.end(), [](const CallArg& a) { return a.written >= 0; }))
+        for (size_t k = 0; k < call->args.size(); ++k) call->args[k].written = static_cast<int>(k);
+    size_t positional = static_cast<size_t>(firstNamed - call->args.begin());
+    std::vector<std::optional<CallArg>> slots(std::max(sig.params.size(), positional));
+    bool ok = true;
+    auto fail = [&] {
+        ok = false;
+        for (CallArg& a : call->args) synthOnce(a.value);
+    };
+    for (size_t k = 0; k < positional; ++k) slots[k] = call->args[k];
+    for (size_t k = positional; k < call->args.size(); ++k) {
+        CallArg& arg = call->args[k];
+        auto it = std::find(sig.names.begin(), sig.names.end(), arg.name);
+        if (it == sig.names.end()) {
+            auto d = diags_.error(arg.nameSpan, calleeName + " has no parameter " + quoted(arg.name));
+            std::string best;
+            size_t limit = arg.name.size() / 3, bestDistance = limit + 1;
+            for (const std::string& p : sig.names)
+                if (size_t dist = llvm::StringRef(arg.name).edit_distance_insensitive(p, true, limit);
+                    limit > 0 && dist < bestDistance) {
+                    best = p;
+                    bestDistance = dist;
+                }
+            if (!best.empty()) d.help("did you mean " + quoted(best) + "?");
+            if (sig.decl) d.note(sig.decl->nameSpan, quoted(sig.decl->name) + " is declared here");
+            fail();
+            continue;
+        }
+        size_t at = static_cast<size_t>(it - sig.names.begin());
+        if (slots[at]) {
+            bool byPosition = slots[at]->name.empty();
+            diags_.error(arg.nameSpan, quoted(arg.name) + " is given twice")
+                .note(byPosition ? slots[at]->value->span : slots[at]->nameSpan,
+                      byPosition ? "it's argument " + std::to_string(at + 1) + ", given here" : "given here first");
+            fail();
+            continue;
+        }
+        slots[at] = arg;
+    }
+    if (!ok) return false;
+    // Gaps before the last argument given take their defaults; a missing one at the end is
+    // left to checkArgs, as for positional calls.
+    size_t last = slots.size();
+    while (last > 0 && !slots[last - 1]) --last;
+    std::vector<CallArg> args;
+    for (size_t k = 0; k < last; ++k) {
+        if (slots[k]) {
+            args.push_back(*slots[k]);
+            continue;
+        }
+        if (k < sig.defaults.size() && sig.defaults[k] && ast_ && symbolTable_) {
+            Cloner cloner(*ast_, *symbolTable_, {});
+            args.push_back(CallArg{cloner.cloneExpr(sig.defaults[k])});
+            continue;
+        }
+        auto d = diags_.error(call->span, calleeName + " needs " + quoted(sig.names[k]));
+        if (sig.decl) d.note(sig.decl->nameSpan, quoted(sig.decl->name) + " is declared here");
+        fail();
+        return false;
+    }
+    call->args = std::move(args);
+    // Evaluated as written, as in Python; the defaults filled in come after.
+    call->evalOrder.resize(call->args.size());
+    for (size_t k = 0; k < call->evalOrder.size(); ++k) call->evalOrder[k] = k;
+    std::stable_sort(call->evalOrder.begin(), call->evalOrder.end(), [&](size_t a, size_t b) {
+        auto rank = [&](size_t k) { return static_cast<size_t>(call->args[k].written); }; // -1: last
+        return rank(a) < rank(b);
+    });
+    return true;
+}
+
 const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const std::string& calleeName) {
+    if (!placeArgs(call, sig, calleeName)) return sig.ret ? sig.ret : types_.errorType();
     // Arguments left out get their parameters' defaults: a copy of the default expression,
     // checked and compiled as if the caller had written it.
     if (ast_ && symbolTable_ && call->args.size() >= sig.minArgs && call->args.size() < sig.params.size()) {
@@ -1417,13 +1534,18 @@ const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const s
         }
     }
     size_t n = call->args.size();
-    size_t written = n; // before defaults were added
-    if (ast_ && symbolTable_)
-        while (written > 0 && written - 1 < sig.defaults.size() && sig.defaults[written - 1] &&
-               call->args[written - 1].value->span.begin == sig.defaults[written - 1]->span.begin &&
-               call->args[written - 1].value->span.file == sig.defaults[written - 1]->span.file)
-            --written;
-    if (n < sig.minArgs || n > sig.params.size()) {
+    auto isDefault = [&](size_t k) { // a copy of the parameter's default, not written at the call
+        return ast_ && symbolTable_ && k < sig.defaults.size() && sig.defaults[k] &&
+               call->args[k].value->span.begin == sig.defaults[k]->span.begin &&
+               call->args[k].value->span.file == sig.defaults[k]->span.file;
+    };
+    if (n < sig.minArgs && n < sig.names.size()) { // name what's missing
+        std::string missing = quoted(sig.names[n]);
+        for (size_t k = n + 1; k < sig.minArgs && k < sig.names.size(); ++k)
+            missing += (k + 1 == sig.minArgs ? " and " : ", ") + quoted(sig.names[k]);
+        auto d = diags_.error(call->span, calleeName + " needs " + missing);
+        if (sig.decl) d.note(sig.decl->nameSpan, quoted(sig.decl->name) + " is declared here");
+    } else if (n < sig.minArgs || n > sig.params.size()) {
         std::string expected = sig.minArgs == sig.params.size()
                                    ? std::to_string(sig.params.size())
                                    : std::to_string(sig.minArgs) + " to " + std::to_string(sig.params.size());
@@ -1438,7 +1560,7 @@ const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const s
             synthOnce(arg.value);
             continue;
         }
-        if (k >= written && badDefaults_.count(sig.defaults[k])) { // reported at the declaration
+        if (isDefault(k) && badDefaults_.count(sig.defaults[k])) { // reported at the declaration
             synthOnce(arg.value);
             continue;
         }
@@ -1504,6 +1626,19 @@ const Type* TypeChecker::checkArgs(CallExpr* call, const Signature& sig, const s
 }
 
 const Type* TypeChecker::synthCall(CallExpr* call) {
+    const Type* t = synthCallOf(call);
+    // Only a call with a signature takes keyword arguments (not `print`, `len` or conversions).
+    if (!placed_.count(call))
+        for (CallArg& a : call->args)
+            if (!a.name.empty()) {
+                diags_.error(a.nameSpan, "this call doesn't take keyword arguments (`" + a.name + "=`)")
+                    .help("pass it by position");
+                break;
+            }
+    return t;
+}
+
+const Type* TypeChecker::synthCallOf(CallExpr* call) {
     Expr* callee = call->callee;
     if (auto* name = dyn_cast<NameExpr>(callee)) {
         Symbol* sym = name->symbol;
@@ -1681,6 +1816,13 @@ const Type* TypeChecker::synthConstruct(CallExpr* call, Symbol* type) {
 }
 
 const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
+    if (callee->member == "__del__") {
+        synth(callee->base);
+        for (CallArg& a : call->args) synth(a.value);
+        diags_.error(callee->span, "`__del__` runs by itself when the object is freed, so it can't be called")
+            .note("a base class's `__del__` runs after the class's own without being called");
+        return types_.voidType();
+    }
     // `Type.static_method(...)`
     if (Symbol* m = callee->staticMember) {
         if (m->kind != SymbolKind::Method) {
@@ -2193,19 +2335,12 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
         arity(0, 0);
         return types_.intType();
     }
-    if (n == "free") {
-        requireUnsafe(call->span, "`free`");
-        if (!arity(1, 1)) return types_.voidType();
-        const Type* t = synth(value(0));
-        if (!t->isError() && !t->is(TypeKind::Ptr))
-            diags_.error(value(0)->span, "`free` needs a `ptr`, but this is " + quoted(t));
-        return types_.voidType();
-    }
     if (n == "alloc") {
         for (CallArg& a : args) synth(a.value);
         diags_.error(call->span, "`alloc` needs the element type: `alloc[int](n)`");
         return types_.errorType();
     }
+    if (builtin->module == "atomic") return checkAtomic(call, n);
     if (n == "perftime") {
         if (arity(1, 1) && !checkExpr(value(0), types_.stringType(), "the label")->isError()) {
             // One row in the table per label, so it must be known when compiling.
@@ -2226,11 +2361,79 @@ const Type* TypeChecker::synthBuiltinCall(CallExpr* call, Symbol* builtin) {
 }
 
 // ============================================================================
+// Atomics (the std's `atomic` module)
+// ============================================================================
+
+const Type* TypeChecker::checkAtomic(CallExpr* call, const std::string& op) {
+    std::string fname = "`atomic." + op + "`";
+    requireUnsafe(call->span, fname);
+    // The operands after the place: `store`/`swap`/`add`/`sub` take a value, `cas` the
+    // expected and new ones; then the order, which may be left out.
+    size_t values = op == "load" ? 0 : op == "cas" ? 2 : 1;
+    auto& args = call->args;
+    if (args.size() < 1 + values || args.size() > 2 + values) {
+        for (CallArg& a : args) synth(a.value);
+        std::string need = std::to_string(1 + values) + " or " + std::to_string(2 + values);
+        diags_.error(call->span, fname + " takes " + need + " arguments, but " + std::to_string(args.size()) +
+                                     (args.size() == 1 ? " was" : " were") + " given");
+        return types_.errorType();
+    }
+    Expr* place = args[0].value;
+    const Type* t = synth(place);
+    if (t->isError()) {
+        for (size_t i = 1; i < args.size(); ++i) synth(args[i].value);
+        return types_.errorType();
+    }
+    // A field of an object (or a static field), or what a pointer points at: memory that
+    // stays where it is. A local variable can't be seen by another thread.
+    auto* member = dyn_cast<MemberExpr>(place);
+    auto* index = dyn_cast<IndexExpr>(place);
+    bool where = (member && member->staticMember && member->staticMember->kind == SymbolKind::Field) ||
+                 (member && !member->staticMember && member->base->type && member->base->type->isClass()) ||
+                 (index && index->base->type && index->base->type->is(TypeKind::Ptr));
+    if (!where)
+        diags_.error(place->span, fname + " works on a field of an object or what a pointer points at")
+            .help("other threads can only see memory that stays where it is: a field, or `p[i]` of a `ptr`");
+    bool arithmetic = op == "add" || op == "sub";
+    if (!(t->isInteger() || (!arithmetic && (t->is(TypeKind::Bool) || t->is(TypeKind::Ptr)))))
+        diags_.error(place->span, fname + " works on " +
+                                      std::string(arithmetic ? "integers" : "integers, `bool` and `ptr`") +
+                                      ", but this is " + quoted(t));
+    if (op != "load") requireModifiable(place, "changed", place->span);
+    for (size_t i = 1; i <= values; ++i)
+        checkExpr(args[i].value, t, values == 2 ? (i == 1 ? "the expected value" : "the new value") : "the value");
+    // The order: a constant, and one that means something for this operation.
+    int order = 4; // SEQ_CST
+    if (args.size() == 2 + values) {
+        Expr* e = args.back().value;
+        checkExpr(e, types_.intType(), "the memory order");
+        std::optional<ConstValue> v = evalConst(e, false);
+        if (!v || v->kind != ConstValue::Kind::Int || v->i < 0 || v->i > 4) {
+            diags_.error(e->span, "the memory order must be one of `atomic`'s constants")
+                .help("`RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL` or `SEQ_CST`");
+        } else {
+            order = static_cast<int>(v->i);
+            static const char* names[] = {"RELAXED", "ACQUIRE", "RELEASE", "ACQ_REL", "SEQ_CST"};
+            if (op == "load" && (order == 2 || order == 3))
+                diags_.error(e->span, std::string("a load can't be `") + names[order] + "`")
+                    .help("a load is `RELAXED`, `ACQUIRE` or `SEQ_CST`: it reads, so it has nothing to release");
+            else if (op == "store" && (order == 1 || order == 3))
+                diags_.error(e->span, std::string("a store can't be `") + names[order] + "`")
+                    .help("a store is `RELAXED`, `RELEASE` or `SEQ_CST`: it writes, so it has nothing to acquire");
+        }
+    }
+    atomicOrders_[call] = order;
+    if (op == "store") return types_.voidType();
+    if (op == "cas") return types_.boolType();
+    return t; // the value it read (`add`/`sub`/`swap`: the one before)
+}
+
+// ============================================================================
 // Unsafe code (§18)
 // ============================================================================
 
 void TypeChecker::requireUnsafe(SourceSpan at, const std::string& what) {
-    if (unsafe_ > 0) return;
+    if (unsafe_ > 0 || sources_.isLibrary(at.file)) return; // the standard library may use it anywhere
     diags_.error(at, what + " is only allowed in `unsafe` code")
         .help("put it in an `unsafe:` block, or mark the function `unsafe fn`");
 }

@@ -20,6 +20,8 @@ fn main() -> void raises ValueError:
     print("[" + "  pad \n".strip() + "]", "[" + "  pad ".lstrip() + "]", "[" + "  pad ".rstrip() + "]")
     print("MiXed 1".upper(), "MiXed 1".lower(), " \t".isspace(), "".isspace(), "123".isdigit(), "12a".isdigit())
     print("abC".isalpha(), "ab1".isalnum(), "ab_".isalnum(), ord("A"), ord("é"), chr(97), chr(233), "héllo".upper())
+    print("  two  words\there ".split(), "a b".split(sep=" "), "xxhixx".strip("x"), "[ok]".lstrip("[["), "[ok]".rstrip("]"))
+    print("abcabc".find("b", 2), "abcabc".find("b", start=-2), "abc".find("b", 9), "abc".find("a", -9))
     print(PARTS, UP, find(1), "abc".find("c"), "naïve café".find("café"), "naïve café".split(" "))
     total = 0
     for line in "3 4\n5 6\n".lines():
@@ -34,5 +36,7 @@ fn main() -> void raises ValueError:
 # CHECK-NEXT: [pad] [pad ] [  pad]
 # CHECK-NEXT: MIXED 1 mixed 1 true false true false
 # CHECK-NEXT: true true false 65 233 a é HéLLO
+# CHECK-NEXT: ['two', 'words', 'here'] ['a', 'b'] hi ok] [ok
+# CHECK-NEXT: 4 4 -1 0
 # CHECK-NEXT: ['a', 'b', 'c'] ABC 2 2 6 ['naïve', 'café']
 # CHECK-NEXT: 18 b 😀 128512

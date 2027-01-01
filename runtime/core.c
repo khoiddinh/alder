@@ -96,7 +96,8 @@ void alder_retain_slow(AlderObject* obj) {
 
 void alder_release_slow(AlderObject* obj) {
     if (obj->flags & ALDER_OBJ_IMMORTAL) return;
-    if (__atomic_fetch_sub(&obj->rc, 1, __ATOMIC_ACQ_REL) == 1) alder_free(obj); // SHARED
+    // SHARED: freed once no other thread can be reading it (rt_retire).
+    if (__atomic_fetch_sub(&obj->rc, 1, __ATOMIC_ACQ_REL) == 1) rt_retire(obj);
 }
 
 #define retain rt_retain
@@ -144,6 +145,13 @@ void rt_free_contents(AlderObject* obj) {
         for (int64_t i = 0; i < list->len; ++i)
             for (int64_t k = 0; k < refs; ++k) release(*rt_ref_at(elem, element_at(list, i), k));
         if (!(obj->flags & ALDER_OBJ_ARENA_DATA)) free(list->data);
+        if (obj->flags & ALDER_OBJ_SHARED) // old buffers kept for lock-free readers
+            for (void** node = (void**)obj->gc_prev; node;) {
+                void** next = node[0];
+                free(node[1]);
+                free(node);
+                node = next;
+            }
     }
 }
 
@@ -596,6 +604,18 @@ void alder_list_grow(AlderList* list, int64_t min_cap) {
         memcpy(fresh, old, (size_t)list->len * size);
         if (!old_in_arena) free(old);
         list->data = fresh;
+    } else if ((list->header.flags & ALDER_OBJ_SHARED) && list->data) {
+        // Lock-free readers may still be reading the old buffer (they'll see the version change
+        // and read again): it's kept, in a chain on the list (`gc_prev`, which a shared object
+        // doesn't use), until the list goes.
+        void* fresh = checked_malloc((size_t)cap * size);
+        memcpy(fresh, list->data, (size_t)list->len * size);
+        void** node = checked_malloc(2 * sizeof(void*));
+        node[0] = list->header.gc_prev;
+        node[1] = list->data;
+        list->header.gc_prev = (AlderObject*)node;
+        list->data = fresh;
+        __atomic_thread_fence(__ATOMIC_RELEASE); // the new buffer before the length that needs it
     } else {
         list->data = checked_realloc(list->data, (size_t)cap * size);
     }

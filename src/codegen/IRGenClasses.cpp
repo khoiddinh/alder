@@ -119,7 +119,7 @@ void IRGen::emitClassInfo(ClassLayout& layout) {
                       llvm::ConstantPointerNull::get(ptr), builder_.getInt32(0), builder_.getInt32(0)});
     llvm::Constant* info =
         llvm::ConstantStruct::get(classInfoTy_, {base, builder_.getInt64(static_cast<int64_t>(offsets.size())),
-                                                 offsetArray, hook("__copy__"), hook("__str__")});
+                                                 offsetArray, hook("__copy__"), hook("__str__"), dropFunction(cls)});
     std::vector<llvm::Constant*> slots;
     for (FuncDecl* fn : layout.vtable) slots.push_back(functions_.at(fn));
     auto* vtableType = llvm::ArrayType::get(ptr, slots.size());
@@ -128,6 +128,23 @@ void IRGen::emitClassInfo(ClassLayout& layout) {
         new llvm::GlobalVariable(*module_, type, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
                                  llvm::ConstantStruct::get(type, {info, llvm::ConstantArray::get(vtableType, slots)}),
                                  "alder.class_info." + cls->name);
+}
+
+llvm::Constant* IRGen::dropFunction(const Symbol* cls) {
+    // The class's own `__del__`, then its bases' (as in C++, a base's runs last and needs no call).
+    std::vector<llvm::Function*> dels;
+    for (const Symbol* c = cls; c; c = c->base) {
+        auto it = c->members.find("__del__");
+        if (it == c->members.end() || it->second->kind != SymbolKind::Method) continue;
+        if (auto* fn = dyn_cast_or_null<FuncDecl>(it->second->decl)) dels.push_back(functions_.at(fn));
+    }
+    if (dels.empty()) return llvm::ConstantPointerNull::get(builder_.getPtrTy());
+    hasDrops_ = true;
+    auto* type = llvm::FunctionType::get(builder_.getVoidTy(), {builder_.getPtrTy()}, false);
+    return helperFunction("alder." + cls->name + ".drop", type, [&](llvm::Function* f) {
+        for (llvm::Function* del : dels) builder_.CreateCall(del, {f->getArg(0)});
+        builder_.CreateRetVoid();
+    });
 }
 
 void IRGen::declareConstructor(ClassDecl* cls) {
@@ -240,6 +257,24 @@ llvm::Value* IRGen::memberAddress(MemberExpr* member) {
 
 llvm::Value* IRGen::emitMember(MemberExpr* member) {
     if (!member->staticMember && member->base->type->is(TypeKind::Thread)) return emitThreadDone(member); // `t.done`
+    if (member->staticMember) {
+        if (llvm::Value* v = readGlobalLockFree(member->staticMember, member->type, false)) return v;
+    } else if (lockFreeReads() && member->base->type->isClass() && readsLockFree(member->type)) {
+        // A number, bool, pointer or reference in an object: read without a lock (a reference counted).
+        const ClassLayout& layout = layoutOf(member->base->type->decl);
+        unsigned index = layout.fieldIndex.at(member->base->type->decl->findMember(member->member));
+        llvm::Value* obj = emitExpr(member->base);
+        const Type* type = member->type;
+        bool counted = isCounted(type);
+        return lockFreeRead(
+            obj,
+            [&] {
+                return builder_.CreateLoad(lower(type), builder_.CreateStructGEP(layout.type, obj, index),
+                                           member->member);
+            },
+            counted ? std::function<void(llvm::Value*)>([&](llvm::Value* v) { emitRetain(v, type); }) : nullptr,
+            counted ? std::function<void(llvm::Value*)>([&](llvm::Value* v) { emitRelease(v, type); }) : nullptr);
+    }
     // Owned, like a list element: the object could lose the field's value during the statement.
     llvm::Value* value = builder_.CreateLoad(lower(member->type), memberAddress(member), member->member);
     if (isCounted(member->type)) emitRetain(value, member->type);

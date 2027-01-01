@@ -1,0 +1,70 @@
+# A single-producer, single-consumer queue written with `atomic` and raw memory, as the std's
+# lock-free structures would be: no statement in `push` or `pop` takes a lock (writing through
+# a pointer writes no object; pointer and number fields are read without one). A string
+# stored through a pointer is shared, since any thread may read it from there (its count is
+# then atomic). Run under ThreadSanitizer too.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+import atomic
+
+class Spsc:
+    buf: ptr[string]
+    mask: int # the size is a power of two: `i & mask` is `i % size`
+    head: int = 0 # next to read: only the consumer changes it
+    tail: int = 0 # next to write: only the producer changes it
+
+    unsafe fn __init__(self, size_log2: int):
+        self.mask = (1 << size_log2) - 1
+        self.buf = alloc[string](self.mask + 1)
+
+    unsafe fn push(self, x: string) -> bool:
+        t = atomic.load(self.tail, atomic.RELAXED)
+        if t - atomic.load(self.head, atomic.ACQUIRE) > self.mask:
+            return false # full
+        self.buf[t & self.mask] = x
+        atomic.store(self.tail, t + 1, atomic.RELEASE)
+        return true
+
+    unsafe fn pop(self) -> string?:
+        h = atomic.load(self.head, atomic.RELAXED)
+        if h == atomic.load(self.tail, atomic.ACQUIRE):
+            return none # empty
+        x = self.buf[h & self.mask]
+        self.buf[h & self.mask] = ""
+        atomic.store(self.head, h + 1, atomic.RELEASE)
+        return x
+
+    unsafe fn dispose(self):
+        for i in range(self.mask + 1):
+            self.buf[i] = ""
+        del self.buf
+
+unsafe fn produce(q: Spsc, n: int):
+    for i in range(n):
+        s = str(i)
+        while not q.push(s):
+            pass
+
+unsafe fn consume(q: Spsc, n: int) -> int:
+    total = 0
+    got = 0
+    while got < n:
+        match q.pop():
+            case none:
+                pass
+            case s:
+                total += len(s)
+                got += 1
+    return total
+
+unsafe fn main() -> void:
+    q = Spsc(6)
+    with threads:
+        spawn produce(q, 100000)
+        c = spawn consume(q, 100000)
+        print(c.join())
+    q.dispose()
+
+# CHECK: 488890
+# CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

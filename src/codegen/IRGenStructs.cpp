@@ -124,11 +124,14 @@ llvm::Value* IRGen::emitStructConstruct(CallExpr* call, Symbol* sym) {
     if (layout.init) return emitCallWith(call, checker_.signature(layout.init), layout.ctor, nullptr, "new");
     // Without `__init__`: the fields in order, then the defaults of any not given.
     llvm::Value* value = llvm::PoisonValue::get(layout.type);
+    std::vector<llvm::Value*> given(call->args.size()); // in the order written
+    for (size_t i : call->argOrder())
+        if (i < layout.fields.size()) given[i] = emitOwned(call->args[i].value, layout.fields[i]->type);
     for (size_t i = 0; i < layout.fields.size(); ++i) {
         const Symbol* field = layout.fields[i];
         llvm::Value* v;
         if (i < call->args.size()) {
-            v = emitOwned(call->args[i].value, field->type);
+            v = given[i];
         } else if (auto* decl = dyn_cast_or_null<FieldDecl>(field->decl); decl && decl->init) {
             v = emitOwned(decl->init, field->type);
         } else {
@@ -335,7 +338,7 @@ llvm::Constant* IRGen::structElementInfo(const Type* type) {
     llvm::Constant* info = llvm::ConstantStruct::get(
         classInfoTy_, {base, builder_.getInt64(static_cast<int64_t>(offsets.size())),
                        refOffsetArray(offsets, "alder.refs." + type->str()), llvm::ConstantPointerNull::get(ptr),
-                       llvm::ConstantPointerNull::get(ptr)});
+                       llvm::ConstantPointerNull::get(ptr), llvm::ConstantPointerNull::get(ptr)});
     auto* g = new llvm::GlobalVariable(*module_, classInfoTy_, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
                                        info, "alder.type." + type->str());
     return typeInfos_[type] = g;
@@ -524,10 +527,10 @@ llvm::Constant* IRGen::boxInfo(const Symbol* sym) {
                       builder_.getInt32(mayFormCycle({nullptr, sym}) ? kTypeGc : 0),
                       builder_.getInt64(static_cast<int64_t>(sizeOf(box))), llvm::ConstantPointerNull::get(ptr),
                       builder_.getInt32(0), builder_.getInt32(0)});
-    llvm::Constant* info =
-        llvm::ConstantStruct::get(classInfoTy_, {base, builder_.getInt64(static_cast<int64_t>(offsets.size())),
-                                                 refOffsetArray(offsets, "alder.refs.box." + sym->name),
-                                                 llvm::ConstantPointerNull::get(ptr), str});
+    llvm::Constant* info = llvm::ConstantStruct::get(
+        classInfoTy_, {base, builder_.getInt64(static_cast<int64_t>(offsets.size())),
+                       refOffsetArray(offsets, "alder.refs.box." + sym->name), llvm::ConstantPointerNull::get(ptr), str,
+                       llvm::ConstantPointerNull::get(ptr)});
     layout.boxInfo = new llvm::GlobalVariable(*module_, classInfoTy_, /*isConstant=*/true,
                                               llvm::GlobalValue::PrivateLinkage, info, "alder.box_info." + sym->name);
     return layout.boxInfo;

@@ -1,0 +1,36 @@
+# Each `atomic` operation is one LLVM atomic instruction with the order asked for (`SEQ_CST`
+# when left out), on the field itself: no lock is taken around it. A `bool` is a byte.
+#
+# Instrumentation changes the IR text this checks:
+# UNSUPPORTED: asan, tsan
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s
+
+import atomic
+
+class C:
+    n: int = 0
+    flag: bool = false
+
+unsafe fn ops(c: C) -> int:
+    a = atomic.load(c.n, atomic.ACQUIRE)
+    atomic.store(c.n, 1, atomic.RELEASE)
+    b = atomic.add(c.n, 2)
+    d = atomic.sub(c.n, 3, atomic.RELAXED)
+    e = atomic.swap(c.n, 4, atomic.ACQ_REL)
+    if atomic.cas(c.flag, false, true, atomic.ACQUIRE):
+        return a + b + d + e
+    return 0
+
+fn main() -> void:
+    pass
+
+# CHECK-LABEL: define {{.*}}@alder.ops(
+# CHECK-NOT: alder_lock
+# CHECK: load atomic i64, ptr %{{.*}} acquire, align 8
+# CHECK: store atomic i64 1, ptr %{{.*}} release, align 8
+# CHECK: atomicrmw add ptr %{{.*}}, i64 2 seq_cst, align 8
+# CHECK: atomicrmw sub ptr %{{.*}}, i64 3 monotonic, align 8
+# CHECK: atomicrmw xchg ptr %{{.*}}, i64 4 acq_rel, align 8
+# CHECK: cmpxchg ptr %{{.*}}, i8 0, i8 1 acquire acquire, align 1
+# CHECK-NOT: alder_lock
+# CHECK: ret

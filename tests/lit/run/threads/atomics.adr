@@ -1,0 +1,59 @@
+# `atomic` operations on fields, static fields and pointer targets: 8 threads count with
+# `add` (no update lost, no lock taken), take turns through a spin lock made of `cas` and a
+# `RELEASE` store, and `swap`/`cas`/`sub` give the value before (or whether they swapped).
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+import atomic
+
+class Counter:
+    n: int = 0
+    busy: bool = false
+    plain: int = 0
+    total: int{32} = 0
+
+class Holder:
+    at: ptr[int]
+
+    unsafe fn __init__(self, at: ptr[int]):
+        self.at = at
+
+class Stats:
+    static hits: int = 0
+
+unsafe fn count(c: Counter, rounds: int):
+    for _ in range(rounds):
+        atomic.add(c.n, 1)
+        atomic.add(Stats.hits, 2, atomic.RELAXED)
+        atomic.add(c.total, 1)
+        # a spin lock made of `cas`: only one thread at a time changes `plain`
+        while not atomic.cas(c.busy, false, true, atomic.ACQUIRE):
+            pass
+        c.plain = c.plain + 1
+        atomic.store(c.busy, false, atomic.RELEASE)
+
+unsafe fn main() -> void:
+    c = Counter()
+    with threads:
+        for _ in range(8):
+            spawn count(c, 20000)
+    print(atomic.load(c.n), atomic.load(Stats.hits, atomic.ACQUIRE), c.plain, c.total)
+    p = alloc[int](2)
+    p[0] = 5
+    p[1] = 7
+    print(atomic.swap(p[1], 9), p[1])
+    print(atomic.cas(p[0], 4, 1), atomic.cas(p[0], 5, 6), p[0])
+    print(atomic.sub(p[0], 2), p[0])
+    h = Holder(p)
+    print(atomic.load(h.at)[1])
+    old = atomic.swap(h.at, p + 1)
+    print(old[0], atomic.load(h.at)[0])
+    del p
+
+# CHECK: 160000 320000 160000 160000
+# CHECK-NEXT: 7 9
+# CHECK-NEXT: false true 6
+# CHECK-NEXT: 6 4
+# CHECK-NEXT: 9
+# CHECK-NEXT: 4 9
+# CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

@@ -27,7 +27,7 @@ fn main() -> void:
     d = Dog()
     show(d, d, d)
 
-# CHECK:      @alder.class_info.Animal = private constant { %alder.class_info, [2 x ptr] } { %alder.class_info { %alder.typeinfo { ptr @{{.*}}, i32 6, i32 0, i64 40, ptr null, i32 0, i32 0 }, i64 0, ptr null, ptr null, ptr null }, [2 x ptr] [ptr @alder.Animal.name, ptr @alder.Animal.legs] }
+# CHECK:      @alder.class_info.Animal = private constant { %alder.class_info, [2 x ptr] } { %alder.class_info { %alder.typeinfo { ptr @{{.*}}, i32 6, i32 0, i64 40, ptr null, i32 0, i32 0 }, i64 0, ptr null, ptr null, ptr null, ptr null }, [2 x ptr] [ptr @alder.Animal.name, ptr @alder.Animal.legs] }
 # CHECK:      @alder.class_info.Dog = {{.*}} [2 x ptr] [ptr @alder.Dog.name, ptr @alder.Animal.legs] }
 # CHECK:      @alder.itable.Dog.Named = private constant [1 x ptr] [ptr @alder.Dog.name]
 

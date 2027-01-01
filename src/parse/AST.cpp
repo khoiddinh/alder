@@ -54,6 +54,7 @@ const char* nodeKindName(NodeKind kind) {
     case NodeKind::RegionStmt: return "RegionStmt";
     case NodeKind::UnsafeStmt: return "UnsafeStmt";
     case NodeKind::DeferStmt: return "DeferStmt";
+    case NodeKind::DelStmt: return "DelStmt";
     case NodeKind::FuncDecl: return "FuncDecl";
     case NodeKind::ImportDecl: return "ImportDecl";
     case NodeKind::ClassDecl: return "ClassDecl";
@@ -68,6 +69,7 @@ const char* unaryOpSpelling(UnaryOp op) {
     switch (op) {
     case UnaryOp::Neg: return "neg";
     case UnaryOp::Not: return "not";
+    case UnaryOp::Invert: return "~";
     }
     return "?";
 }
@@ -92,6 +94,9 @@ const char* binaryOpSpelling(BinaryOp op) {
     case BinaryOp::Shl: return "<<";
     case BinaryOp::Shr: return ">>";
     case BinaryOp::LShr: return ">>>";
+    case BinaryOp::BitAnd: return "&";
+    case BinaryOp::BitOr: return "|";
+    case BinaryOp::BitXor: return "^";
     }
     return "?";
 }

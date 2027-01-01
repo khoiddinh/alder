@@ -1,0 +1,65 @@
+# Lock-free structures for passing values between threads (see "Threads" in Alder.md).
+#
+# `SpscQueue[T]` is a queue for exactly one thread putting values in and one taking them out,
+# with no locks: each side changes only its own counter (with `atomic`), and the values live
+# in a ring of raw memory, which is written without locking anything. It's the fastest way to
+# stream values from one thread to another; with more than one thread on either side, use a
+# `channel[T]`, which locks.
+#
+#     q = SpscQueue[string](1024)
+#     # producer thread:              # consumer thread:
+#     while not q.push(s):            match q.pop():
+#         pass  # full: try again         case none: ...  # empty
+#                                         case s: ...
+#
+# The queue owns its ring: `__del__` frees it, with whatever values are still in it.
+
+import atomic
+
+class SpscQueue[T]:
+    _ring: ptr[T?]  # none in every slot not holding a value
+    _mask: int      # the size is a power of two, so `i & _mask` is `i % size`
+    _head: int = 0  # the next slot to take from: only the consumer changes it
+    _tail: int = 0  # the next slot to put in: only the producer changes it
+
+    # A queue holding up to `capacity` values (rounded up to a power of two).
+    fn __init__(self, capacity: int):
+        if capacity < 1:
+            panic("an SpscQueue needs a capacity of at least 1")
+        size = 1
+        while size < capacity:
+            size = size << 1
+        self._mask = size - 1
+        self._ring = alloc[T?](size)
+
+    # Puts `value` at the back; false (and nothing changes) if the queue is full. Only one
+    # thread may push.
+    fn push(self, value: T) -> bool:
+        t = atomic.load(self._tail, atomic.RELAXED)
+        if t - atomic.load(self._head, atomic.ACQUIRE) > self._mask:
+            return false
+        self._ring[t & self._mask] = value
+        atomic.store(self._tail, t + 1, atomic.RELEASE) # the value is there before the consumer sees it
+        return true
+
+    # Takes the value at the front; none if the queue is empty. Only one thread may pop.
+    fn pop(self) -> T?:
+        h = atomic.load(self._head, atomic.RELAXED)
+        if h == atomic.load(self._tail, atomic.ACQUIRE):
+            return none
+        value = self._ring[h & self._mask]
+        self._ring[h & self._mask] = none
+        atomic.store(self._head, h + 1, atomic.RELEASE) # the slot is free before the producer reuses it
+        return value
+
+    # How many values are in the queue (only a snapshot while the other side is running).
+    fn __len__(self) -> int:
+        return atomic.load(self._tail, atomic.ACQUIRE) - atomic.load(self._head, atomic.ACQUIRE)
+
+    fn __copy__(self) -> SpscQueue[T]:
+        panic("an SpscQueue can't be copied: it's for exactly one producer and one consumer")
+
+    fn __del__(self):
+        for i in range(self._mask + 1):
+            self._ring[i] = none
+        del self._ring

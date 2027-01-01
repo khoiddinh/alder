@@ -17,19 +17,27 @@ std::optional<BinaryOp> compoundAssignOp(TokenKind kind) {
     case TokenKind::ShiftLeftAssign: return BinaryOp::Shl;
     case TokenKind::ShiftRightAssign: return BinaryOp::Shr;
     case TokenKind::LogicalShiftRightAssign: return BinaryOp::LShr;
+    case TokenKind::AmpersandAssign: return BinaryOp::BitAnd;
+    case TokenKind::PipeAssign: return BinaryOp::BitOr;
+    case TokenKind::CaretAssign: return BinaryOp::BitXor;
     default: return std::nullopt;
     }
 }
 
-// Binding strength of infix operators (higher binds tighter). All six comparisons share
-// one level so they can chain: `a < b <= c` means `a < b and b <= c`.
+// Binding strength of infix operators (higher binds tighter), as in Python. All six
+// comparisons share one level so they can chain: `a < b <= c` means `a < b and b <= c`.
+// The bitwise operators bind tighter than comparisons, so `x & mask == 0` is
+// `(x & mask) == 0`.
 constexpr int kPrecOr = 1;
 constexpr int kPrecAnd = 2;
 constexpr int kPrecComparison = 3;
-constexpr int kPrecShift = 4;
-constexpr int kPrecAdditive = 5;
-constexpr int kPrecMultiplicative = 6;
-constexpr int kPrecUnary = 7; // operand of prefix `not` and `-`: `not a == b` is `(not a) == b`
+constexpr int kPrecBitOr = 4;
+constexpr int kPrecBitXor = 5;
+constexpr int kPrecBitAnd = 6;
+constexpr int kPrecShift = 7;
+constexpr int kPrecAdditive = 8;
+constexpr int kPrecMultiplicative = 9;
+constexpr int kPrecUnary = 10; // operand of prefix `not`, `-` and `~`: `not a == b` is `(not a) == b`
 
 struct InfixInfo {
     BinaryOp op;
@@ -46,6 +54,9 @@ std::optional<InfixInfo> infixInfo(TokenKind kind) {
     case TokenKind::LessEqual: return InfixInfo{BinaryOp::Le, kPrecComparison};
     case TokenKind::Greater: return InfixInfo{BinaryOp::Gt, kPrecComparison};
     case TokenKind::GreaterEqual: return InfixInfo{BinaryOp::Ge, kPrecComparison};
+    case TokenKind::Pipe: return InfixInfo{BinaryOp::BitOr, kPrecBitOr};
+    case TokenKind::Caret: return InfixInfo{BinaryOp::BitXor, kPrecBitXor};
+    case TokenKind::Ampersand: return InfixInfo{BinaryOp::BitAnd, kPrecBitAnd};
     case TokenKind::ShiftLeft: return InfixInfo{BinaryOp::Shl, kPrecShift};
     case TokenKind::ShiftRight: return InfixInfo{BinaryOp::Shr, kPrecShift};
     case TokenKind::LogicalShiftRight: return InfixInfo{BinaryOp::LShr, kPrecShift};
@@ -638,6 +649,12 @@ Stmt* Parser::parseSimpleStatement() {
         Stmt* body = parseSimpleStatement();
         return ctx_.make<DeferStmt>(spanFrom(start), body);
     }
+    case TokenKind::KwDel: {
+        advance();
+        std::vector<Expr*> targets{parseExpr()};
+        while (accept(TokenKind::Comma)) targets.push_back(parseExpr());
+        return ctx_.make<DelStmt>(spanFrom(start), std::move(targets));
+    }
     case TokenKind::KwFinal: advance(); return parseVarDecl(Storage::Final);
     case TokenKind::KwConst: advance(); return parseVarDecl(Storage::Const);
     case TokenKind::Identifier:
@@ -901,6 +918,7 @@ Stmt* Parser::parseLock() {
     SourceSpan start = advance().span;
     auto* stmt = ctx_.make<WithStmt>(start);
     stmt->isLock = true;
+    stmt->lockFinal = accept(TokenKind::KwFinal); // `lock final a:`: for reading
     do {
         WithItem item;
         item.value = parseExpr();
@@ -1070,6 +1088,11 @@ Expr* Parser::parsePrefix() {
         Expr* operand = parseExpr(kPrecUnary);
         return ctx_.make<UnaryExpr>(spanFrom(start), UnaryOp::Neg, operand);
     }
+    case TokenKind::Tilde: {
+        advance();
+        Expr* operand = parseExpr(kPrecUnary);
+        return ctx_.make<UnaryExpr>(spanFrom(start), UnaryOp::Invert, operand);
+    }
     case TokenKind::KwTry: {
         advance();
         bool optional = accept(TokenKind::Question);
@@ -1192,6 +1215,15 @@ Expr* Parser::parsePostfix(Expr* base) {
             auto* call = ctx_.make<CallExpr>(start, base);
             while (!check(TokenKind::RParen)) {
                 CallArg arg;
+                if (check(TokenKind::Identifier) && peekAhead(1).is(TokenKind::Assign)) { // greeting="hi"
+                    arg.name = std::string(cur().text);
+                    arg.nameSpan = cur().span;
+                    advance();
+                    advance();
+                } else if (!call->args.empty() && !call->args.back().name.empty()) {
+                    fail("a positional argument can't come after a keyword argument (`" + call->args.back().name +
+                         "=`)");
+                }
                 arg.isRef = accept(TokenKind::KwRef);
                 arg.value = parseExpr();
                 call->args.push_back(arg);
@@ -1246,10 +1278,21 @@ Expr* Parser::parseBracketSuffix(Expr* base, bool isBrace) {
         return ctx_.make<SizedExpr>(spanFrom(start), base, first);
     }
     auto* index = ctx_.make<IndexExpr>(start, base);
-    index->indices.push_back(first);
+    // A type argument may be optional: `alloc[T?](n)`, `list[int?]()`.
+    auto optional = [&](Expr* e) -> Expr* {
+        while (check(TokenKind::Question)) {
+            SourceSpan at = e->span;
+            advance();
+            auto* opt = ctx_.make<SizedExpr>(spanFrom(at), e, nullptr);
+            opt->modifier = "?";
+            e = opt;
+        }
+        return e;
+    };
+    index->indices.push_back(optional(first));
     while (accept(TokenKind::Comma)) {
         if (check(close)) break;
-        index->indices.push_back(parseExpr());
+        index->indices.push_back(optional(parseExpr()));
     }
     expect(close, closeWhat);
     index->span = spanFrom(start);

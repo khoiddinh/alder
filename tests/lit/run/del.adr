@@ -1,0 +1,85 @@
+# `__del__` runs when an object is freed, before its fields are released: when its count
+# reaches zero (the class's own, then its base's), when a region ends, when the cycle
+# collector frees a cycle (every `__del__` in it first, with the cycle still whole), and at
+# exit for what's still alive (cycles waiting for the collector included).
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+from gc import gc_collect
+
+class Res:
+    name: string
+
+    fn __init__(self, name: string):
+        self.name = name
+
+    fn __del__(self):
+        print("del", self.name)
+
+class Sub(Res):
+    extra: int = 0
+
+    fn __del__(self):
+        print("sub del", self.name, self.extra)
+
+class Node:
+    tag: string
+    next: Node? = none
+
+    fn __init__(self, tag: string):
+        self.tag = tag
+
+    fn __del__(self):
+        match self.next:
+            case none:
+                print("node del", self.tag)
+            case n:
+                print("node del", self.tag, "->", n.tag)
+
+g = Res("global")
+
+fn scope():
+    r = Res("local")
+    print("in scope")
+
+fn main() -> void:
+    scope()
+    print("after scope")
+    s = Sub("sub")
+    s.extra = 5
+    s = Sub("second")
+    xs = [Res("a"), Res("b")]
+    xs.pop()
+    print("popped")
+    a = Node("x")
+    b = Node("y")
+    a.next = b
+    b.next = a
+    a = Node("z")
+    b = Node("w")
+    print("collected", gc_collect())
+    region:
+        t = Res("in region")
+        print("region body")
+    print("end of main")
+
+# CHECK: in scope
+# CHECK-NEXT: del local
+# CHECK-NEXT: after scope
+# CHECK-NEXT: sub del sub 5
+# CHECK-NEXT: del sub
+# CHECK-NEXT: del b
+# CHECK-NEXT: popped
+# CHECK-NEXT: node del x -> y
+# CHECK-NEXT: node del y -> x
+# CHECK-NEXT: collected 2
+# CHECK-NEXT: region body
+# CHECK-NEXT: del in region
+# CHECK-NEXT: end of main
+# CHECK-NEXT: node del w
+# CHECK-NEXT: node del z
+# CHECK-NEXT: del a
+# CHECK-NEXT: sub del second 0
+# CHECK-NEXT: del second
+# CHECK-NEXT: del global
+# CHECK-NEXT: rc-stats: 11 allocated, 11 freed, 0 live

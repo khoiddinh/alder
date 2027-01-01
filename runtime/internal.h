@@ -170,7 +170,12 @@ struct AlderChannel {
 void rt_thread_free_contents(AlderThread* t);
 /// In the runtime's functions on lists and maps: lock `obj` if it's shared (for writing if
 /// the function changes it, else as the statement does).
-void rt_lock_if_shared(AlderObject* obj, int writes);
+void rt_lock_shared(AlderObject* obj, int writes);
+/// A shared object whose count reached zero: freed once no other thread can still be reading it.
+void rt_retire(AlderObject* obj);
+static inline void rt_lock_if_shared(AlderObject* obj, int writes) {
+    if (obj && (obj->flags & (ALDER_OBJ_SHARED | ALDER_OBJ_FROZEN)) == ALDER_OBJ_SHARED) rt_lock_shared(obj, writes);
+}
 void rt_channel_free_contents(AlderChannel* ch);
 /// Allocations and frees counted by threads that have ended.
 void rt_thread_totals(int64_t* allocs, int64_t* frees);
@@ -192,6 +197,8 @@ void rt_map_freeze(AlderMap* m);
 // ---- class instances (object.c) ----
 
 void rt_object_free_fields(AlderObject* obj);
+/// Runs the object's `__del__` chain, once (before it's freed, or before a cycle is broken).
+void rt_object_drop(AlderObject* obj);
 AlderObject* rt_object_deep_copy(AlderObject* obj, CopyMemo* memo);
 int rt_object_deeply_unique(const AlderObject* obj);
 void rt_object_freeze(AlderObject* obj);

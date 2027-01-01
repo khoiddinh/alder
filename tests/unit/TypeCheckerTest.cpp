@@ -533,7 +533,7 @@ TEST(TypeCheckerTest, ConstructorsAndMembers) {
         "fn main() -> void:\n    a = Animal(\"rex\")\n    s = a.speak()\n    v = Vec(1.0)\n    w = Vec(1.0, 2.0)\n"
         "    print(s, v.x + w.y)\n    Animal(3)\n    Vec()\n    print(a.nme)\n    a.speak(1)\n");
     EXPECT_ERROR(c, "argument 1 (`name`) should be `string`, but it's `int`");
-    EXPECT_ERROR(c, "`Vec` takes 1 to 2 arguments, but 0 were given");
+    EXPECT_ERROR(c, "`Vec` needs `x`");
     EXPECT_ERROR(c, "`Animal` has no member `nme`");
     EXPECT_TRUE(contains(c->helps(), "did you mean `name`?"));
     EXPECT_ERROR(c, "`speak` takes 0 arguments, but 1 was given");

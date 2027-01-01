@@ -254,6 +254,7 @@ void IRGen::emitMapLoop(ForStmt* stmt, Expr* source, bool items) {
     llvm::BasicBlock* end = newBlock("for.end");
     builder_.CreateBr(cond);
     enter(cond);
+    quiescent(); // each step
     // Panics if the map changed since the last step.
     llvm::Value* more = builder_.CreateCall(
         runtime(Runtime::MapNext), {map, iter, keyOut, valueOut ? valueOut : llvm::ConstantPointerNull::get(ptr), loc},

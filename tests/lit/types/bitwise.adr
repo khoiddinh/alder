@@ -1,0 +1,28 @@
+# The bitwise operators take two integers of the same type (`~` one integer); on `bool` the
+# help points at `and`, `or`, `!=` and `not`.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+fn main() -> void:
+    a: int{32} = 1
+    b = 2
+    print(a & b)
+    print(true | false)
+    print(true ^ false)
+    print(1.5 & 1)
+    print(~true)
+    print(~1.5)
+    s = "x"
+    s &= "y"
+
+# CHECK: bitwise.adr:9:11: error: `&` needs two integers of the same type, but this is `int{32}` & `int`
+# CHECK: help: convert one side, like `int{32}(...)`
+# CHECK: bitwise.adr:10:11: error: `|` needs two integers of the same type, but this is `bool` | `bool`
+# CHECK: help: for `bool`, use `or`
+# CHECK: bitwise.adr:11:11: error: `^` needs two integers of the same type, but this is `bool` ^ `bool`
+# CHECK: help: for `bool`, `a != b` is exclusive or
+# CHECK: bitwise.adr:12:11: error: `&` needs two integers of the same type, but this is `float` & `float`
+# CHECK: bitwise.adr:13:11: error: `~` needs an integer, but this is `bool`
+# CHECK: help: for `bool`, use `not`
+# CHECK: bitwise.adr:14:11: error: `~` needs an integer, but this is `float`
+# CHECK: bitwise.adr:16:5: error:

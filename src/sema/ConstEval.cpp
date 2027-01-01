@@ -806,6 +806,7 @@ CtValue ConstEvaluator::eval(Expr* expr) {
         auto* un = cast<UnaryExpr>(expr);
         CtValue v = eval(un->operand);
         if (un->op == UnaryOp::Not) return boolValue(!truthy(v));
+        if (un->op == UnaryOp::Invert) return intValue(~v.i, type, un->span); // the type's bits
         if (v.k == CtValue::K::Float) return floatValue(-v.f, type);
         if (v.k == CtValue::K::Int) return checkedInt(-v.i, type, un->span);
         return callDunder(v, un->operand->type, "__neg__", {}, un->span);
@@ -942,6 +943,9 @@ CtValue ConstEvaluator::evalBinary(BinaryOp op, const CtValue& a, const CtValue&
             return intValue(static_cast<__int128>((static_cast<unsigned __int128>(x) & mask) >> static_cast<int>(y)),
                             type, at);
         }
+        case BinaryOp::BitAnd: return intValue(x & y, type, at);
+        case BinaryOp::BitOr: return intValue(x | y, type, at);
+        case BinaryOp::BitXor: return intValue(x ^ y, type, at);
         default: fail(at, "this operator can't be computed at compile time");
         }
         return checkedInt(r, type, at);
@@ -950,8 +954,8 @@ CtValue ConstEvaluator::evalBinary(BinaryOp op, const CtValue& a, const CtValue&
 }
 
 std::vector<CtValue> ConstEvaluator::evalArgs(CallExpr* call) {
-    std::vector<CtValue> out;
-    for (CallArg& a : call->args) out.push_back(eval(a.value));
+    std::vector<CtValue> out(call->args.size());
+    for (size_t k : call->argOrder()) out[k] = eval(call->args[k].value); // in the order written
     return out;
 }
 
@@ -1481,6 +1485,9 @@ void walk(Node* node, const std::function<void(Expr*)>& onExpr, const std::funct
         case NodeKind::RegionStmt: block(cast<RegionStmt>(s)->body); break;
         case NodeKind::UnsafeStmt: block(cast<UnsafeStmt>(s)->body); break;
         case NodeKind::DeferStmt: visitStmt(cast<DeferStmt>(s)->body); break;
+        case NodeKind::DelStmt:
+            for (Expr* t : cast<DelStmt>(s)->targets) visitExpr(t);
+            break;
         default: break;
         }
     };
@@ -1521,7 +1528,7 @@ std::optional<TypeChecker::Impurity> TypeChecker::impurityIn(Node* node, const s
                             direct(call->span, "calls " + quoted(n), ", which does I/O");
                         else if (n == "gc_collect")
                             direct(call->span, "calls `gc_collect`", ", which runs the cycle collector");
-                        else if (n == "alloc" || n == "free")
+                        else if (n == "alloc")
                             direct(call->span, "calls " + quoted(n), ", which manages memory by hand");
                         else if (n == "perftime")
                             direct(call->span, "calls `perftime`", ", which reads the clock");
@@ -1559,6 +1566,7 @@ std::optional<TypeChecker::Impurity> TypeChecker::impurityIn(Node* node, const s
         [&](Stmt* s) {
             if (found) return;
             if (isa<UnsafeStmt>(s)) direct(s->span, "has an `unsafe` block", "");
+            if (isa<DelStmt>(s)) direct(s->span, "uses `del`", ", which manages memory by hand");
             if (auto* with = dyn_cast<WithStmt>(s))
                 for (WithItem& item : with->items)
                     if (auto* name = dyn_cast<NameExpr>(item.value); name && name->name == "threads")

@@ -1,0 +1,47 @@
+# What the `atomic` operations take: only in `unsafe` code; a field or a pointer target (not a
+# local variable or a list element); integers, `bool` or `ptr` (`add`/`sub`: integers); an
+# order that's one of the module's constants and makes sense for the operation; a place that
+# can be changed (except for `load`).
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+import atomic
+
+class C:
+    n: int = 0
+    f: float = 0.0
+
+
+fn not_unsafe(c: C):
+    atomic.add(c.n, 1)
+
+unsafe fn errors(c: C, xs: list[int], final r: C):
+    x = 0
+    atomic.add(x, 1)
+    atomic.add(xs[0], 1)
+    atomic.add(c.f, 1.0)
+    atomic.load(c.n, atomic.RELEASE)
+    atomic.store(c.n, 1, atomic.ACQUIRE)
+    atomic.load(c.n, 7)
+    atomic.load(c.n, x)
+    atomic.cas(c.n, 1)
+    atomic.store(r.n, 1)
+    print(atomic.load(r.n))
+    atomic.add(c.n, "one")
+    print(atomic.cas(c.n, 0, 1, atomic.ACQ_REL), atomic.swap(c.n, 2, atomic.RELAXED))
+
+fn main() -> void:
+    pass
+
+# CHECK: atomics.adr:16:5: error: `atomic.add` is only allowed in `unsafe` code
+# CHECK: atomics.adr:20:16: error: `atomic.add` works on a field of an object or what a pointer points at
+# CHECK: atomics.adr:21:16: error: `atomic.add` works on a field of an object or what a pointer points at
+# CHECK: atomics.adr:22:16: error: `atomic.add` works on integers, but this is `float`
+# CHECK: atomics.adr:23:22: error: a load can't be `RELEASE`
+# CHECK: atomics.adr:24:26: error: a store can't be `ACQUIRE`
+# CHECK: atomics.adr:25:22: error: the memory order must be one of `atomic`'s constants
+# CHECK: atomics.adr:26:22: error: the memory order must be one of `atomic`'s constants
+# CHECK: atomics.adr:27:5: error: `atomic.cas` takes 3 or 4 arguments, but 2 were given
+# CHECK: atomics.adr:28:18: error: `r.n` is part of `r`, which is a `final` parameter, so it can't be changed
+# CHECK: atomics.adr:30:21: error: the value should be `int`, but it's `string`
+# CHECK: 11 errors generated.

@@ -64,9 +64,12 @@ fn _matches_at(self: string, sub: string, i: int) -> bool:
         j += 1
     return true
 
-# The index of the first `sub` in the string, or -1 if there's none. (`sub in s` says whether.)
-fn find(self: string, sub: string) -> int:
-    i = 0
+# The index of the first `sub` at or after `start`, or -1 if there's none. (`sub in s` says
+# whether.) A negative `start` counts from the end, as in Python.
+fn find(self: string, sub: string, start: int = 0) -> int:
+    i = start
+    if i < 0:
+        i = max(len(self) + i, 0)
     while i + len(sub) <= len(self):
         if self._matches_at(sub, i):
             return i
@@ -115,22 +118,27 @@ fn replace(self: string, old: string, new: string) -> string:
     out += self[start:]
     return out
 
-# The pieces between each `sep`: `"a,b,,c".split(",")` is `["a", "b", "", "c"]`.
-fn split(self: string, sep: string) -> list[string]:
-    if len(sep) == 0:
-        panic("`split` needs a non-empty separator")
-    parts: list[string] = []
-    start = 0
-    i = 0
-    while i + len(sep) <= len(self):
-        if self._matches_at(sep, i):
-            parts.append(self[start:i])
-            i += len(sep)
-            start = i
-        else:
-            i += 1
-    parts.append(self[start:])
-    return parts
+# The pieces between each `sep`: `"a,b,,c".split(",")` is `["a", "b", "", "c"]`. With no
+# separator, the words: the pieces between runs of whitespace, with none empty, as in Python.
+fn split(self: string, sep: string? = none) -> list[string]:
+    match sep:
+        case none:
+            return self.words()
+        case s:
+            if len(s) == 0:
+                panic("`split` needs a non-empty separator")
+            parts: list[string] = []
+            start = 0
+            i = 0
+            while i + len(s) <= len(self):
+                if self._matches_at(s, i):
+                    parts.append(self[start:i])
+                    i += len(s)
+                    start = i
+                else:
+                    i += 1
+            parts.append(self[start:])
+            return parts
 
 # The words: the pieces between runs of whitespace, with none empty.
 fn words(self: string) -> list[string]:
@@ -170,21 +178,30 @@ fn join(self: string, parts: list[string]) -> string:
         out += parts[i]
     return out
 
-# The string without whitespace at either end.
-fn strip(self: string) -> string:
-    return self.lstrip().rstrip()
+# The string without whitespace at either end, or with `chars` given, without any of those
+# characters: `"xxhixx".strip("x")` is `"hi"`.
+fn strip(self: string, chars: string? = none) -> string:
+    return self.lstrip(chars).rstrip(chars)
 
-# The string without whitespace at the start.
-fn lstrip(self: string) -> string:
+# Whether `c` is one to strip: whitespace, or one of `chars`.
+fn _strips(c: string, chars: string?) -> bool:
+    match chars:
+        case none:
+            return c.isspace()
+        case cs:
+            return c in cs
+
+# The string without whitespace (or any of `chars`) at the start.
+fn lstrip(self: string, chars: string? = none) -> string:
     i = 0
-    while i < len(self) and self[i].isspace():
+    while i < len(self) and _strips(self[i], chars):
         i += 1
     return self[i:]
 
-# The string without whitespace at the end.
-fn rstrip(self: string) -> string:
+# The string without whitespace (or any of `chars`) at the end.
+fn rstrip(self: string, chars: string? = none) -> string:
     n = len(self)
-    while n > 0 and self[n - 1].isspace():
+    while n > 0 and _strips(self[n - 1], chars):
         n -= 1
     return self[:n]
 

@@ -16,7 +16,7 @@ unsafe fn read(p: ptr[int], i: int) -> int:
 fn main() -> void:
     unsafe:
         p = alloc[int](4)
-        defer free(p)
+        defer del p
         print(read(p, 3))
         print(read(p, 4))
 # PAST:      0
@@ -31,7 +31,7 @@ fn main() -> void:
     unsafe:
         p = alloc[int](4)
         q = same(p)
-        free(p)
+        del p
         print(q[0])
 # FREED: panic: use of memory after it's freed
 # FREED-NEXT:   at main ({{.*}}freed.adr:9)
@@ -43,20 +43,20 @@ unsafe fn same(p: ptr[int]) -> ptr[int]:
 fn main() -> void:
     unsafe:
         p = alloc[int](4)
-        free(same(p))
-        free(p)
+        del same(p)
+        del p
 # TWICE: panic: memory freed twice
 # TWICE-NEXT:   at main ({{.*}}twice.adr:8)
 
 #--- middle.adr
 unsafe fn release(p: ptr[int]) -> void:
-    free(p)
+    del p
 
 fn main() -> void:
     unsafe:
         p = alloc[int](4)
         release(p + 1)
-        free(p)
+        del p
 # MIDDLE: panic: free of a pointer into the middle of an allocation (8 bytes from its start)
 
 #--- negative.adr

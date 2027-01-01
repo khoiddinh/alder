@@ -213,6 +213,9 @@ void TypeChecker::raiseStmt(Stmt* stmt) {
     case NodeKind::RegionStmt: return raiseBlock(cast<RegionStmt>(stmt)->body);
     case NodeKind::UnsafeStmt: return raiseBlock(cast<UnsafeStmt>(stmt)->body);
     case NodeKind::DeferStmt: return raiseStmt(cast<DeferStmt>(stmt)->body);
+    case NodeKind::DelStmt:
+        for (Expr* t : cast<DelStmt>(stmt)->targets) raiseExpr(t);
+        return;
     default: return;
     }
 }

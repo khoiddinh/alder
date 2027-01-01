@@ -28,10 +28,10 @@ unsafe fn sum_squares(n: int) -> int:
 
 unsafe fn copy_demo() -> void:
     src = c_string([104, 101, 108, 108, 111, 44, 32, 119, 111, 114, 108, 100])
-    defer free(src)
+    defer del src
     n = strlen(src)
     dst = alloc[uint{8}](int(n) + 1)
-    defer free(dst)
+    defer del dst
     memcpy(dst, src, n + 1)
     dst[0] = 74
     print(n, strlen(dst), dst[0], dst[4])
@@ -40,7 +40,7 @@ unsafe fn copy_demo() -> void:
 
 unsafe fn env() -> void:
     name = c_string([90, 90, 81, 95, 85, 78, 83, 69, 84])
-    defer free(name)
+    defer del name
     match getenv(name):
         case none:
             print("unset")
@@ -57,12 +57,24 @@ fn order() -> void:
         print("body", i)
     print("leaving")
 
+# A pointer to pointers: `alloc[ptr[int]](n)`.
+unsafe fn table() -> int:
+    row = alloc[int](3)
+    row[2] = 42
+    rows = alloc[ptr[int]](1)
+    rows[0] = row
+    v = rows[0][2]
+    del rows
+    del row
+    return v
+
 fn main() -> void:
     unsafe:
         print(sum_squares(10))
         copy_demo()
         env()
         print(abs(-5))
+        print(table())
     order()
 
 # CHECK:      285
@@ -70,6 +82,7 @@ fn main() -> void:
 # CHECK-NEXT: 12 0 100 true true
 # CHECK-NEXT: unset
 # CHECK-NEXT: 5
+# CHECK-NEXT: 42
 # CHECK-NEXT: body 0
 # CHECK-NEXT: end of iteration 0
 # CHECK-NEXT: end of iteration 1

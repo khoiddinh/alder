@@ -51,6 +51,7 @@ llvm::Value* IRGen::emitRaw(Expr* expr) {
     case NodeKind::Name: {
         Symbol* sym = cast<NameExpr>(expr)->symbol;
         if (sym->storage == Storage::Const) return emitConstant(*checker_.constValue(sym), expr->type);
+        if (llvm::Value* v = readGlobalLockFree(sym, expr->type, true)) return v;
         return builder_.CreateLoad(lower(expr->type), slotFor(sym), sym->name);
     }
     case NodeKind::Unary: return emitUnary(cast<UnaryExpr>(expr));
@@ -127,6 +128,7 @@ llvm::Constant* IRGen::emitConstant(const ConstValue& value, const Type* type) {
 llvm::Value* IRGen::emitUnary(UnaryExpr* un) {
     llvm::Value* operand = emitExpr(un->operand);
     if (un->op == UnaryOp::Not) return builder_.CreateNot(operand, "not");
+    if (un->op == UnaryOp::Invert) return builder_.CreateNot(operand, "invert");
     if (hasDunders(un->operand->type)) return emitDunderCall(operand, un->operand->type, "__neg__", {});
     if (un->type->is(TypeKind::Float)) return builder_.CreateFNeg(operand, "neg");
     return emitIntOp(BinaryOp::Sub, llvm::ConstantInt::get(operand->getType(), 0), operand, un->type, un->span);
@@ -194,6 +196,9 @@ llvm::Value* IRGen::emitArithmetic(BinaryOp op, llvm::Value* lhs, llvm::Value* r
     if (hasDunders(type)) return emitDunderCall(lhs, type, binaryOpDunder(op), {rhs}); // `v += w`
     if (type->is(TypeKind::Ptr)) return emitPtrArithmetic(op, lhs, rhs, type, rhsType);
     if (op == BinaryOp::Shl || op == BinaryOp::Shr || op == BinaryOp::LShr) return emitShift(op, lhs, rhs, type, at);
+    if (op == BinaryOp::BitAnd) return builder_.CreateAnd(lhs, rhs, "and");
+    if (op == BinaryOp::BitOr) return builder_.CreateOr(lhs, rhs, "or");
+    if (op == BinaryOp::BitXor) return builder_.CreateXor(lhs, rhs, "xor");
     if (type->is(TypeKind::Float)) {
         switch (op) {
         case BinaryOp::Add: return builder_.CreateFAdd(lhs, rhs, "add");
@@ -505,16 +510,17 @@ llvm::Value* IRGen::emitCallWith(CallExpr* call, const Signature& sig, llvm::Fun
     std::vector<WriteBack> writeBacks;
     std::vector<llvm::Value*> handedOver; // `copy` arguments, which the callee will own
 
-    std::vector<llvm::Value*> args;
-    if (self) args.push_back(self);
-    for (size_t k = 0; k < call->args.size(); ++k) {
+    // Evaluated in the order written (keyword arguments may have been moved), each into its
+    // parameter's place.
+    std::vector<llvm::Value*> given(call->args.size());
+    for (size_t k : call->argOrder()) {
         Expr* arg = call->args[k].value;
         const Type* paramType = sig.params[k];
         switch (sig.modes[k]) {
         case ParamMode::Ref:
             if (isa<IndexExpr>(arg) || (isa<MemberExpr>(arg) && !cast<MemberExpr>(arg)->staticMember)) {
                 if (inVariable(arg)) { // a field of a struct variable: its own storage
-                    args.push_back(placeAddress(arg));
+                    given[k] = placeAddress(arg);
                     break;
                 }
                 // Each part is worked out once; the address again after the call.
@@ -524,31 +530,34 @@ llvm::Value* IRGen::emitCallWith(CallExpr* call, const Signature& sig, llvm::Fun
                 if (isCounted(paramType)) emitRetain(value, paramType); // the temporary's count
                 builder_.CreateStore(value, temp);
                 writeBacks.push_back({temp, [this, arg, memo] { return placeAddress(arg, memo.get()); }, paramType});
-                args.push_back(temp);
+                given[k] = temp;
             } else if (auto* member = dyn_cast<MemberExpr>(arg)) {
-                args.push_back(slotFor(member->staticMember)); // a static field is a global
+                given[k] = slotFor(member->staticMember); // a static field is a global
             } else {
-                args.push_back(slotFor(cast<NameExpr>(arg)->symbol)); // the variable's own storage
+                given[k] = slotFor(cast<NameExpr>(arg)->symbol); // the variable's own storage
             }
             break;
         case ParamMode::Copy:
             // The callee gets a deep copy it owns, or the object itself if nothing else can see it.
             // Until the call takes it, it's a temporary: a later argument may raise.
             if (isCounted(paramType)) {
-                args.push_back(emitCopyOf(arg, paramType));
-                addTemp(args.back(), paramType);
-                handedOver.push_back(args.back());
+                given[k] = emitCopyOf(arg, paramType);
+                addTemp(given[k], paramType);
+                handedOver.push_back(given[k]);
             } else {
-                args.push_back(emitExpr(arg));
+                given[k] = emitExpr(arg);
             }
             break;
         case ParamMode::Default:
         case ParamMode::Final:
-            args.push_back(emitExprAs(arg, paramType));
-            if (byPointer(paramType, sig.modes[k])) args.back() = spill(args.back(), "arg"); // the caller's copy
+            given[k] = emitExprAs(arg, paramType);
+            if (byPointer(paramType, sig.modes[k])) given[k] = spill(given[k], "arg"); // the caller's copy
             break;
         }
     }
+    std::vector<llvm::Value*> args;
+    if (self) args.push_back(self);
+    args.insert(args.end(), given.begin(), given.end());
     releaseLock(); // the callee takes the lock again if it needs it
     llvm::CallInst* result = builder_.CreateCall(callee, args);
     if (threaded_ && fn_->writes) setLockWrite(true); // the callee's statements cleared it
@@ -565,11 +574,8 @@ llvm::Value* IRGen::emitBuiltinCall(CallExpr* call, const std::string& name) {
     auto arg = [&](size_t i) { return emitExpr(call->args[i].value); };
     const Type* type = call->type;
 
+    if (std::optional<int> order = checker_.atomicOrder(call)) return emitAtomic(call, name, *order);
     if (name == "print") return emitPrint(call);
-    if (name == "free") {
-        emitRawFree(arg(0), call->span);
-        return nullptr;
-    }
     if (name == "panic") {
         Expr* message = call->args[0].value;
         if (auto* text = dyn_cast<StringLiteralExpr>(message)) {

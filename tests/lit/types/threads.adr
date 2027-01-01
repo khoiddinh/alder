@@ -35,6 +35,9 @@ fn main() -> void:
     ok: thread[int raises Bad] = spawn risky()
     print(try? ok.join(), try? strict.join())
     narrow(strict)
+    box = [1]
+    lock final box:
+        box.append(2)
 
 fn narrow(t: thread[int raises ValueError]) -> void:
     print(try? t.join())
@@ -48,8 +51,10 @@ fn narrow(t: thread[int raises ValueError]) -> void:
 # CHECK: errors.adr:21:5: error: this thread can raise `Bad`, but nothing can join it to get that error
 # CHECK: errors.adr:22:5: error: a daemon thread can't run a function that raises errors
 # CHECK: errors.adr:23:13: error: the threads stored here can raise `Bad`, but they're used as `thread[int raises ValueError]`
+# CHECK: errors.adr:29:9: error: `box` is held for reading by `lock final`, so it can't be changed by `append`
+# CHECK: help: write `lock box:` instead to change it in the block
 # CHECK-NOT: error:
-# CHECK: 7 errors generated.
+# CHECK: 8 errors generated.
 
 #--- region.adr
 fn total(xs: list[int]) -> int:

@@ -1,0 +1,54 @@
+# Where `__del__` can be, what it takes, and that nothing calls it; a class that frees raw
+# memory in it needs a `__copy__`.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+struct P:
+    x: int
+
+    fn __del__(self):
+        pass
+
+class A:
+    fn __del__(self, x: int):
+        pass
+
+class B:
+    fn __del__(self) -> int:
+        return 1
+
+class C:
+    static fn __del__():
+        pass
+
+class D:
+    fn __del__(self) raises ValueError:
+        pass
+
+class Buf:
+    p: ptr[int]
+
+    unsafe fn __init__(self):
+        self.p = alloc[int](4)
+
+    unsafe fn __del__(self):
+        del self.p
+
+class E:
+    fn __del__(self):
+        pass
+
+fn main() -> void:
+    e = E()
+    e.__del__()
+
+# CHECK: del.adr:9:8: error: a struct can't have `__del__`
+# CHECK: del.adr:13:8: error: `__del__` takes only `self` and returns nothing
+# CHECK: help: write `fn __del__(self):`
+# CHECK: del.adr:17:8: error: `__del__` takes only `self` and returns nothing
+# CHECK: del.adr:21:15: error: `__del__` runs on an object, so it can't be static
+# CHECK: del.adr:25:29: error: `__del__` can't raise errors
+# CHECK: del.adr:34:15: error: `Buf` has a `ptr` field and a `__del__`, so it needs a `__copy__`
+# CHECK: note: a copy would hold the same pointer as the original, and both `__del__`s would run on it
+# CHECK: del.adr:43:5: error: `__del__` runs by itself when the object is freed, so it can't be called
+# CHECK: 7 errors generated.

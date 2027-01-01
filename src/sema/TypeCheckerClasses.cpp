@@ -54,7 +54,10 @@ bool hasError(const Signature& sig) {
 
 void TypeChecker::checkClassRules(ClassDecl* cls) {
     Symbol* sym = cls->symbol;
-    if (!sym || !cls->typeParams.empty()) return; // generic classes come with §14
+    if (!sym) return;
+    for (FuncDecl* m : cls->methods)
+        if (m->name == "__del__") checkDel(cls, m);
+    if (!cls->typeParams.empty()) return; // generic classes come with §14
     Symbol* base = sym->base;
     std::string kind = cls->isStruct ? "struct" : "class";
 
@@ -119,8 +122,10 @@ void TypeChecker::checkClassRules(ClassDecl* cls) {
                                         ", so it must have the same signature")
                 .note(baseFn->nameSpan, "the base method is `" + describe(baseFn, theirs) + "`")
                 .help("this one is `" + describe(m, mine) + "`; give it another name if it's a different method");
-        else
+        else {
+            checkSameParams(m, mine, baseFn, theirs, "the method it overrides in " + quoted(inherited->owner->name));
             checkRaisesSubset(m, mine, baseFn, theirs, "the method it overrides in " + quoted(inherited->owner->name));
+        }
     }
 
     // Interfaces: every method, with the interface's signature, here or in a base class.
@@ -150,8 +155,10 @@ void TypeChecker::checkClassRules(ClassDecl* cls) {
                 diags_.error(fn->nameSpan, quoted(req->name) + " doesn't match its signature in " + quoted(iface->name))
                     .note(req->nameSpan, "the interface wants `" + describe(req, wanted) + "`")
                     .help("this one is `" + describe(fn, have) + "`");
-            else
+            else {
+                checkSameParams(fn, have, req, wanted, quoted(iface->name) + "'s " + quoted(req->name));
                 checkRaisesSubset(fn, have, req, wanted, quoted(iface->name) + "'s " + quoted(req->name));
+            }
         }
     }
 
@@ -166,6 +173,78 @@ void TypeChecker::checkClassRules(ClassDecl* cls) {
 
     if (init && init->body && init->symbol) checkInitializer(cls, init);
     (void)kind;
+}
+
+void TypeChecker::checkSameParams(FuncDecl* fn, const Signature& sig, FuncDecl* other, const Signature& otherSig,
+                                  const std::string& where) {
+    auto defaultOf = [](const Signature& s, size_t k) { return k < s.defaults.size() ? s.defaults[k] : nullptr; };
+    for (size_t k = 0; k < sig.names.size() && k < otherSig.names.size(); ++k) {
+        SourceSpan at =
+            k < fn->params.size() ? fn->params[k + (fn->params.size() - sig.names.size())].span : fn->nameSpan;
+        if (sig.names[k] != otherSig.names[k]) {
+            diags_
+                .error(at, "this parameter is " + quoted(sig.names[k]) + ", but it's " + quoted(otherSig.names[k]) +
+                               " in " + where)
+                .note(other->nameSpan, "declared here")
+                .help("use the same name: a call can name it (`" + otherSig.names[k] + "=...`) through either");
+            continue;
+        }
+        Expr* mine = defaultOf(sig, k);
+        Expr* theirs = defaultOf(otherSig, k);
+        if (!mine && !theirs) continue;
+        bool same = false;
+        if (mine && theirs) {
+            std::optional<ConstValue> a = evalConst(mine, false), b = evalConst(theirs, false);
+            same = a && b ? a->str() == b->str() : sources_.text(mine->span) == sources_.text(theirs->span);
+        }
+        if (same) continue;
+        auto text = [&](Expr* e) { return "`" + std::string(sources_.text(e->span)) + "`"; };
+        std::string what =
+            !mine ? quoted(sig.names[k]) + " has no default here, but " + text(theirs) + " in " + where
+            : !theirs
+                ? quoted(sig.names[k]) + "'s default is " + text(mine) + " here, but it has none in " + where
+                : quoted(sig.names[k]) + "'s default is " + text(mine) + " here, but " + text(theirs) + " in " + where;
+        diags_.error(mine ? mine->span : at, what)
+            .note(other->nameSpan, "declared here")
+            .note("a call through either type would otherwise get a different value")
+            .help(theirs ? "write `" + sig.names[k] + ": ... = " + std::string(sources_.text(theirs->span)) + "`"
+                         : "remove the default, or add it to " + where + " too");
+    }
+}
+
+void TypeChecker::checkDel(ClassDecl* cls, FuncDecl* del) {
+    if (cls->isStruct) {
+        diags_.error(del->nameSpan, "a struct can't have `__del__`")
+            .note("a struct is a value, copied freely: there's no one moment it stops being used")
+            .help("make it a class to run code when it's freed");
+        return;
+    }
+    if (del->isStatic) {
+        diags_.error(del->nameSpan, "`__del__` runs on an object, so it can't be static");
+        return;
+    }
+    const Signature& sig = signature(del);
+    if (!sig.params.empty() || (sig.ret && !sig.ret->isError() && !sig.ret->is(TypeKind::Void)))
+        diags_.error(del->nameSpan, "`__del__` takes only `self` and returns nothing")
+            .help("write `fn __del__(self):`");
+    // A class that frees raw memory in `__del__` would free it twice if copied field by field.
+    Symbol* sym = cls->symbol;
+    Symbol* copyFn = sym->findMember("__copy__");
+    if (!copyFn || copyFn->kind != SymbolKind::Method)
+        for (const Symbol* c = sym; c; c = c->base)
+            for (auto& [name, member] : c->members)
+                if (member->kind == SymbolKind::Field && !member->isStatic && member->type &&
+                    (member->type->is(TypeKind::Ptr) ||
+                     (member->type->is(TypeKind::Optional) && member->type->elem->is(TypeKind::Ptr)))) {
+                    diags_
+                        .error(del->nameSpan, quoted(cls->name) + " has a `ptr` field and a `__del__`, so it needs a "
+                                                                  "`__copy__`")
+                        .note(member->span, "a copy would hold the same pointer as the original, and both "
+                                            "`__del__`s would run on it")
+                        .help("define `fn __copy__(final self) -> " + cls->name +
+                              ":` to give the copy memory of its own (or to panic if copying makes no sense)");
+                    return;
+                }
 }
 
 void TypeChecker::checkRaisesSubset(FuncDecl* fn, const Signature& sig, FuncDecl* base, const Signature& baseSig,

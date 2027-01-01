@@ -1,0 +1,38 @@
+# Bitwise operators on integers, with Python's precedence (tighter than comparisons, looser
+# than shifts and arithmetic): `&`, `|`, `^`, unary `~` and `&=`, `|=`, `^=`, on sized and
+# unsigned types too, and in constants (`~0` in a `uint{64}` is all ones).
+#
+# RUN: %alderc %s -o %t && %t | %FileCheck %s
+
+const MASK = 0xFF
+const ALL: uint{64} = ~0
+const HIGH: uint{8} = 0xF0 | 0x0F ^ 0xFF
+
+fn popcount(x: uint{64}) -> int:
+    n = 0
+    v = x
+    while v != 0:
+        v &= v - 1
+        n += 1
+    return n
+
+fn main() -> void:
+    x = 0b1100
+    y = 0b1010
+    print(x & y, x | y, x ^ y, ~x, ~0)
+    print(x & y == 8, 1 | 2 << 2, 6 & 3 + 1)
+    a: uint{8} = 200
+    print(a & 0x0F, a | 1, a ^ a, ~a)
+    m = 0x1234
+    m |= 0x8000
+    m ^= 0x0004
+    m &= MASK
+    print(m, ALL, HIGH, popcount(ALL), popcount(0b1011))
+    s: int{8} = -1
+    print(s & 0x7F, ~s)
+
+# CHECK: 8 14 6 -13 -1
+# CHECK-NEXT: true 9 4
+# CHECK-NEXT: 8 201 0 55
+# CHECK-NEXT: 48 18446744073709551615 240 64 3
+# CHECK-NEXT: 127 0

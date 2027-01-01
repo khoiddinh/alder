@@ -76,9 +76,9 @@ fn main() -> int raises Error
     assign tmp = (list 1 2 3)
   unsafe
     with buf = (call (index alloc int) 10)
-      defer expr (call free buf)
+      defer del buf
   with threads
-    assign t = (spawn (call work xs))
+    assign t = (spawn (call work xs scale=2 out=(ref n)))
     expr (spawn-daemon (call heartbeat))
   with a, b
     expr (call (. a append) (call (. b pop)))

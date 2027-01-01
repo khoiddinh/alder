@@ -173,6 +173,7 @@ const std::vector<std::pair<std::string, std::vector<const char*>>> Resolver::kH
     {"math", {"sqrt", "pow", "floor", "ceil"}},
     {"gc", {"gc_collect"}},
     {"perf", {"perftime"}},
+    {"atomic", {"load", "store", "swap", "cas", "add", "sub"}},
 };
 
 void Resolver::declarePrelude() {
@@ -186,13 +187,14 @@ void Resolver::declarePrelude() {
          {"int", "uint", "float", "bool", "string", "void", "list", "view", "map", "set", "ptr", "thread", "channel"})
         add(SymbolKind::BuiltinType, t);
     for (const char* f : {"print", "input", "len", "range", "str", "abs", "min", "max", "enumerate", "panic", "alloc",
-                          "free", "ord", "chr", "_list_set_len"})
+                          "ord", "chr", "_list_set_len"})
         add(SymbolKind::BuiltinFunction, f);
     // Built into the compiler, but found in a standard library module (`from math import sqrt`).
     for (auto& [module, names] : kHomedBuiltins)
         for (const char* f : names) {
             Symbol* sym = symbols_.make(SymbolKind::BuiltinFunction, f);
             sym->isBuiltin = true;
+            sym->module = module;
             homed_[module].push_back(sym);
         }
     add(SymbolKind::BuiltinValue, "threads");
@@ -690,6 +692,9 @@ void Resolver::resolveStmt(Stmt* stmt) {
     switch (stmt->kind()) {
     case NodeKind::Block: resolveBlock(cast<BlockStmt>(stmt), "the block"); return;
     case NodeKind::ExprStmt: resolveExpr(cast<ExprStmt>(stmt)->expr); return;
+    case NodeKind::DelStmt:
+        for (Expr* t : cast<DelStmt>(stmt)->targets) resolveExpr(t);
+        return;
     case NodeKind::AssignStmt: resolveAssign(cast<AssignStmt>(stmt)); return;
     case NodeKind::VarDeclStmt: resolveVarDecl(cast<VarDeclStmt>(stmt), false); return;
     case NodeKind::UnpackStmt: resolveUnpack(cast<UnpackStmt>(stmt)); return;

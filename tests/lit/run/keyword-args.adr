@@ -1,0 +1,125 @@
+# Keyword arguments: `f(x, name=value)`. Each goes to the parameter it names, in any order,
+# after the positional ones; a parameter left out before a given one takes its default. They
+# work for functions, generic functions, methods (also through an interface), class and
+# struct constructors, `spawn` and constants. Arguments are evaluated in the order written,
+# as in Python, and defaults filled in between them after those; a variable's last use is
+# where it's handed over, in that order too (the `keep` calls: checked under ASan).
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+# RUN: %alderc --sanitize=address %s -o %t.asan && %t.asan 2>&1 | %FileCheck %s --check-prefix=ORDER
+# RUN: %alderc -O2 %s -o %t.o2 && %t.o2 2>&1 | %FileCheck %s --check-prefix=ORDER
+fn greet(name: string, greeting: string = "hello", punct: string = "!") -> string:
+    return greeting + ", " + name + punct
+
+fn box[T](x: T, times: int = 1, label: string = "box") -> string:
+    return label + str(times)
+
+struct Point:
+    x: int
+    y: int = 0
+
+class Shape:
+    name: string
+    sides: int
+    fn __init__(self, name: string, sides: int = 0):
+        self.name = name
+        self.sides = sides
+    fn describe(self, prefix: string = "", suffix: string = "") -> string:
+        return prefix + self.name + str(self.sides) + suffix
+
+interface Sized:
+    fn size(self, unit: int = 1) -> int
+
+class Crate{Sized}:
+    n: int = 5
+    fn size(self, unit: int = 1) -> int:
+        return self.n * unit
+
+fn work(n: int, scale: int = 2) -> int:
+    return n * scale
+
+fn trace(s: string) -> int:
+    print(s)
+    return len(s)
+
+const SHOUT = greet(greeting="HEY", name="dee")
+
+fn tr(s: string) -> string:
+    print(s)
+    return s
+
+fn f(a: string, b: string, c: string = tr("default c"), d: string = "d") -> string:
+    return a + b + c + d
+
+struct P:
+    x: string
+    y: string
+    z: string = tr("default z")
+
+fn keep(a: list[int], n: int) -> int:
+    return len(a) + n
+
+fn order():
+    print(f(d=tr("d"), b=tr("b"), a=tr("a")))
+    p = P(y=tr("y"), x=tr("x"))
+    print(p.x + p.y + p.z)
+    t = spawn work(scale=len(tr("sc")), n=len(tr("n")))
+    print(t.join())
+    xs = [1, 2, 3]
+    print(keep(n=len(xs), a=xs))
+    ys = [4, 5]
+    print(keep(n=keep(ys, 0), a=ys))
+
+fn main():
+    print(greet("ann"))
+    print(greet("ann", punct="?"))
+    print(greet(punct=".", name="bo"))
+    print(greet("cy", greeting="hi"))
+    print(box(3, label="crate"))
+    print(box[int](3, times=2))
+    p = Point(y=5, x=1)
+    print(p.x, p.y)
+    s = Shape(sides=4, name="sq")
+    print(s.describe(suffix=">"))
+    t = spawn work(4, scale=3)
+    print(t.join())
+    print(greet(punct=str(trace("a")), name=str(trace("b"))))
+    print(SHOUT)
+    order()
+    c: Sized = Crate()
+    print(c.size(), c.size(unit=10))
+    xs = [3, 1, 2]
+    print(xs.pop(i=0), xs)
+
+# CHECK:      hello, ann!
+# CHECK-NEXT: hello, ann?
+# CHECK-NEXT: hello, bo.
+# CHECK-NEXT: hi, cy!
+# CHECK-NEXT: crate1
+# CHECK-NEXT: box2
+# CHECK-NEXT: 1 5
+# CHECK-NEXT: sq4>
+# CHECK-NEXT: 12
+# CHECK-NEXT: a
+# CHECK-NEXT: b
+# CHECK-NEXT: hello, 11
+# CHECK-NEXT: HEY, dee!
+# CHECK-NEXT: d
+# CHECK:      4
+# ORDER:      {{^}}d{{$}}
+# ORDER-NEXT: b
+# ORDER-NEXT: a
+# ORDER-NEXT: default c
+# ORDER-NEXT: abdefault cd
+# ORDER-NEXT: y
+# ORDER-NEXT: x
+# ORDER-NEXT: default z
+# ORDER-NEXT: xydefault z
+# ORDER-NEXT: sc
+# ORDER-NEXT: n
+# ORDER-NEXT: 2
+# ORDER-NEXT: 6
+# ORDER-NEXT: 4
+# CHECK-NEXT: 5 50
+# CHECK-NEXT: 3 [1, 2]
+# CHECK-NEXT: rc-stats: {{.*}} 0 live

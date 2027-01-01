@@ -289,6 +289,8 @@ private:
         Lock,
         LockGlobals,
         LockBlock,
+        ReadWait,
+        Quiescent,
         LockReleaseTo,
         ChannelNew,
         ChannelSend,
@@ -506,6 +508,32 @@ private:
     void releaseLock();
     /// A list header's field, `index` (kListLen...), after `lockIfShared`.
     llvm::Value* listField(llvm::Value* list, unsigned index);
+    /// Whether the current statement's plain reads go without locks: it only reads, in a
+    /// program that spawns.
+    bool lockFreeReads() const;
+    /// A number or bool global (or static field) read without a lock; null if it isn't one.
+    /// A reference comes counted; `borrowed` gives the count to the statement's temporaries.
+    llvm::Value* readGlobalLockFree(Symbol* sym, const Type* type, bool borrowed);
+    /// `load()` (loads only: no stores, calls or branches), read without a lock: for a shared
+    /// object (or the globals, with a null `obj`), validated against its lock word's version
+    /// and read again if a writer was at work; an object no other thread sees is just read.
+    /// `own`, if given, takes a count of a reference read (inside the check, so the object
+    /// can't be freed first: see "Freeing shared objects" in runtime/thread.c); `undo` gives
+    /// it back when the read must be done again.
+    llvm::Value* lockFreeRead(llvm::Value* obj, const std::function<llvm::Value*()>& load,
+                              const std::function<void(llvm::Value*)>& own = nullptr,
+                              const std::function<void(llvm::Value*)>& undo = nullptr);
+    /// A reference this way: one pointer, never null (an object, string, list, map, set, thread
+    /// or channel).
+    bool readsLockFreeRef(const Type* type);
+    /// Read without a lock: a number, bool or pointer (one load), or such a reference.
+    bool readsLockFree(const Type* type);
+    /// A quiescent point: this thread holds no reference it hasn't counted (loop steps and
+    /// function entries, in a program that spawns).
+    void quiescent();
+    /// An object header that's never counted or freed (read in place of a missing element).
+    llvm::Constant* immortalObject();
+    llvm::Constant* immortal_ = nullptr;
     /// The object a list or view value refers to (a view's list), or null for other types.
     llvm::Value* heapObjectOf(llvm::Value* value, const Type* type);
     /// Mark what `value` refers to shared.
@@ -524,6 +552,8 @@ private:
     llvm::Value* emitCallWith(CallExpr* call, const Signature& sig, llvm::FunctionCallee callee, llvm::Value* self,
                               const char* name);
     llvm::Value* emitBuiltinCall(CallExpr* call, const std::string& name);
+    /// `atomic.load`, `store`, `swap`, `cas`, `add`, `sub`, with the order (0 relaxed to 4 seq_cst).
+    llvm::Value* emitAtomic(CallExpr* call, const std::string& op, int order);
     llvm::Value* emitMinMax(CallExpr* call, bool isMin);
     llvm::Value* emitConversion(llvm::Value* value, const Type* from, const Type* to);
 
@@ -533,6 +563,9 @@ private:
     void declareClasses(ModuleNode* module);
     void emitClassInfo(ClassLayout& layout);
     void declareConstructor(ClassDecl* cls);
+    /// Runs a class's `__del__` and its bases' (for its type info); null if none has one.
+    llvm::Constant* dropFunction(const Symbol* cls);
+    bool hasDrops_ = false; // some class has `__del__`
     void emitConstructor(ClassDecl* cls);
     /// Static field defaults, run with the global initialisers.
     void emitStaticFieldInits(ModuleNode* module);

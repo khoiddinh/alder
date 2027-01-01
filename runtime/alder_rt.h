@@ -67,6 +67,7 @@ typedef struct AlderClassInfo {
     const int64_t* ref_offsets;  // their byte offsets in the object
     struct AlderObject* (*copy)(struct AlderObject*);  // `__copy__`, or NULL for the default deep copy
     struct AlderString* (*str)(struct AlderObject*);   // `__str__`, or NULL to print `<Name object>`
+    void (*drop)(struct AlderObject*); // runs `__del__` (the class's, then its bases'), or NULL if none has one
 } AlderClassInfo;
 
 enum {
@@ -75,6 +76,8 @@ enum {
     ALDER_OBJ_FROZEN = 1u << 2,   // deeply unmodifiable (§8)
     ALDER_OBJ_IMMORTAL = 1u << 3, // static data (literals, constants): never counted or freed
     ALDER_OBJ_ARENA_DATA = 1u << 4, // a list in a region whose elements are in its arena too
+    // 1u << 5 is a temporary mark of the thread handover walk (thread.c)
+    ALDER_OBJ_DROPPED = 1u << 6, // its `__del__` has run
 };
 
 /// The header at the start of every heap object (40 bytes).
@@ -309,7 +312,13 @@ void alder_lock(struct AlderObject* obj, int32_t write);
 /// The same for the globals and static fields (one lock for all of them).
 void alder_lock_globals(int32_t write);
 /// `lock a, b:`: the shared ones among `objs`, for writing, until the block's end.
-void alder_lock_block(struct AlderObject** objs, int64_t n);
+void alder_lock_block(struct AlderObject** objs, int64_t n, int32_t write);
+/// A lock-free read found the object's version odd: 1 if the caller may now read directly
+/// (it holds a lock on it), 0 to try again.
+int32_t alder_read_wait(uint32_t* word);
+/// A quiescent point, every so often (see "Freeing shared objects" in thread.c).
+void alder_quiescent(void);
+extern uint32_t alder_globals_lock;
 /// Give back the locks taken since `mark`.
 void alder_lock_release_to(int64_t mark);
 AlderChannel* alder_channel_new(const AlderTypeInfo* type);

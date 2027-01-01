@@ -133,8 +133,10 @@ std::string ASTPrinter::printExpr(const Expr* expr) {
     case NodeKind::Call: {
         auto* call = cast<CallExpr>(expr);
         std::string out = "(call " + printExpr(call->callee);
-        for (const CallArg& arg : call->args)
-            out += arg.isRef ? " (ref " + printExpr(arg.value) + ")" : " " + printExpr(arg.value);
+        for (const CallArg& arg : call->args) {
+            out += " " + (arg.name.empty() ? "" : arg.name + "=");
+            out += arg.isRef ? "(ref " + printExpr(arg.value) + ")" : printExpr(arg.value);
+        }
         return out + ")";
     }
     case NodeKind::Index: {
@@ -304,6 +306,11 @@ std::string ASTPrinter::stmtHeader(const Stmt* stmt) {
         return "assert " + printExpr(a->cond) + (a->message ? ", " + printExpr(a->message) : "");
     }
     case NodeKind::DeferStmt: return "defer " + stmtHeader(cast<DeferStmt>(stmt)->body);
+    case NodeKind::DelStmt: {
+        std::string out = "del";
+        for (Expr* t : cast<DelStmt>(stmt)->targets) out += (out == "del" ? " " : ", ") + printExpr(t);
+        return out;
+    }
     default: return "<?" + std::string(nodeKindName(stmt->kind())) + ">";
     }
 }
@@ -372,7 +379,8 @@ void ASTPrinter::printStmt(const Stmt* stmt) {
     }
     case NodeKind::WithStmt: {
         auto* s = cast<WithStmt>(stmt);
-        line((s->isLock ? "lock " : "with ") + join(s->items, ", ", [&](const WithItem& item) {
+        line((s->isLock ? (s->lockFinal ? "lock final " : "lock ") : "with ") +
+             join(s->items, ", ", [&](const WithItem& item) {
                  return (item.binding.empty() ? "" : item.binding + " = ") + printExpr(item.value);
              }));
         printBody(s->body);

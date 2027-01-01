@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // ============================================================================
 // Locks
@@ -49,6 +50,10 @@
 // other thread's slot names it. Readers write nothing the other threads read often, so any
 // number of them read the same object at full speed. Both sides use sequentially consistent
 // operations, so a reader and a writer can't both miss each other.
+// The word is a version: odd while a writer has the object. Each writer adds one when it
+// takes it and one when it lets go, so a lock-free reader (generated code: see
+// IRGen::lockFreeRead) that sees the same even version before and after its loads read a
+// state no writer was in the middle of.
 enum { LOCK_WRITER = 1, READ_SLOTS = 16 };
 
 typedef struct Held {
@@ -60,8 +65,10 @@ typedef struct Held {
 // Records are never freed (a thread's goes back for reuse when it ends), so writers scan them
 // without a lock.
 typedef struct Reader {
-    _Alignas(128) uint32_t* slots[READ_SLOTS]; // what this thread is reading
+    _Alignas(128) uint32_t reading; // slots in use: writers skip a record with none
+    uint32_t* slots[READ_SLOTS];    // what this thread is reading
     int in_use;
+    _Alignas(128) uint64_t seen; // the epoch at this thread's last quiescent point (see Freeing)
 } Reader;
 enum { MAX_READERS = 4096 };
 
@@ -73,7 +80,8 @@ static _Thread_local Reader* me;
 static Reader* all_readers[MAX_READERS];
 static int64_t reader_count; // records made so far
 static pthread_mutex_t readers_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t globals_lock; // every global and static field
+uint32_t alder_globals_lock; // every global and static field (generated code reads its version)
+#define globals_lock alder_globals_lock
 
 /// Waiting for a lock: pause for longer each time (so waiting threads don't all retry at
 /// once), then give the processor up.
@@ -92,6 +100,10 @@ static void backoff(unsigned* spins) {
     }
 }
 
+uint64_t alder_epoch = 1;                              // see Freeing
+static uint64_t offline_seen;                          // where an unregistered thread's quiescent points go
+_Thread_local uint64_t* alder_seen_at = &offline_seen; // generated code stores the epoch here
+
 static void register_reader(void) {
     int64_t n = __atomic_load_n(&reader_count, __ATOMIC_ACQUIRE);
     for (int64_t i = 0; i < n; ++i) { // a finished thread's
@@ -99,12 +111,15 @@ static void register_reader(void) {
         if (__atomic_compare_exchange_n(&all_readers[i]->in_use, &free_record, 1, 0, __ATOMIC_ACQUIRE,
                                         __ATOMIC_RELAXED)) {
             me = all_readers[i];
+            __atomic_store_n(&me->seen, __atomic_load_n(&alder_epoch, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+            alder_seen_at = &me->seen;
             return;
         }
     }
     Reader* r = NULL;
     if (posix_memalign((void**)&r, 128, sizeof *r) != 0) abort();
     memset(r, 0, sizeof *r);
+    r->seen = __atomic_load_n(&alder_epoch, __ATOMIC_SEQ_CST);
     r->in_use = 1;
     pthread_mutex_lock(&readers_mu);
     n = reader_count;
@@ -116,13 +131,188 @@ static void register_reader(void) {
     __atomic_store_n(&reader_count, n + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&readers_mu);
     me = r;
+    alder_seen_at = &me->seen;
 }
 
 /// At a thread's end: its record (with no slots in use) goes back for another thread.
 static void unregister_reader(void) {
     if (!me) return;
+    alder_seen_at = &offline_seen;
     __atomic_store_n(&me->in_use, 0, __ATOMIC_RELEASE);
     me = NULL;
+}
+
+// ============================================================================
+// Freeing shared objects
+// ============================================================================
+//
+// A lock-free read of a reference loads it and then counts it; in between, another thread
+// could drop the object's last count. So a shared object whose count reaches zero isn't freed
+// at once: its count is set to RETIRED (a count raised and lowered again from there by such a
+// reader stays far from zero) and it waits in its thread's list until every other thread has
+// passed a quiescent point, where it holds no uncounted reference: generated code stores the
+// epoch in `*alder_seen_at` on entering a function and on each loop step, and a thread waiting
+// for another (join, a channel, a group) is offline. It's freed once every thread's `seen` is
+// past the epoch it was retired in. Quiescent-state-based reclamation, as RCU does it.
+
+enum { RETIRE_BATCH = 64 };
+#define RETIRED (INT64_MIN / 2)
+#define OFFLINE UINT64_MAX
+
+typedef struct Retired {
+    AlderObject* obj;
+    uint64_t epoch;
+} Retired;
+
+static _Thread_local Retired* retired;
+static _Thread_local size_t retired_len, retired_cap;
+static Retired* orphans; // from threads that have ended
+static size_t orphans_len, orphans_cap;
+static pthread_mutex_t orphans_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t total_allocs, total_frees; // of threads that have ended (and frees done here)
+static int64_t orphans_pending;           // whether `orphans` has anything (read without the lock)
+static int64_t threads_alive;             // spawned threads still running
+static int64_t workers_alive;             // those that aren't daemons: the program waits for them
+
+static void retired_push(Retired r) {
+    if (retired_len == retired_cap) {
+        retired_cap = retired_cap ? retired_cap * 2 : 64;
+        retired = rt_realloc(retired, retired_cap * sizeof *retired);
+    }
+    retired[retired_len++] = r;
+}
+
+/// The oldest epoch another thread may still be reading in.
+static uint64_t oldest_seen(void) {
+    uint64_t oldest = OFFLINE;
+    int64_t n = __atomic_load_n(&reader_count, __ATOMIC_ACQUIRE);
+    for (int64_t k = 0; k < n; ++k) {
+        Reader* r = all_readers[k];
+        if (r == me || !__atomic_load_n(&r->in_use, __ATOMIC_ACQUIRE)) continue;
+        uint64_t seen = __atomic_load_n(&r->seen, __ATOMIC_SEQ_CST);
+        if (seen < oldest) oldest = seen;
+    }
+    return oldest;
+}
+
+/// Free what no thread can be reading any more (everything, with `all`): this thread's list,
+/// and what ended threads left (which stays shared, so whoever cleans up next sees the rest).
+static void reclaim(int all) {
+    __atomic_fetch_add(&alder_epoch, 1, __ATOMIC_SEQ_CST);
+    uint64_t oldest = all ? OFFLINE : oldest_seen();
+    // Freeing an object can retire what it holds, onto this thread's list: take the list (and
+    // the ended threads' ready ones) first.
+    Retired* list = retired;
+    size_t len = retired_len;
+    retired = NULL;
+    retired_len = retired_cap = 0;
+    Retired* ready = NULL;
+    size_t ready_len = 0;
+    if (__atomic_load_n(&orphans_pending, __ATOMIC_RELAXED) && pthread_mutex_trylock(&orphans_mu) == 0) {
+        size_t kept = 0;
+        for (size_t i = 0; i < orphans_len; ++i) {
+            if (orphans[i].epoch < oldest) {
+                if (!ready) ready = rt_realloc(NULL, orphans_len * sizeof *ready);
+                ready[ready_len++] = orphans[i];
+            } else {
+                orphans[kept++] = orphans[i];
+            }
+        }
+        orphans_len = kept;
+        __atomic_store_n(&orphans_pending, kept != 0, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&orphans_mu);
+    }
+    int64_t frees_before = rt_thread.frees;
+    for (size_t i = 0; i < ready_len; ++i) alder_free(ready[i].obj);
+    free(ready);
+    for (size_t i = 0; i < len; ++i) {
+        if (list[i].epoch < oldest)
+            alder_free(list[i].obj);
+        else
+            retired_push(list[i]);
+    }
+    free(list);
+    // Counted now, for `--rc-stats`: a daemon that frees others' objects never ends to count them.
+    int64_t freed = rt_thread.frees - frees_before;
+    rt_thread.frees -= freed;
+    __atomic_fetch_add(&total_frees, freed, __ATOMIC_RELAXED);
+}
+
+void rt_retire(AlderObject* obj) {
+    // Its count was just lowered to zero: claim it (a reader may raise it for a moment).
+    int64_t zero = 0;
+    if (!__atomic_compare_exchange_n(&obj->rc, &zero, RETIRED, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return; // a reader counted it meanwhile; its release retires it
+    if (__atomic_load_n(&threads_alive, __ATOMIC_ACQUIRE) == 0) { // nobody else can be reading
+        alder_free(obj);
+        return;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); // retired after it was unlinked
+    retired_push((Retired){obj, __atomic_load_n(&alder_epoch, __ATOMIC_SEQ_CST)});
+    if (retired_len >= RETIRE_BATCH && retired_len % RETIRE_BATCH == 0) reclaim(0);
+}
+
+// Cleaning up now and then: generated code counts this down at each quiescent point and calls
+// `alder_quiescent` when it runs out, so a check-in costs a decrement. That call announces the
+// epoch and, if something is waiting to be freed and it's been a while, frees what it can, so
+// a thread that stops dropping objects still frees the last ones. Nothing waits: a thread
+// that's behind only holds frees back.
+enum { QUIESCENT_EVERY = 128 };
+#define RECLAIM_EVERY_NS 1000000 // 1 ms
+_Thread_local int32_t alder_quiescent_countdown = QUIESCENT_EVERY;
+static _Thread_local uint64_t last_reclaim;
+
+/// A clock in nanoseconds, cheap enough to read often (the processor's counter where there's one).
+static uint64_t now_ns(void) {
+#if defined(__aarch64__)
+    static uint64_t freq;
+    if (!freq) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    uint64_t ticks;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+    return (uint64_t)((__uint128_t)ticks * 1000000000u / freq);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+void alder_quiescent(void) {
+    alder_quiescent_countdown = QUIESCENT_EVERY;
+    __atomic_store_n(alder_seen_at, __atomic_load_n(&alder_epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+    if (!retired_len && !__atomic_load_n(&orphans_pending, __ATOMIC_RELAXED)) return;
+    uint64_t now = now_ns();
+    if (now - last_reclaim < RECLAIM_EVERY_NS) return;
+    last_reclaim = now;
+    reclaim(0);
+}
+
+/// A thread is offline while it waits: it holds no uncounted reference. It frees what it can
+/// first (it may wait a long time).
+static void go_offline(void) {
+    if (retired_len) reclaim(0);
+    __atomic_store_n(alder_seen_at, OFFLINE, __ATOMIC_SEQ_CST);
+}
+static void go_online(void) {
+    __atomic_store_n(alder_seen_at, __atomic_load_n(&alder_epoch, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+}
+
+/// At a thread's end: what it retired waits for the other threads.
+static void retired_orphan(void) {
+    if (!retired_len) return;
+    pthread_mutex_lock(&orphans_mu);
+    for (size_t i = 0; i < retired_len; ++i) {
+        if (orphans_len == orphans_cap) {
+            orphans_cap = orphans_cap ? orphans_cap * 2 : 64;
+            orphans = rt_realloc(orphans, orphans_cap * sizeof *orphans);
+        }
+        orphans[orphans_len++] = retired[i];
+    }
+    __atomic_store_n(&orphans_pending, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&orphans_mu);
+    free(retired);
+    retired = NULL;
+    retired_len = retired_cap = 0;
 }
 
 /// Whether another thread reads `w` (with `wait`, until none does).
@@ -130,7 +320,7 @@ static int other_readers(uint32_t* w, int wait) {
     int64_t n = __atomic_load_n(&reader_count, __ATOMIC_ACQUIRE);
     for (int64_t k = 0; k < n; ++k) {
         Reader* r = all_readers[k];
-        if (r == me) continue;
+        if (r == me || !__atomic_load_n(&r->reading, __ATOMIC_SEQ_CST)) continue;
         for (int i = 0; i < READ_SLOTS; ++i) {
             unsigned spins = 0;
             while (__atomic_load_n(&r->slots[i], __ATOMIC_SEQ_CST) == w) {
@@ -151,26 +341,38 @@ static int read_lock(uint32_t* w, int wait) {
     if (slot == READ_SLOTS) return -1;
     unsigned spins = 0;
     for (;;) {
+        // Counted before the slot is filled, so a writer that finds no count finds no slot.
+        __atomic_fetch_add(&me->reading, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&me->slots[slot], w, __ATOMIC_SEQ_CST);
         if (!(__atomic_load_n(w, __ATOMIC_SEQ_CST) & LOCK_WRITER)) return slot;
         __atomic_store_n(&me->slots[slot], NULL, __ATOMIC_RELEASE); // let the writer finish
+        __atomic_fetch_sub(&me->reading, 1, __ATOMIC_RELEASE);
         if (!wait) return -2;
         while (__atomic_load_n(w, __ATOMIC_RELAXED) & LOCK_WRITER) backoff(&spins);
     }
 }
 
-/// A write lock: the word, then no other readers. Without `wait`, fails rather than wait.
+/// Let go of a write lock: the next (even) version.
+static void write_unlock(uint32_t* w) {
+    __atomic_store_n(w, __atomic_load_n(w, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+}
+
+/// A write lock: an odd version, then no other readers. Without `wait`, fails rather than wait.
 static int write_lock(uint32_t* w, int wait) {
     unsigned spins = 0;
     for (;;) {
-        uint32_t zero = 0;
-        if (__atomic_compare_exchange_n(w, &zero, LOCK_WRITER, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
+        uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (!(v & LOCK_WRITER) && __atomic_compare_exchange_n(w, &v, v + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+            break;
         if (!wait) return 0;
         backoff(&spins);
     }
+    // Lock-free readers must see the odd version before any of this writer's changes (and a
+    // reader that counted an object this writer drops sees it afterwards: both fence).
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!other_readers(w, 0)) return 1;
     if (!wait) { // readers may be waiting for a lock this thread holds: don't wait for them
-        __atomic_store_n(w, 0, __ATOMIC_RELEASE);
+        write_unlock(w);
         return 0;
     }
     other_readers(w, 1);
@@ -178,10 +380,11 @@ static int write_lock(uint32_t* w, int wait) {
 }
 
 static void release(Held* h) {
-    if (h->slot >= 0)
+    if (h->slot >= 0) {
         __atomic_store_n(&me->slots[h->slot], NULL, __ATOMIC_RELEASE);
-    else
-        __atomic_store_n(h->word, 0, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&me->reading, 1, __ATOMIC_RELEASE);
+    } else
+        write_unlock(h->word);
 }
 
 /// Take `w`, waiting if `wait`; fills `h`. Fails (without `wait`) if another thread has it.
@@ -248,6 +451,10 @@ static void lock_word(uint32_t* w, int write) {
     for (int64_t i = alder_lock_depth; i-- > 0;) {
         if (held[i].word == w) {
             if (held[i].slot < 0 || !write) return; // held already, well enough
+            if (held[i].block) {
+                static const char msg[] = "an object held by `lock final` can't be changed in its block";
+                alder_panic(msg, sizeof msg - 1, NULL);
+            }
             // Read, now write: the statement's first write to it.
             Held h = held[i];
             held[i] = held[--alder_lock_depth];
@@ -275,33 +482,46 @@ void alder_lock(AlderObject* obj, int32_t write) { lock_word(&obj->reserved, wri
 void alder_lock_globals(int32_t write) { lock_word(&globals_lock, write); }
 
 /// The runtime's own functions: write if they change `obj`, else as the statement does.
-void rt_lock_if_shared(AlderObject* obj, int writes) {
-    if (obj && (obj->flags & (ALDER_OBJ_SHARED | ALDER_OBJ_FROZEN)) == ALDER_OBJ_SHARED)
-        lock_word(&obj->reserved, writes || alder_lock_write);
-}
+void rt_lock_shared(AlderObject* obj, int writes) { lock_word(&obj->reserved, writes || alder_lock_write); }
 
-void alder_lock_block(AlderObject** objs, int64_t n) {
-    // `lock a, b:`: for writing, in address order, kept for the block.
+void alder_lock_block(AlderObject** objs, int64_t n, int32_t write) {
+    // `lock a, b:` (for writing) or `lock final a, b:` (for reading), in address order, kept
+    // for the block.
     Want* want = malloc((size_t)(n ? n : 1) * sizeof *want);
     int64_t m = 0;
     for (int64_t i = 0; i < n; ++i) {
         AlderObject* o = objs[i];
         if (o && (o->flags & (ALDER_OBJ_SHARED | ALDER_OBJ_FROZEN)) == ALDER_OBJ_SHARED)
-            want[m++] = (Want){&o->reserved, 1};
+            want[m++] = (Want){&o->reserved, write};
     }
     qsort(want, (size_t)m, sizeof *want, by_address);
     for (int64_t i = 0; i < m; ++i) {
         if (i > 0 && want[i].word == want[i - 1].word) continue; // `lock a, a:`
         int found = 0;
-        for (int64_t j = 0; j < alder_lock_depth; ++j)
-            if (held[j].word == want[i].word && held[j].slot < 0) found = 1; // an outer block's
+        for (int64_t j = 0; j < alder_lock_depth; ++j) // an outer block's, well enough
+            if (held[j].word == want[i].word && held[j].block && (held[j].slot < 0 || !write)) found = 1;
         if (found) continue;
         Held h;
-        take(want[i].word, 1, 1, &h);
+        take(want[i].word, write, 1, &h);
         h.block = 1;
         push_held(h);
     }
     free(want);
+}
+
+int32_t alder_read_wait(uint32_t* w) {
+    // A lock-free read found a writer at work. If this thread holds the lock itself, it reads
+    // directly; if it holds others, it takes a read lock (in order, so it can't deadlock with
+    // the writer); else it waits for the writer and tries again (0).
+    for (int64_t i = 0; i < alder_lock_depth; ++i)
+        if (held[i].word == w) return 1;
+    if (alder_lock_depth > 0) {
+        lock_word(w, 0);
+        return 1;
+    }
+    unsigned spins = 0;
+    while (__atomic_load_n(w, __ATOMIC_ACQUIRE) & LOCK_WRITER) backoff(&spins);
+    return 0;
 }
 
 void alder_lock_release_to(int64_t mark) {
@@ -316,6 +536,7 @@ typedef struct Saved {
 } Saved;
 
 static Saved wait_begin(void) {
+    go_offline();
     Saved s = {NULL, alder_lock_depth, alder_lock_write};
     if (s.n) {
         s.entries = malloc((size_t)s.n * sizeof *s.entries);
@@ -326,6 +547,7 @@ static Saved wait_begin(void) {
 }
 
 static void wait_end(Saved s) {
+    go_online();
     alder_lock_write = s.write;
     if (!s.n) return;
     Want* sorted = malloc((size_t)s.n * sizeof *sorted);
@@ -469,12 +691,11 @@ static void handover_done(Handover* h) {
 /// thread's start.
 struct AlderSpawn {
     AlderObject* (*run)(char* env, char* result);
+    int32_t daemon;
     AlderThread* thread;
     Handover handover;
     char env[];
 };
-
-static int64_t total_allocs, total_frees; // of threads that have ended
 
 /// The threads of a `with threads:` block, or of the program (those spawned outside any
 /// block, by any thread: guarded by `program_mu`).
@@ -525,6 +746,8 @@ static void* thread_main(void* arg) {
         rt_gc_link(me, o, RT_GC_YOUNG);
     }
     free(s->handover.tracked.items);
+    register_reader();
+    int daemon = s->daemon;
     AlderObject* err = s->run(s->env, t->result); // the arguments are released by `run`
     if (err) {
         t->error = err; // `join()` raises it
@@ -534,16 +757,20 @@ static void* thread_main(void* arg) {
     }
     free(s);
     alder_lock_release_to(0);
-    unregister_reader();
     alder_gc_collect(); // this thread's cycles: nobody else can free them
-    __atomic_fetch_add(&total_allocs, me->allocs, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&total_frees, me->frees, __ATOMIC_RELAXED);
-    me->allocs = me->frees = 0;
     pthread_mutex_lock(&t->mu);
     __atomic_store_n(&t->done, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&t->cv);
     pthread_mutex_unlock(&t->mu);
     alder_release_slow(&t->header); // the running thread's own reference
+    reclaim(0);
+    unregister_reader();
+    retired_orphan(); // the rest waits for the other threads
+    __atomic_fetch_add(&total_allocs, me->allocs, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&total_frees, me->frees, __ATOMIC_RELAXED);
+    me->allocs = me->frees = 0;
+    if (!daemon) __atomic_fetch_sub(&workers_alive, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&threads_alive, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -575,6 +802,10 @@ AlderThread* alder_spawn_start(AlderSpawn* s, AlderObject* (*run)(char*, char*),
     t->header.rc = 2; // the caller's, and the running thread's
     s->run = run;
     s->thread = t;
+    s->daemon = daemon;
+    if (!me) register_reader(); // the main thread, at its first spawn
+    __atomic_fetch_add(&threads_alive, 1, __ATOMIC_ACQ_REL);
+    if (!daemon) __atomic_fetch_add(&workers_alive, 1, __ATOMIC_ACQ_REL);
     handover_done(&s->handover);
     if (!daemon) {
         alder_retain_slow(&t->header); // the group's
@@ -649,12 +880,26 @@ void alder_threads_join_program(void) {
         size_t len = program_group.len;
         program_group = (AlderGroup){0};
         pthread_mutex_unlock(&program_mu);
-        if (!len) return;
+        if (!len) break;
         for (size_t i = 0; i < len; ++i) {
             wait_done(items[i]);
             alder_release_slow(&items[i]->header);
         }
         free(items);
+    }
+    // The threads' last steps, after they're done; then, with nobody else running, everything
+    // retired can go (with daemons still running, it waits for them: it stays).
+    unsigned spins = 0;
+    while (__atomic_load_n(&workers_alive, __ATOMIC_ACQUIRE) > 0) backoff(&spins);
+    // Daemons may still run: then what they could be reading waits for them to pass a
+    // quiescent point (they do, often, unless stuck in one long step: then it stays).
+    for (int tries = 0; tries < 10000; ++tries) {
+        pthread_mutex_lock(&orphans_mu);
+        size_t waiting = orphans_len;
+        pthread_mutex_unlock(&orphans_mu);
+        if (!waiting && !retired_len) break;
+        reclaim(__atomic_load_n(&threads_alive, __ATOMIC_ACQUIRE) == 0);
+        sched_yield();
     }
 }
 

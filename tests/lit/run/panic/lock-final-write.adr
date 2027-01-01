@@ -1,0 +1,24 @@
+# Changing an object while this thread holds it with `lock final` (through another name, so
+# the compiler can't see it) panics.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+class Box:
+    n: int = 0
+
+fn bump(b: Box):
+    b.n += 1
+
+fn main() -> void:
+    box = Box()
+    t = spawn bump(box) # now shared
+    t.join()
+    same = box
+    lock final box:
+        same.n = 5
+    print("not reached")
+
+# CHECK:      panic: an object held by `lock final` can't be changed in its block
+# CHECK-NOT:  not reached
+# CHECK:      exit code: 101

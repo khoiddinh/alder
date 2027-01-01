@@ -33,6 +33,7 @@ namespace alder {
     KEYWORD(KwCopy, "copy")           \
     KEYWORD(KwDaemon, "daemon")       \
     KEYWORD(KwDefer, "defer")         \
+    KEYWORD(KwDel, "del")             \
     KEYWORD(KwElif, "elif")           \
     KEYWORD(KwElse, "else")           \
     KEYWORD(KwExcept, "except")       \
@@ -94,6 +95,10 @@ namespace alder {
     X(ShiftLeft, "shift_left")                  \
     X(ShiftRight, "shift_right")                \
     X(LogicalShiftRight, "logical_shift_right") \
+    X(Ampersand, "ampersand")                   \
+    X(Pipe, "pipe")                             \
+    X(Caret, "caret")                           \
+    X(Tilde, "tilde")                           \
     X(PlusAssign, "plus_assign")                \
     X(MinusAssign, "minus_assign")              \
     X(StarAssign, "star_assign")                \
@@ -101,6 +106,9 @@ namespace alder {
     X(PercentAssign, "percent_assign")          \
     X(ShiftLeftAssign, "shift_left_assign")     \
     X(ShiftRightAssign, "shift_right_assign")   \
+    X(AmpersandAssign, "ampersand_assign")      \
+    X(PipeAssign, "pipe_assign")                \
+    X(CaretAssign, "caret_assign")              \
     X(LogicalShiftRightAssign, "logical_shift_right_assign")
 
 enum class TokenKind {

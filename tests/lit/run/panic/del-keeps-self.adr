@@ -1,0 +1,18 @@
+# `__del__` can't keep its object alive: storing `self` where it's still used panics.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+class Zombie:
+    fn __del__(self):
+        keep.append(self)
+
+keep: list[Zombie] = []
+
+fn main() -> void:
+    z = Zombie()
+    print("dropping")
+
+# CHECK: dropping
+# CHECK-NEXT: panic: `__del__` of `Zombie` kept the object alive (it stored `self` where it's still used)
+# CHECK:      exit code: 101

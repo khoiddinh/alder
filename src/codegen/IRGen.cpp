@@ -241,6 +241,10 @@ bool IRGen::supportedStmt(Stmt* stmt) {
     case NodeKind::RegionStmt: return supportedBlock(cast<RegionStmt>(stmt)->body);
     case NodeKind::UnsafeStmt: return supportedBlock(cast<UnsafeStmt>(stmt)->body);
     case NodeKind::DeferStmt: return supportedStmt(cast<DeferStmt>(stmt)->body);
+    case NodeKind::DelStmt:
+        for (Expr* t : cast<DelStmt>(stmt)->targets)
+            if (!supportedExpr(t)) return false;
+        return true;
     case NodeKind::NamedType:
     case NodeKind::OptionalType:
     case NodeKind::TupleType:
@@ -377,6 +381,7 @@ bool IRGen::supportedExpr(Expr* expr) {
     case NodeKind::RegionStmt:
     case NodeKind::UnsafeStmt:
     case NodeKind::DeferStmt:
+    case NodeKind::DelStmt:
     case NodeKind::FuncDecl:
     case NodeKind::ImportDecl:
     case NodeKind::ClassDecl:
@@ -428,7 +433,6 @@ bool IRGen::supportedCall(CallExpr* call) {
     default: return false; // reported by the type checker
     }
     const std::string& n = sym->name;
-    if (n == "free") return args();
     if (n == "perftime") return unsupported(call->span, "`with perftime(...)`", "§9");
     if (n == "range" || n == "enumerate") return false; // reported by the type checker outside `for`
     return args() && supportedType(call->type, call->span);
@@ -499,7 +503,7 @@ void IRGen::declareRuntimeTypes() {
     typeInfoTy_ = llvm::StructType::create(context_, {ptr, i32, i32, i64, ptr, i32, i32}, "alder.typeinfo");
     mapTy_ = llvm::StructType::create(context_, {headerTy_, i64, i64}, "alder.map"); // the rest is the runtime's
     mapIterTy_ = llvm::StructType::create(context_, {i64, i64, i64}, "alder.map_iter");
-    classInfoTy_ = llvm::StructType::create(context_, {typeInfoTy_, i64, ptr, ptr, ptr}, "alder.class_info");
+    classInfoTy_ = llvm::StructType::create(context_, {typeInfoTy_, i64, ptr, ptr, ptr, ptr}, "alder.class_info");
     interfaceTy_ = llvm::StructType::create(context_, {ptr, ptr}, "alder.interface");
 }
 
@@ -701,7 +705,11 @@ void IRGen::emitEntryPoint(FuncDecl* userMain, llvm::Function* dropGlobals) {
         builder_.CreateCall(runtime(Runtime::ReportError), {err}); // does nothing for null
     }
     if (threaded_) builder_.CreateCall(runtime(Runtime::JoinProgram)); // `main` acts as a `with threads:`
+    // Cycles still waiting to be collected are freed too, so every `__del__` runs: first
+    // while the globals are there for them to use, then those only the globals held.
+    if (hasDrops_) builder_.CreateCall(runtime(Runtime::GcCollect));
     if (dropGlobals) builder_.CreateCall(dropGlobals);
+    if (hasDrops_ && !options_.rcStats) builder_.CreateCall(runtime(Runtime::GcCollect));
     if (options_.rcStats) builder_.CreateCall(runtime(Runtime::RcStats));
     const Type* ret = checker_.signature(userMain).ret;
     llvm::Value* code = ret->isInteger()
@@ -747,6 +755,12 @@ void IRGen::emitStmtKind(Stmt* stmt) {
     }
     case NodeKind::AssignStmt: return emitAssign(cast<AssignStmt>(stmt));
     case NodeKind::UnpackStmt: return emitUnpack(cast<UnpackStmt>(stmt));
+    case NodeKind::DelStmt:
+        for (Expr* t : cast<DelStmt>(stmt)->targets) {
+            FullExpr full(*this);
+            emitRawFree(emitExpr(t), t->span);
+        }
+        return;
     case NodeKind::VarDeclStmt: {
         auto* d = cast<VarDeclStmt>(stmt);
         if (d->storage == Storage::Const) return; // uses become constants
@@ -832,7 +846,10 @@ void IRGen::emitAssign(AssignStmt* assign) {
         if (!assign->op) {
             llvm::Value* value = emitOwned(assign->value, base->type->elem);
             address = elementAddress(baseValue, base->type, indexValue, i->type, index->span);
-            shareInto(heapObjectOf(baseValue, base->type), value, base->type->elem);
+            if (threaded_ && base->type->is(TypeKind::Ptr))
+                shareValue(value, base->type->elem); // raw memory: any thread may read it
+            else
+                shareInto(heapObjectOf(baseValue, base->type), value, base->type->elem);
             storeValue(value, address, base->type->elem);
             return;
         }
@@ -947,6 +964,7 @@ void IRGen::emitWhile(WhileStmt* stmt) {
     llvm::BasicBlock* end = newBlock("while.end");
     builder_.CreateBr(cond);
     enter(cond);
+    quiescent(); // each step
     builder_.CreateCondBr(emitCondition(stmt->cond), body, end);
     enter(body);
     {
@@ -993,6 +1011,7 @@ void IRGen::emitForRange(ForStmt* stmt, CallExpr* range) {
     builder_.CreateBr(cond);
 
     enter(cond);
+    quiescent(); // each step
     llvm::Value* i = builder_.CreateLoad(i64, counter, "i");
     llvm::Value* more;
     if (constStep && !constStep->isNegative()) {
@@ -1490,7 +1509,9 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::ShareInto: return declare("alder_share_into", voidTy, {ptr, ptr});
     case Runtime::Lock: return declare("alder_lock", voidTy, {ptr, i32});
     case Runtime::LockGlobals: return declare("alder_lock_globals", voidTy, {i32});
-    case Runtime::LockBlock: return declare("alder_lock_block", voidTy, {ptr, i64});
+    case Runtime::LockBlock: return declare("alder_lock_block", voidTy, {ptr, i64, i32});
+    case Runtime::ReadWait: return declare("alder_read_wait", i32, {ptr});
+    case Runtime::Quiescent: return declare("alder_quiescent", builder_.getVoidTy(), {});
     case Runtime::LockReleaseTo: return declare("alder_lock_release_to", voidTy, {i64});
     case Runtime::ChannelNew: return declare("alder_channel_new", ptr, {ptr});
     case Runtime::ChannelSend: return declare("alder_channel_send", voidTy, {ptr, ptr, ptr});

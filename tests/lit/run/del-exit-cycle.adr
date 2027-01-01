@@ -1,0 +1,25 @@
+# A cycle still waiting for the collector when the program ends is freed then, so its
+# `__del__`s run (without --rc-stats, which collects anyway).
+#
+# RUN: %alderc %s -o %t && %t | %FileCheck %s
+
+class Node:
+    tag: string
+    next: Node? = none
+
+    fn __init__(self, tag: string):
+        self.tag = tag
+
+    fn __del__(self):
+        print("node del", self.tag)
+
+fn main() -> void:
+    a = Node("x")
+    b = Node("y")
+    a.next = b
+    b.next = a
+    print("end")
+
+# CHECK: end
+# CHECK-NEXT: node del x
+# CHECK-NEXT: node del y

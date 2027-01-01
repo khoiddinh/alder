@@ -8,6 +8,7 @@
 // (A cycle's counts never reach zero: the cycle collector, gc.c, frees those.)
 #include "internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static const AlderClassInfo* class_info(const AlderObject* obj) { return (const AlderClassInfo*)obj->type; }
@@ -23,8 +24,28 @@ AlderObject* alder_object_new(const AlderTypeInfo* type) {
     return obj;
 }
 
+__attribute__((noinline)) void rt_object_drop(AlderObject* obj) {
+    const AlderClassInfo* info = class_info(obj);
+    if (!info->drop || (obj->flags & ALDER_OBJ_DROPPED)) return;
+    obj->flags |= ALDER_OBJ_DROPPED;
+    // While `__del__` runs the object is counted once (by this call), so what it does with
+    // `self` balances out; anything left counted means it stored `self` somewhere.
+    int64_t rc = __atomic_load_n(&obj->rc, __ATOMIC_RELAXED);
+    __atomic_store_n(&obj->rc, rc + 1, __ATOMIC_RELAXED);
+    info->drop(obj);
+    if (__atomic_load_n(&obj->rc, __ATOMIC_ACQUIRE) != rc + 1) {
+        char msg[256];
+        int n = snprintf(msg, sizeof msg,
+                         "`__del__` of `%s` kept the object alive (it stored `self` where it's still used)",
+                         info->base.name);
+        alder_panic(msg, n, NULL);
+    }
+    __atomic_store_n(&obj->rc, rc, __ATOMIC_RELAXED);
+}
+
 void rt_object_free_fields(AlderObject* obj) {
     const AlderClassInfo* info = class_info(obj);
+    if (__builtin_expect(info->drop != NULL, 0)) rt_object_drop(obj); // first, so `__del__` sees it whole
     for (int64_t i = 0; i < info->ref_count; ++i) rt_release(*field_ref(obj, i));
 }
 

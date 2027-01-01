@@ -15,6 +15,9 @@ fn sum_list(nums: list[int]) -> int:
 	return total
 
 fn main() -> int:
+    region:
+    with threads:
+        del 
 	n: int = 5
 	f: int = factorial(n)
 	nums: list[int] = [1, 2, 3, 4, 5]

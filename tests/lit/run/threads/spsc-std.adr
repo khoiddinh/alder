@@ -1,0 +1,68 @@
+# The std's `SpscQueue[T]` (`lockfree`): one thread pushes objects, another pops them, with no
+# locks. The objects are shared (they went through raw memory), so the consumer's last count
+# frees them through the deferred freeing of shared objects, and `__del__` runs then, on
+# whichever thread frees them, some time later (so the count is printed by a global's
+# `__del__`, which runs at exit after everything waiting has been freed). Values still in a
+# queue when it's freed are freed by its `__del__`. Run under ThreadSanitizer and
+# AddressSanitizer too.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+from lockfree import SpscQueue
+
+class Item:
+    static freed: int = 0
+    n: int
+
+    fn __init__(self, n: int):
+        self.n = n
+
+    fn __del__(self):
+        Item.freed += 1
+
+class Report:
+    fn __del__(self):
+        print("items freed:", Item.freed)
+
+report = Report()
+
+fn produce(q: SpscQueue[Item], n: int):
+    for i in range(n):
+        it = Item(i)
+        while not q.push(it):
+            pass
+
+fn consume(q: SpscQueue[Item], n: int) -> int:
+    total = 0
+    got = 0
+    while got < n:
+        match q.pop():
+            case none:
+                pass
+            case it:
+                total += it.n
+                got += 1
+    return total
+
+fn leftovers():
+    q = SpscQueue[Item](4)
+    print(q.push(Item(1)), q.push(Item(2)), len(q))
+    match q.pop():
+        case none:
+            print("empty")
+        case it:
+            print(it.n, len(q))
+
+fn main() -> void:
+    q = SpscQueue[Item](100)
+    with threads:
+        spawn produce(q, 50000)
+        c = spawn consume(q, 50000)
+        print(c.join())
+    leftovers()
+
+# CHECK: 1249975000
+# CHECK-NEXT: true true 2
+# CHECK-NEXT: 1 1
+# CHECK-NEXT: items freed: 50002
+# CHECK-NEXT: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

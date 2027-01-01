@@ -1,6 +1,6 @@
 # Raw memory, C calls and `defer` are checked by the type checker: each is only allowed in
 # `unsafe` code; a C function takes and returns C types; only an `unsafe fn` mentions `ptr`
-# in its signature; a deferred statement can't leave the block or raise.
+# in its signature; `del` frees only pointers; a deferred statement can't leave the block or raise.
 #
 # RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
 
@@ -18,7 +18,7 @@ unsafe fn ok(n: int) -> int:
     b = ptr[uint{8}](p)
     x = strlen(b)
     p[0] = 1
-    free(p)
+    del p
     return d
 
 fn main() -> void:
@@ -28,6 +28,9 @@ fn main() -> void:
     unsafe:
         print(ok(3))
     defer return
+    del p
+    xs = [1]
+    del xs, 3
 
 # CHECK: unsafe.adr:8:18: error: a C function takes numbers, `bool` and pointers, but this is `string`
 # CHECK: help: strings and lists are passed by their data: a `ptr[uint{8}]` and a length
@@ -40,3 +43,9 @@ fn main() -> void:
 # CHECK: unsafe.adr:27:11: error: calling the `unsafe fn` `ok` is only allowed in `unsafe` code
 # CHECK: unsafe.adr:30:11: error: a deferred statement can't `return`
 # CHECK: note: it runs while the block is already being left
+# CHECK: unsafe.adr:31:9: error: `del` is only allowed in `unsafe` code
+# CHECK: unsafe.adr:33:9: error: `del` frees memory from `alloc`, but this is `list[int]`
+# CHECK: note: values like this are freed when nothing refers to them any more
+# CHECK: help: to run code when an object is freed, give its class a `__del__`
+# CHECK: unsafe.adr:33:13: error: `del` frees memory from `alloc`, but this is `int`
+# CHECK-NOT: note:

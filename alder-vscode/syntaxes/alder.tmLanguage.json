@@ -10,6 +10,9 @@
       "include": "#string"
     },
     {
+      "include": "#import-statement"
+    },
+    {
       "include": "#function-declaration"
     },
     {
@@ -153,7 +156,7 @@
         },
         {
           "name": "entity.name.type.alder",
-          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|del|elif|else|except|extern|false|final|finally|fn|for|from|import|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
         }
       ]
     },
@@ -261,6 +264,55 @@
         {
           "name": "entity.name.type.parameter.alder",
           "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "import-statement": {
+      "comment": "its own rule so that `as` is coloured as part of the import",
+      "name": "meta.import.alder",
+      "begin": "^\\s*(from|import)\\b",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.control.import.alder"
+        }
+      },
+      "end": "$",
+      "patterns": [
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.parenthesis.alder"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.parenthesis.alder"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#import-names"
+            }
+          ]
+        },
+        {
+          "include": "#import-names"
+        }
+      ]
+    },
+    "import-names": {
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "name": "keyword.control.import.alder",
+          "match": "\\b(?:import|as)\\b"
+        },
+        {
+          "include": "#expression"
         }
       ]
     },
@@ -485,7 +537,7 @@
       ]
     },
     "variable-annotation": {
-      "begin": "^\\s*(?:(final|const|static)\\s+)?(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?=\\s*[A-Za-z_])",
+      "begin": "^\\s*(?:(final|const|static)\\s+)?(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|del|elif|else|except|extern|false|final|finally|fn|for|from|import|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?=\\s*[A-Za-z_])",
       "beginCaptures": {
         "1": {
           "name": "storage.modifier.alder"
@@ -544,7 +596,7 @@
         },
         {
           "name": "variable.other.declaration.alder",
-          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|del|elif|else|except|extern|false|final|finally|fn|for|from|import|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b"
         },
         {
           "name": "punctuation.separator.comma.alder",
@@ -603,6 +655,10 @@
           "match": "\\b(?:try|except|finally|raise|assert|as)\\b"
         },
         {
+          "name": "keyword.control.import.alder",
+          "match": "\\b(?:from|import)\\b"
+        },
+        {
           "name": "keyword.other.raises.alder",
           "match": "\\braises\\b"
         },
@@ -612,7 +668,11 @@
         },
         {
           "name": "keyword.control.block.alder",
-          "match": "\\b(?:with|lock|region|unsafe|defer)\\b"
+          "match": "\\b(?:with|lock|region|defer)\\b"
+        },
+        {
+          "name": "keyword.control.unsafe.alder",
+          "match": "\\b(?:unsafe|del)\\b"
         },
         {
           "name": "storage.type.alder",
@@ -686,7 +746,7 @@
         },
         {
           "name": "entity.name.function.call.alder",
-          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|elif|else|except|extern|false|final|finally|fn|for|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b(?=\\s*\\()"
+          "match": "\\b(?!(?:and|as|assert|break|case|class|const|continue|copy|daemon|defer|del|elif|else|except|extern|false|final|finally|fn|for|from|import|in|interface|lock|match|none|not|or|pass|raise|raises|ref|region|return|spawn|static|struct|true|try|unsafe|while|with)\\b)[A-Za-z_][A-Za-z0-9_]*\\b(?=\\s*\\()"
         }
       ]
     },
@@ -728,11 +788,15 @@
         },
         {
           "name": "keyword.operator.assignment.augmented.alder",
-          "match": ">>>=|<<=|>>=|\\+=|-=|\\*=|/=|%="
+          "match": ">>>=|<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^="
         },
         {
           "name": "keyword.operator.bitwise.shift.alder",
           "match": ">>>|<<|>>"
+        },
+        {
+          "name": "keyword.operator.bitwise.alder",
+          "match": "&|\\||\\^|~"
         },
         {
           "name": "keyword.operator.comparison.alder",

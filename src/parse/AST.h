@@ -78,8 +78,9 @@ enum class NodeKind {
     RegionStmt,
     UnsafeStmt,
     DeferStmt,
+    DelStmt,
     FirstStmt = Block,
-    LastStmt = DeferStmt,
+    LastStmt = DelStmt,
 
     // Declarations
     FuncDecl,
@@ -266,8 +267,30 @@ public:
     ALDER_NODE_CLASSOF(Name)
 };
 
-enum class UnaryOp { Neg, Not };
-enum class BinaryOp { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, In, NotIn, And, Or, Shl, Shr, LShr };
+enum class UnaryOp { Neg, Not, Invert };
+enum class BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    NotIn,
+    And,
+    Or,
+    Shl,
+    Shr,
+    LShr,
+    BitAnd,
+    BitOr,
+    BitXor
+};
 
 const char* unaryOpSpelling(UnaryOp op);
 const char* binaryOpSpelling(BinaryOp op);
@@ -317,6 +340,9 @@ public:
 struct CallArg {
     Expr* value;
     bool isRef = false; // f(ref x)
+    std::string name;   // f(x=1): the parameter it's for (the type checker moves it to its place)
+    SourceSpan nameSpan{};
+    int written = -1; // its position as written, once keyword arguments have been moved
 };
 
 class CallExpr : public Expr {
@@ -325,6 +351,16 @@ public:
     Expr* callee;
     std::vector<CallArg> args;
     FuncDecl* instance = nullptr; // set by the type checker: the copy of a generic function or method it calls
+    // Set by the type checker when keyword arguments were moved: the argument indexes in the
+    // order they're evaluated (as written, then the defaults filled in between). Indexes past
+    // its end (defaults added at the end) come after, in order.
+    std::vector<size_t> evalOrder;
+    /// The argument indexes in evaluation order.
+    std::vector<size_t> argOrder() const {
+        std::vector<size_t> order = evalOrder;
+        for (size_t k = evalOrder.size(); k < args.size(); ++k) order.push_back(k);
+        return order;
+    }
     ALDER_NODE_CLASSOF(Call)
 };
 
@@ -352,7 +388,7 @@ public:
     SizedExpr(SourceSpan span, Expr* base, Expr* size) : Expr(NodeKind::Sized, span), base(base), size(size) {}
     Expr* base;           // a type name such as `int`
     Expr* size;           // null when it's a modifier
-    std::string modifier; // `ordered` or `unordered`: set{ordered}[int]()
+    std::string modifier; // `ordered` or `unordered`: set{ordered}[int](); `?` for `T?` as a type argument
     ALDER_NODE_CLASSOF(Sized)
 };
 
@@ -633,7 +669,8 @@ class WithStmt : public Stmt {
 public:
     explicit WithStmt(SourceSpan span) : Stmt(NodeKind::WithStmt, span) {}
     std::vector<WithItem> items;
-    bool isLock = false; // `lock a, b:` (§22): the objects are locked for the block
+    bool isLock = false;    // `lock a, b:` (§22): the objects are locked for the block
+    bool lockFinal = false; // `lock final a, b:`: for reading only (others may read too)
     BlockStmt* body = nullptr;
     ALDER_NODE_CLASSOF(WithStmt)
 };
@@ -657,6 +694,15 @@ public:
     DeferStmt(SourceSpan span, Stmt* body) : Stmt(NodeKind::DeferStmt, span), body(body) {}
     Stmt* body; // a simple statement, run when the enclosing block is left
     ALDER_NODE_CLASSOF(DeferStmt)
+};
+
+/// `del p, q`: frees memory from `alloc` (unsafe code), like C++'s `delete[]`. Objects aren't
+/// deleted this way: they're freed when nothing refers to them (running their `__del__`).
+class DelStmt : public Stmt {
+public:
+    DelStmt(SourceSpan span, std::vector<Expr*> targets) : Stmt(NodeKind::DelStmt, span), targets(std::move(targets)) {}
+    std::vector<Expr*> targets;
+    ALDER_NODE_CLASSOF(DelStmt)
 };
 
 // ============================================================================

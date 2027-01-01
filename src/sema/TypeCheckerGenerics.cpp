@@ -472,6 +472,7 @@ void TypeChecker::unify(const Type* pattern, const Type* actual, Bindings& b, co
 
 bool TypeChecker::inferTypeArgs(CallExpr* call, const Signature& sig, const std::vector<TypeParam>& params, Bindings& b,
                                 const std::string& calleeName) {
+    if (!placeArgs(call, sig, calleeName)) return false;
     std::vector<std::pair<const Symbol*, const Type*>> conflicts;
     size_t n = std::min(call->args.size(), sig.params.size());
     auto literalLike = [&](Expr* e) {

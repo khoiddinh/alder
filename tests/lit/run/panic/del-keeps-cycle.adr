@@ -1,0 +1,27 @@
+# In a cycle being freed, a `__del__` can't keep another part of it alive either.
+#
+# RUN: %alderc %s -o %t
+# RUN: %exitcode %t 2>&1 | %FileCheck %s
+
+class Node:
+    other: Node? = none
+
+    fn __del__(self):
+        match self.other:
+            case none:
+                pass
+            case o:
+                keep.append(o)
+
+keep: list[Node] = []
+
+fn main() -> void:
+    a = Node()
+    b = Node()
+    a.other = b
+    b.other = a
+    print("dropping")
+
+# CHECK: dropping
+# CHECK-NEXT: panic: a `__del__` kept a `Node` alive while its cycle was being freed (it stored it where it's still used)
+# CHECK:      exit code: 101

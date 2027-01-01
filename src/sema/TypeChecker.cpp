@@ -505,6 +505,20 @@ void TypeChecker::checkCondition(Expr* cond, const char* what) {
 void TypeChecker::checkStmt(Stmt* stmt) {
     switch (stmt->kind()) {
     case NodeKind::Block: return checkBlock(cast<BlockStmt>(stmt));
+    case NodeKind::DelStmt:
+        for (Expr* target : cast<DelStmt>(stmt)->targets) {
+            const Type* t = synth(target);
+            if (t->isError()) continue;
+            if (t->is(TypeKind::Ptr)) {
+                requireUnsafe(target->span, "`del`");
+                continue;
+            }
+            auto err = diags_.error(target->span, "`del` frees memory from `alloc`, but this is " + quoted(t));
+            if (!t->isPlainScalar())
+                err.note("values like this are freed when nothing refers to them any more")
+                    .help("to run code when an object is freed, give its class a `__del__`");
+        }
+        return;
     case NodeKind::ExprStmt: {
         Expr* e = cast<ExprStmt>(stmt)->expr;
         const Type* t = synth(e);
@@ -1201,7 +1215,21 @@ void TypeChecker::checkWith(WithStmt* stmt) {
                                              quoted(t))
                 .help("values such as numbers and structs are copied, so other threads never see this one");
         }
+        // `lock final xs:` holds `xs` for reading: it can't be changed through its name in the
+        // block (through another name, that's a panic).
+        std::vector<std::pair<Symbol*, bool>> readOnly;
+        if (stmt->lockFinal)
+            for (WithItem& item : stmt->items)
+                if (auto* name = dyn_cast<NameExpr>(item.value); name && name->symbol) {
+                    readOnly.push_back({name->symbol, name->symbol->readOnly});
+                    name->symbol->readOnly = true;
+                    lockFinalHeld_.push_back(name->symbol);
+                }
         checkBlock(stmt->body);
+        for (auto& [sym, was] : readOnly) {
+            sym->readOnly = was;
+            lockFinalHeld_.pop_back();
+        }
         return;
     }
     for (WithItem& item : stmt->items) {

@@ -66,6 +66,12 @@ public:
     const ConstValue* constValue(Symbol* sym);
     /// The label of a `perftime("label")` call (checked to be a constant string).
     const std::string& perftimeLabel(const CallExpr* call) const { return perftimeLabels_.at(call); }
+    /// An `atomic` operation's memory order (the `atomic` module's constants: 0 `RELAXED` to
+    /// 4 `SEQ_CST`); nullopt for any other call.
+    std::optional<int> atomicOrder(const CallExpr* call) const {
+        auto it = atomicOrders_.find(call);
+        return it == atomicOrders_.end() ? std::nullopt : std::optional<int>(it->second);
+    }
 
     /// A function's parameter and return types (computed during checking; cached).
     const Signature& signature(FuncDecl* fn);
@@ -100,9 +106,14 @@ private:
     // ---- class rules (TypeCheckerClasses.cpp) ----
     /// Overrides, interface conformance and field defaults, then `checkInitializer`.
     void checkClassRules(ClassDecl* cls);
+    void checkDel(ClassDecl* cls, FuncDecl* del);
     /// `__init__` sets every field (and calls the base `__init__`) before using `self`.
     void checkInitializer(ClassDecl* cls, FuncDecl* init);
     /// An override or interface implementation raises no error its base method doesn't cover.
+    /// An override or interface method is called through the other's signature too, so its
+    /// parameter names (keyword arguments) and defaults must be the same.
+    void checkSameParams(FuncDecl* fn, const Signature& sig, FuncDecl* other, const Signature& otherSig,
+                         const std::string& where);
     void checkRaisesSubset(FuncDecl* fn, const Signature& sig, FuncDecl* base, const Signature& baseSig,
                            const std::string& what);
     void checkFunction(FuncDecl* fn, Symbol* ownerType);
@@ -142,6 +153,10 @@ private:
     const Type* synthUnary(UnaryExpr* un);
     const Type* synthList(ListLiteralExpr* list, const Type* expectedElem);
     const Type* synthCall(CallExpr* call);
+    const Type* synthCallOf(CallExpr* call);
+    /// Moves keyword arguments (`f(b=1)`) to their parameters' places, filling the gaps before
+    /// them with defaults. False after reporting a wrong name or a parameter given twice.
+    bool placeArgs(CallExpr* call, const Signature& sig, const std::string& calleeName);
     const Type* synthBuiltinCall(CallExpr* call, Symbol* builtin);
     const Type* synthConversion(CallExpr* call, const Type* target);
     const Type* synthConstruct(CallExpr* call, Symbol* type);
@@ -254,6 +269,7 @@ private:
     ASTContext* ast_ = nullptr;
     SymbolTable* symbolTable_ = nullptr;
     std::unordered_set<const Expr*> badDefaults_; // defaults whose own check failed: not checked again at calls
+    std::unordered_set<const CallExpr*> placed_;  // calls whose keyword arguments found their parameters
     std::unordered_map<const Symbol*, std::vector<Symbol*>> constraints_;
     std::map<std::pair<const void*, std::vector<const Type*>>, Node*> instances_; // generic decl + args → copy
     std::unordered_map<const Symbol*, std::pair<Symbol*, std::vector<const Type*>>> instanceArgs_;
@@ -278,7 +294,8 @@ private:
     };
     mutable std::unordered_map<const Type*, InferredThread> inferredThreads_;
     mutable std::vector<std::pair<const Type*, const Type*>> inferredFlows_; // into types that list errors
-    bool inferThreadErrors_ = false;                                         // a local variable's type is being read
+    std::vector<const Symbol*> lockFinalHeld_; // names a `lock final` block holds for reading
+    bool inferThreadErrors_ = false;           // a local variable's type is being read
     /// The same type, where an inferred thread type stands for any thread type with the same
     /// result (and is tied to it: see InferredThread).
     bool sameUpToInferred(const Type* a, const Type* b) const;
@@ -358,6 +375,8 @@ private:
     void checkErrorMatch(MatchStmt* match, const std::vector<std::pair<const Type*, SourceSpan>>& cases);
     const Expr* forIterable_ = nullptr; // the `for` iterable being checked: only it may be `range(...)`
     std::unordered_map<const CallExpr*, std::string> perftimeLabels_;
+    std::unordered_map<const CallExpr*, int> atomicOrders_;
+    const Type* checkAtomic(CallExpr* call, const std::string& op);
     const Expr* withItem_ = nullptr; // the `with` item being checked: only it may be `perftime(...)`
 };
 

@@ -1,7 +1,8 @@
 # Locking costs nothing in a program that never spawns: no lock, share or flag checks. In one
 # that does, a `final` global is read without a lock, a statement that writes a global takes
-# the globals' lock for writing and one that reads it for reading, and the statement's locks
-# are given back before calling other code.
+# the globals' lock for writing, one that reads a number from it reads without a lock (checking
+# the lock word's version before and after), and the statement's locks are given back before
+# calling other code.
 #
 # Instrumentation changes the IR text this checks:
 # UNSUPPORTED: asan, tsan
@@ -60,7 +61,10 @@ fn main() -> void:
 # CHECK:       call void @alder_lock_globals(i32 1)
 # CHECK:       ret void
 # CHECK-LABEL: define internal i64 @alder.read(
-# CHECK:       call void @alder_lock_globals(i32 0)
+# CHECK-NOT:   call void @alder_lock_globals
+# CHECK:       load atomic i32, ptr @alder_globals_lock acquire
+# CHECK:       fence acquire
+# CHECK:       load atomic i32, ptr @alder_globals_lock monotonic
 # CHECK:       ret i64
 # CHECK-LABEL: define internal i64 @alder.twice(
 # CHECK:       call void @alder_lock_release_to

@@ -1,0 +1,46 @@
+# `lock final x:` holds `x` for reading: writers wait, other readers don't, so the block sees
+# one state of `x` (here, `a + b` never changes while another thread moves values between
+# them inside `lock x:` blocks). Plain reads take no lock, but each sees `x` before or after
+# a whole write. Several `lock final` blocks run at once.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+class Account:
+    a: int = 1000
+    b: int = 0
+
+fn mover(acct: Account, n: int):
+    for i in range(n):
+        lock acct:
+            acct.a -= 1
+            acct.b += 1
+        lock acct:
+            acct.b -= 1
+            acct.a += 1
+
+fn checker(acct: Account, n: int) -> int:
+    bad = 0
+    for _ in range(n):
+        lock final acct:
+            if acct.a + acct.b != 1000:
+                bad += 1
+        x = acct.a # one read: always a whole number of moves
+        if x < 0 or x > 1000:
+            bad += 1
+    return bad
+
+fn main() -> void:
+    acct = Account()
+    bad = 0
+    with threads:
+        spawn mover(acct, 20000)
+        spawn mover(acct, 20000)
+        hs: list[thread[int]] = []
+        for _ in range(4):
+            hs.append(spawn checker(acct, 20000))
+        for h in hs:
+            bad += h.join()
+    print(acct.a, acct.b, bad)
+
+# CHECK: 1000 0 0
+# CHECK: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

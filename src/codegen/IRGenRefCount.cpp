@@ -395,6 +395,9 @@ public:
         switch (s->kind()) {
         case NodeKind::Block: return block(cast<BlockStmt>(s));
         case NodeKind::ExprStmt: return expr(cast<ExprStmt>(s)->expr);
+        case NodeKind::DelStmt:
+            for (Expr* t : cast<DelStmt>(s)->targets) expr(t);
+            return;
         case NodeKind::AssignStmt: {
             auto* a = cast<AssignStmt>(s);
             if (auto* name = dyn_cast<NameExpr>(a->target)) {
@@ -522,7 +525,8 @@ public:
         case NodeKind::Call: {
             auto* call = cast<CallExpr>(e);
             if (auto* member = dyn_cast<MemberExpr>(call->callee)) expr(member->base);
-            for (CallArg& a : call->args) {
+            for (size_t k : call->argOrder()) { // as codegen evaluates them
+                CallArg& a = call->args[k];
                 if (auto* name = dyn_cast<NameExpr>(a.value); name && a.isRef) out_.refPassed.insert(name->symbol);
                 expr(a.value);
             }

@@ -123,7 +123,7 @@ big = int(small)            # converting between sizes is explicit
 narrow = int{32}(big)
 ```
 
-Literals take on whatever size the context expects (`pixels` above), and so does arithmetic on literals alone (`mask: uint{64} = 1 << 63`, `hour: int{32} = 60 * 60`), which must fit. Mixed-size arithmetic like `small + big` is an error until you convert one side. Integer overflow in `+`, `-`, `*`, negation and `MIN / -1` **panics** in debug builds (`-O0`, "integer overflow: the result of `+` doesn't fit `int{8}`") and wraps in optimised builds. Converting to a smaller size (`int{8}(x)`) always wraps, and a float converts to an integer by dropping the fraction; shifts drop the bits shifted out.
+Literals take on whatever size the context expects (`pixels` above), and so does arithmetic on literals alone (`mask: uint{64} = 1 << 63`, `all: uint{64} = ~0`, `hour: int{32} = 60 * 60`), which must fit. Mixed-size arithmetic like `small + big` is an error until you convert one side. Integer overflow in `+`, `-`, `*`, negation and `MIN / -1` **panics** in debug builds (`-O0`, "integer overflow: the result of `+` doesn't fit `int{8}`") and wraps in optimised builds. Converting to a smaller size (`int{8}(x)`) always wraps, and a float converts to an integer by dropping the fraction; shifts drop the bits shifted out.
 
 > **Design note.** Python has a single `int`, and most Alder code should too. Widths are an opt-in modifier rather than a zoo of names (`i32`, `u8`, …), so they stay out of your way until you need them.
 
@@ -379,8 +379,9 @@ A `.` after an integer only starts a fraction when a digit follows, so `1.bits` 
 | Conditional | `a if cond else b` (only the chosen side is evaluated) |
 | Membership | `x in c`, `x not in c` for maps (keys), sets, lists and strings (substrings) |
 | Shifts | `<<`, `>>` (arithmetic), `>>>` (logical); shifting by a negative amount or by the type's width or more panics |
+| Bitwise | `&` (and), `\|` (or), `^` (exclusive or) on two integers of the same type; `~x` flips every bit (`-x - 1`, as in Python) |
 | Assignment | `=` (targets: variable, `a[i]`, `obj.field`) |
-| Compound assignment | `+= -= *= /= %= <<= >>= >>>=` |
+| Compound assignment | `+= -= *= /= %= <<= >>= >>>= &= \|= ^=` |
 | Member | `obj.field`, `obj.method(...)`, `Class.static_member` |
 
 Classes can define these operators for their own types with [dunder methods](#dunder-methods).
@@ -391,18 +392,21 @@ Classes can define these operators for their own types with [dunder methods](#du
 
 | Level | Operators |
 |---|---|
-| 8 | call `f()`, indexing `a[i]`, views `a{i:j}`, member `a.b` |
-| 7 | `not`, unary `-` |
-| 6 | `*`, `/` |
-| 5 | `+`, `-` |
-| 4 | `<<`, `>>`, `>>>` |
+| 11 | call `f()`, indexing `a[i]`, views `a{i:j}`, member `a.b` |
+| 10 | `not`, unary `-`, `~` |
+| 9 | `*`, `/`, `%` |
+| 8 | `+`, `-` |
+| 7 | `<<`, `>>`, `>>>` |
+| 6 | `&` |
+| 5 | `^` |
+| 4 | `\|` |
 | 3 | `<`, `<=`, `>`, `>=`, `==`, `!=` (chainable) |
 | 2 | `and` |
 | 1 | `or` |
 | 0 | `a if c else b` |
 | — | `=` (a statement, not an operator) |
 
-Binary operators group left to right (`a - b - c` is `(a - b) - c`). `not` binds as tightly as unary minus, so `not a == b` means `(not a) == b`; write `not (a == b)` (or `a != b`) to negate a comparison.
+Binary operators group left to right (`a - b - c` is `(a - b) - c`). As in Python, the bitwise operators bind tighter than comparisons, so `x & mask == 0` means `(x & mask) == 0`. `not` binds as tightly as unary minus, so `not a == b` means `(not a) == b`; write `not (a == b)` (or `a != b`) to negate a comparison.
 
 Comparisons chain as in Python: `0 <= i < len(xs)` means `0 <= i and i < len(xs)`, and each middle operand is evaluated only once. Any mix of the six comparison operators can chain (`a < b == c`); parentheses break a chain (`(a < b) < c` compares a `bool`).
 
@@ -432,9 +436,13 @@ fn greet(name: string, greeting: string = "hello", times: int = 1):
 
 greet("ann")                     # greeting "hello", times 1
 greet("bo", "hey", 3)
+greet("cy", times=2)             # a keyword argument: greeting stays "hello"
+greet(times=2, name="dee")       # any order
 ```
 
-A default is evaluated **at each call** that leaves the argument out, as if the caller had written it. So `fn f(xs: list[int] = [])` gets a fresh list every time, unlike Python's shared default. Defaults can use constants, globals and other functions, but not the function's other parameters. Only trailing parameters can have them, and `ref` parameters can't. *(Keyword arguments, `greet("ann", times=2)`, are planned in §25.)*
+A default is evaluated **at each call** that leaves the argument out, as if the caller had written it. So `fn f(xs: list[int] = [])` gets a fresh list every time, unlike Python's shared default. Defaults can use constants, globals and other functions, but not the function's other parameters. Only trailing parameters can have them, and `ref` parameters can't.
+
+**Keyword arguments** (`name=value`) work as in Python, for any parameter of a function, method, generic function or constructor (struct fields included: `Point(y=2, x=1)`), and in `spawn f(...)`. They come after the positional arguments; a parameter given twice, a name the function doesn't have, or a required parameter left out is a compile error. A `ref` parameter is passed as `out=ref x`. Builtins like `print` and `len` don't take them. Arguments are evaluated in the order they're written, as in Python (`f(b=g(), a=h())` calls `g` first); defaults left out between them are evaluated after.
 
 > **Design note.** Inference stops at function boundaries, as in Rust, Go and Swift. Signatures document the code, keep error messages local, and keep compilation fast.
 
@@ -794,6 +802,7 @@ Define these to plug your class into the language:
 | `__getitem__(self, i)`, `__setitem__(self, i, v)` | `x[i]`, `x[i] = v` |
 | `__len__(self) -> int` | `len(x)` |
 | `__copy__(final self) -> ClassName` | `copy(x)` and `copy` parameters, also for objects inside copied lists and maps (default: deep copy of every field, keeping shared objects shared) |
+| `__del__(self)` | runs when the object is freed (see below) |
 
 ```python
 class Vec:
@@ -809,6 +818,29 @@ class Vec:
 
 print(Vec(1.0, 2.0) + Vec(3.0, 4.0))     # (4.0, 6.0)
 ```
+
+**`__del__`** runs when an object is freed, so a class can let go of what reference counting doesn't manage: raw memory, a file descriptor, a handle from C.
+
+```python
+class Buffer:
+    data: ptr[uint{8}]
+
+    unsafe fn __init__(self, n: int):
+        self.data = alloc[uint{8}](n)
+
+    unsafe fn __del__(self):
+        del self.data
+
+    fn __copy__(final self) -> Buffer:
+        panic("a Buffer can't be copied")
+```
+
+- It runs as soon as the last reference goes, as everything else is freed: at the end of a scope, when a list drops the object, when a `region:` block ends. An object in a cycle is freed by the cycle collector, which runs every `__del__` in the cycle before breaking it, so each sees the others whole. When the program ends, what's still alive is freed, so every `__del__` runs (except for what a running daemon thread holds).
+- It runs before the object's fields are released, so they can be used. A subclass's `__del__` runs first, then its base class's, without being called (like C++ destructors, not Python's).
+- It takes only `self`, returns nothing, can't raise, and can't be called. A struct can't have one, since a struct is copied freely.
+- It can't keep the object alive: storing `self` (or, in a cycle being freed, another part of the cycle) where it's still used panics.
+- A class with a `ptr` field and a `__del__` must define `__copy__`, since a copied pointer would be freed twice.
+- A shared object (one other threads could see) is freed a little after its last reference goes, once no thread can still be reading it, and its `__del__` runs on whichever thread frees it.
 
 > **Design note.** Single inheritance plus interfaces (the Java/C#/Swift model) avoids Python's multiple-inheritance diamonds. It gives a simple, fast object layout (base fields first, so an upcast costs nothing) while still letting a class be "many things".
 
@@ -1276,18 +1308,20 @@ xs.clear()              # remove everything
 ```python
 s = "  hello, world "
 s.strip()                  # "hello, world"   (also lstrip, rstrip: whitespace)
+"xxhixx".strip("x")        # "hi": any of these characters instead
 s.split(",")               # ["  hello", " world "]
-"a b\tc".words()           # ["a", "b", "c"]: split on runs of whitespace
+"a b\tc".split()           # ["a", "b", "c"]: split on runs of whitespace (also words())
 "x\ny\n".lines()           # ["x", "y"]
 ", ".join(["a", "b"])      # "a, b"
 s.find("o")                # 6, the first index; -1 if absent (also rfind)
+s.find("o", 7)             # 10: the first at or after index 7
 s.count("l")               # 3
 s.replace("world", "you")  # "  hello, you "
 s.startswith("  he")       # true (also endswith)
 "Hi".upper()               # "HI" (also lower; ASCII letters)
 "42".isdigit()             # true (also isalpha, isalnum, isspace)
 ```
-These are methods of `string`, written in Alder in the standard library (`std/builtins.adr`). Strings can't be changed, so each returns a new string. Indexes count characters, not bytes. `sub in s` says whether `sub` occurs. *(`split()` with no separator is planned in §25; until then `words()` splits on whitespace.)*
+These are methods of `string`, written in Alder in the standard library (`std/builtins.adr`). Strings can't be changed, so each returns a new string. Indexes count characters, not bytes. `sub in s` says whether `sub` occurs.
 
 ### Ranges
 ```python
@@ -1318,7 +1352,7 @@ The rest is in the `math` module (`from math import sqrt`, or `import math` and 
 | `math` | `sqrt`, `pow`, `floor`, `ceil`, `PI`, `E`, `TAU`, `gcd`, `lcm`, `clamp`, `radians`, `degrees` |
 | `gc` | `gc_collect()`: run the cycle collector now |
 | `perf` | `perftime("label")` for `with perftime(...):` |
-| `atomic` | *(planned)* `load`, `store`, `swap`, `cas`, `add`, `sub` and the memory orders `RELAXED` … `SEQ_CST`, for lock-free code (`unsafe` only) |
+| `atomic` | `load`, `store`, `swap`, `cas`, `add`, `sub` and the memory orders `RELAXED` … `SEQ_CST`, for lock-free code (`unsafe` only) |
 
 Using one of these names without importing it is an error that says which module it's in.
 
@@ -1499,9 +1533,9 @@ An error raised inside a region is copied out of the arena as it leaves, so `exc
 
 ### `unsafe` code
 
-Raw memory (`ptr[T]`, `alloc`, `free`) exists for the standard library and for calling C. **Regular Alder code never needs it.** It's only allowed inside `unsafe fn` or `unsafe:` blocks (and in std): `alloc`, `free`, indexing a pointer, pointer arithmetic, `ptr[U](p)` and calls to `extern fn` or `unsafe fn` are errors anywhere else, and only an `unsafe fn` can take or return a pointer.
+Raw memory (`ptr[T]`, `alloc`, `del`) exists for the standard library and for calling C. **Regular Alder code never needs it.** It's only allowed inside `unsafe fn` or `unsafe:` blocks (and in std): `alloc`, `del`, indexing a pointer, pointer arithmetic, `ptr[U](p)` and calls to `extern fn` or `unsafe fn` are errors anywhere else, and only an `unsafe fn` can take or return a pointer.
 
-A pointer is just an address, as in C: there are no ownership rules, and freeing memory is up to you. (Tracking owners would mean unique, shared and weak pointer kinds; for memory that manages itself, use a list.) Two tools make cleanup easy:
+A pointer is just an address, as in C: there are no ownership rules, and freeing memory is up to you. **`del p`** frees what `alloc` gave, like C++'s `delete[]` (`del p, q` frees both). It doesn't release what the slots hold: empty them first (`p[i] = none` for `alloc[T?]`). `del` is only for pointers: objects, lists and the rest are freed when nothing refers to them any more, running their class's `__del__`, so there's nothing to delete by hand. (Tracking owners would mean unique, shared and weak pointer kinds; for memory that manages itself, use a list.) Two tools make cleanup easy:
 
 **Scoped allocations** are freed automatically when their block is left, by any path:
 ```python
@@ -1519,12 +1553,12 @@ unsafe fn sum_squares(n: int) -> int:
 ```python
 unsafe fn first_square(n: int) -> int:
     p = alloc[int](n)
-    defer free(p)               # runs however the function exits
+    defer del p               # runs however the function exits
     p[0] = n * n
     return p[0]
 ```
 
-`alloc[T](n)` gives zeroed memory, and panics if `n` is negative. Pointer arithmetic works in elements: `p + 4`, `p - 1`, and `q - p` is how many elements apart they are.
+`alloc[T](n)` gives zeroed memory, and panics if `n` is negative (`alloc[T?](n)` starts every slot as `none`). Pointer arithmetic works in elements: `p + 4`, `p - 1`, and `q - p` is how many elements apart they are.
 
 **Debug builds** (`-O0`) check every pointer use at run time: an access outside the allocation it points into, a use after free, freeing twice, or freeing a pointer that isn't the start of an allocation all panic instead of corrupting memory. Optimised builds don't check.
 
@@ -1535,7 +1569,7 @@ unsafe fn first_square(n: int) -> int:
 | Reference counting | nothing | count updates on assignments; calls are free | automatic |
 | Cycle collector | nothing | occasional scan of objects that can hold references | automatic |
 | `region:` | one block keyword | near zero; bulk free | escapes are compile errors |
-| `unsafe` + `ptr` | std / C interop only | zero | debug-build runtime checks; scoped `with` and `defer` for cleanup |
+| `unsafe` + `ptr` | std / C interop only | zero | debug-build runtime checks; `del`, with scoped `with` and `defer` for cleanup |
 
 > **Design note.** Reference counting gives Python's "objects are references, memory just works" model with predictable, pause-free freeing. The opt-in tools give control exactly where it's needed, and each comes with a compile-time check so it can't silently corrupt memory.
 
@@ -1632,13 +1666,13 @@ Anything passed to `spawn`, plus every global variable and every `static` field,
 
 **`final` and `const` values are the exception.** They can never change, so threads read them with **no locking at all**. Use them for large read-only data such as dictionaries, lookup tables and configuration.
 
-- **Each statement is atomic** over the shared objects it touches:
+- **Each statement that writes is atomic** over the shared objects it touches:
   ```python
   counts[i] = counts[i] + 1      # can't lose updates, even with 8 threads doing it
   ```
-  The lock is held only for the statement's own reads and writes: it's given back while a function the statement calls runs, so a lock is never held while other code runs. A statement is atomic up to and between its calls (in `counts[i] = counts[i] + f()`, another thread can change `counts[i]` while `f` runs); use `lock x:` to make it all one step. The list methods (`append`, `pop`, `insert` and the rest) are each one step.
-- **Many threads can read an object at once.** A statement that only reads a shared object takes its *read* lock, which other readers share; a statement that writes to an element, a field or a global takes the objects it touches for writing, and has them alone. Readers don't slow each other down: 8 threads reading one list run about 4× faster than one.
-- **For multi-statement logic, use `lock x:`** to hold `x` for writing across the block:
+  A statement that writes to an element, a field or a global takes the objects it touches for writing, and has them alone. Its locks are held only for its own reads and writes: they're given back while a function the statement calls runs, so a lock is never held while other code runs. A statement is atomic up to and between its calls (in `counts[i] = counts[i] + f()`, another thread can change `counts[i]` while `f` runs); use `lock x:` to make it all one step. The list methods (`append`, `pop`, `insert` and the rest) are each one step.
+- **Reads take no lock.** Reading a field, a list element, a length or a global checks the object's version before and after, and reads again if a writer was at work, so each read sees the object before or after a whole write statement or `lock` block, never halfway. Any number of threads read at full speed: 8 threads summing one shared list run within about 2.5× of C++ reading with no lock at all. An object read out of a shared one is counted inside the check, and a shared object whose count drops to zero isn't freed until every thread has passed a point where it holds nothing uncounted (a loop step or a function call), so a reader never gets a freed object. Map and set lookups, and fields holding optionals, structs or tuples, still take a shared read lock (cheap, and readers don't wait for each other). A statement that only reads isn't one step: `a[i] + a[j]` reads twice and may see a write between them; use `lock final` for that.
+- **For multi-statement logic, use `lock x:`** to hold `x` for writing across the block (readers and other writers wait):
   ```python
   lock stock:
       if stock[i] > 0:
@@ -1647,6 +1681,12 @@ Anything passed to `spawn`, plus every global variable and every `static` field,
       ...
   ```
   `lock x:` locks only when `x` is shared; on an object no other thread can see, it costs one check. `lock` takes objects that can change (class instances, lists, maps, sets); `with` doesn't lock.
+- **For several reads that must agree, use `lock final x:`**, which holds `x` for reading: writers wait until the block ends, other `lock final` blocks don't, and `x` can't be changed through its name inside it (through another name, that's a panic):
+  ```python
+  lock final acct:
+      total = acct.checking + acct.savings   # both from the same state
+  ```
+  A writer waiting for `lock final` blocks to end makes new ones wait behind it, so readers can't starve it.
 - **Channels** connect producers and consumers. They grow as needed, so `send` never waits; `recv()` waits for a value and returns `none` once the channel is closed and empty, and sending on a closed channel panics:
   ```python
   ch = channel[int]()
@@ -1665,7 +1705,50 @@ with threads:
     a = spawn crunch(data)        # data is copied for this thread; data itself stays unshared
 ```
 
-**Atomics** *(planned)* for building lock-free structures in `unsafe` code come from the std's `atomic` module (`import atomic`, or `from atomic import load, cas`): `atomic.load(x, order)`, `atomic.store(x, v, order)`, `atomic.swap(x, v, order)`, `atomic.cas(x, expected, new, order)` (returns whether it swapped), `atomic.add`/`atomic.sub` (return the old value). They work on `int`, `bool` and `ptr[T]` fields and pointer targets. `order` is one of the module's constants `RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST`; it may be left out, meaning `SEQ_CST`. A misspelled order is a compile error, and so is an order that makes no sense for the operation (`RELEASE` on a `load`). (Turning automatic locking off for a lock-free structure needs a way to mark it; that waits for attributes, see the plan's TODO.)
+**Atomics** for building lock-free structures in `unsafe` code come from the std's `atomic` module (`import atomic`, or `from atomic import load, cas`):
+
+```python
+import atomic
+
+class Counter:
+    hits: int = 0
+    busy: bool = false
+
+unsafe fn record(c: Counter):
+    atomic.add(c.hits, 1, atomic.RELAXED)                 # no lock: one instruction
+    while not atomic.cas(c.busy, false, true, atomic.ACQUIRE):
+        pass                                              # a spin lock
+    ...
+    atomic.store(c.busy, false, atomic.RELEASE)
+```
+
+- `atomic.load(x, order)`, `atomic.store(x, v, order)`, `atomic.swap(x, v, order)` (returns the value before), `atomic.cas(x, expected, new, order)` (returns whether it swapped), `atomic.add`/`atomic.sub` (return the value before).
+- `x` is a field of an object, a static field, or what a pointer points at (`p[i]`), holding an integer (any size), a `bool` or a `ptr[T]`; `add` and `sub` take integers only. A local variable or a list element is an error: no other thread can see the first, and a list's elements move when it grows.
+- `order` is one of the module's constants `RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST`, and may be left out (`SEQ_CST`). It must be a constant, and one that makes sense for the operation: a load is `RELAXED`, `ACQUIRE` or `SEQ_CST`, a store `RELAXED`, `RELEASE` or `SEQ_CST`. A `cas` that fails only reads, with the order's reading half.
+- Each is one LLVM atomic instruction on the field itself, with no automatic lock around it. Writing through a pointer (`p[i] = x`) writes no object, so it doesn't lock the objects it reaches the pointer through, and number, `bool` and pointer fields are read without locks: a structure whose shared fields change only through `atomic` takes no locks at all. A reference stored through a pointer is shared, since any thread may read it from there. Ordinary statements that write the same field still lock the object, but an atomic operation doesn't wait for them, so a field is best changed either only atomically or only by ordinary statements.
+
+**Lock-free queues** come from the std's `lockfree` module, written this way. `SpscQueue[T](capacity)` is for exactly one thread putting values in and one taking them out: `q.push(v)` returns `false` if it's full, `q.pop()` returns `none` if it's empty, `len(q)` is a snapshot. Neither side ever waits for a lock, so it's the fastest way to stream values from one thread to another; with more threads on either side, use a `channel[T]`. The queue's `__del__` frees its memory and whatever is still in it.
+
+```python
+from lockfree import SpscQueue
+
+fn produce(q: SpscQueue[string]):
+    for i in range(1000):
+        while not q.push(str(i)):
+            pass                       # full: try again
+
+fn consume(q: SpscQueue[string]) -> int:
+    total = 0
+    got = 0
+    while got < 1000:
+        match q.pop():
+            case none:
+                pass                   # empty: try again
+            case s:
+                total += len(s)
+                got += 1
+    return total
+```
 
 **Rules the compiler enforces:** objects from a `region:` can't be passed to `spawn` (regions belong to one thread) unless the parameter is `copy`.
 
@@ -1674,7 +1757,7 @@ with threads:
 - A program that never uses `spawn` compiles exactly as if threads didn't exist. In one that does, objects that **never** reach another thread are counted as before, with no locks and no atomics; each access to an object's contents first checks one flag (a load and a branch), and calls give back a lock the statement may hold.
 - When an object is passed to `spawn` or stored in something shared, it (and everything it holds) is marked **shared** before another thread can see it. Shared objects use atomic counting and a lock, and from then on every access to them pays that cost, including from the thread that created them.
 - Per-statement locking can't prevent *logic* races that span several statements (check now, act later); use `lock x:` for those.
-- Each read of a shared object costs a lock and an unlock: a few nanoseconds, with no waiting while other threads only read. A loop that reads a shared list is several times slower than one reading private data (a `copy` parameter, or a `final` global, which needs no lock), though it still speeds up with more threads. Writes wait for readers and for each other.
+- A read from a shared object costs a check of its version before and after (two loads and a compare), with no writes, so readers never slow each other down; reading an object out of one also counts it, with a memory fence. A write takes a lock. Map lookups take a read lock (a few nanoseconds). Each loop step and function call in a program that spawns also counts down a per-thread number; every 128 of them the thread marks itself as holding nothing uncounted and, if it has dropped shared objects and a millisecond has passed, frees those every thread has moved past. Nothing ever stops the other threads: a thread that's behind only makes frees wait. A shared list's buffer that an `append` outgrows is kept until the list goes, for readers still looking at it (at most as much again as the list).
 - Locks are taken in address order, so statements can't deadlock. In the rare case a statement needs, in the opposite order, two objects another thread's statement is using, it gives its locks back and takes them again in order; another thread may change them in between. `lock a, b:` takes both in order and can't deadlock; nested `lock` blocks taking the same objects in opposite orders can.
 
 > **Design note.** Threads are *structured* (they always belong to a block or to the program), so none can leak or be forgotten, and *shared by default with automatic locking*, so you get Python's "just share it" feel without data races. You never meet Rust-style move or borrow rules. The cost falls only on objects that are actually shared.
@@ -1855,6 +1938,6 @@ fn main() -> int:
 | Views | `xs{a:b}` zero-copy `view[T]`; `[]` slices still copy | `std::span` speed with Python defaults |
 | Performance | automatic inlining, devirtualisation, stack allocation, RC optimisation; `with perftime(...)` | fast by default, manual control when asked |
 | Memory | refcounting + cycle collector | Python semantics, predictable, no pauses |
-| Manual memory | `region:`, `unsafe` (raw pointers, `with`/`defer` cleanup, debug checks) | control where it matters |
+| Manual memory | `region:`, `unsafe` (raw pointers freed with `del`, `with`/`defer` cleanup, debug checks) | control where it matters |
 | Threads | structured `with threads:`, `spawn`, auto-locking | Python ease, no data races, no move/borrow rules |
 | Std library | written in Alder over a small C core via `extern fn` | builtins aren't compiler special cases |

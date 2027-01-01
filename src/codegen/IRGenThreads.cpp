@@ -16,6 +16,7 @@
 // the way out of an error). A program that never spawns gets none of this.
 #include "codegen/IRGen.h"
 
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/Support/SaveAndRestore.h>
 
 namespace alder {
@@ -26,7 +27,7 @@ using llvm::isa;
 
 namespace {
 constexpr uint32_t kKindThread = 9, kKindChannel = 10;
-constexpr uint32_t kObjShared = 1u << 1, kObjFrozen = 1u << 2;
+constexpr uint32_t kObjShared = 1u << 1, kObjFrozen = 1u << 2, kObjImmortal = 1u << 3;
 } // namespace
 
 // ============================================================================
@@ -94,15 +95,15 @@ llvm::Value* IRGen::emitSpawn(SpawnExpr* spawn) {
 
     // The arguments, evaluated as for a call: borrowed, or (for `copy` parameters) the
     // thread's own copies, temporaries until the closure takes them.
-    std::vector<llvm::Value*> values;
-    for (size_t k = 0; k < call->args.size(); ++k) {
+    std::vector<llvm::Value*> values(call->args.size()); // evaluated in the order written
+    for (size_t k : call->argOrder()) {
         Expr* arg = call->args[k].value;
         const Type* paramType = sig.params[k];
         if (sig.modes[k] == ParamMode::Copy && isCounted(paramType)) {
-            values.push_back(emitCopyOf(arg, paramType));
-            addTemp(values.back(), paramType);
+            values[k] = emitCopyOf(arg, paramType);
+            addTemp(values[k], paramType);
         } else {
-            values.push_back(emitExprAs(arg, paramType));
+            values[k] = emitExprAs(arg, paramType);
         }
     }
 
@@ -268,6 +269,7 @@ void IRGen::emitChannelLoop(ForStmt* stmt) {
     llvm::BasicBlock* end = newBlock("chan.end");
     builder_.CreateBr(head);
     enter(head);
+    quiescent(); // each step
     llvm::Value* ok;
     llvm::Value* value = emitChannelRecv(ch, elem, &ok);
     builder_.CreateCondBr(ok, body, end);
@@ -326,7 +328,8 @@ void IRGen::emitLock(WithStmt* stmt) {
                                  builder_.CreateConstInBoundsGEP2_32(arrayTy, array, 0, static_cast<unsigned>(i)));
         llvm::Value* mark = fn_->lockMark;
         full.finish(); // the statement's own locks go back first
-        builder_.CreateCall(runtime(Runtime::LockBlock), {array, builder_.getInt64(objs.size())});
+        builder_.CreateCall(runtime(Runtime::LockBlock),
+                            {array, builder_.getInt64(objs.size()), builder_.getInt32(stmt->lockFinal ? 0 : 1)});
         fn_->scopes.back().lockedFrom = mark;
     }
     llvm::SaveAndRestore inside(fn_->lockMark, lockDepth());
@@ -345,7 +348,37 @@ llvm::Value* IRGen::lockDepth() {
 }
 
 void IRGen::startLocking() {
-    if (threaded_) fn_->lockMark = lockDepth();
+    if (!threaded_) return;
+    fn_->lockMark = lockDepth();
+    quiescent();
+}
+
+void IRGen::quiescent() {
+    if (!threaded_ || !fn_ || !fn_->lockMark) return;
+    // A countdown; the runtime announces the epoch (and now and then frees) when it runs out.
+    // Checking in less often is still safe: it only holds frees back a little.
+    llvm::Type* i32 = builder_.getInt32Ty();
+    auto* countdown = cast<llvm::GlobalVariable>(module_->getOrInsertGlobal("alder_quiescent_countdown", i32));
+    countdown->setThreadLocal(true);
+    llvm::Value* at = builder_.CreateThreadLocalAddress(countdown);
+    llvm::Value* left = builder_.CreateSub(builder_.CreateLoad(i32, at, "countdown"), builder_.getInt32(1));
+    builder_.CreateStore(left, at);
+    llvm::BasicBlock* call = newBlock("quiescent");
+    llvm::BasicBlock* next = newBlock("quiescent.done");
+    llvm::MDNode* rarely = llvm::MDBuilder(context_).createBranchWeights(1, 127);
+    builder_.CreateCondBr(builder_.CreateICmpSLE(left, builder_.getInt32(0)), call, next, rarely);
+    enter(call);
+    builder_.CreateCall(runtime(Runtime::Quiescent));
+    builder_.CreateBr(next);
+    enter(next);
+}
+
+bool IRGen::readsLockFree(const Type* type) {
+    return type->isPlainScalar() || type->is(TypeKind::Ptr) || readsLockFreeRef(type);
+}
+
+bool IRGen::readsLockFreeRef(const Type* type) {
+    return isCounted(type) && !type->is(TypeKind::Optional) && lower(type)->isPointerTy();
 }
 
 llvm::Value* IRGen::sharedTest(llvm::Value* obj, bool maybeNull) {
@@ -403,6 +436,15 @@ bool IRGen::writesShared(Stmt* stmt) {
     auto* assign = cast<AssignStmt>(stmt);
     if (assign->declares) return false;
     if (auto* name = dyn_cast<NameExpr>(assign->target)) return isGlobalSlot(name->symbol);
+    // Raw memory (`p[i] = x`, `p[i].x = y`) is no object's: the objects the statement reaches
+    // it through are only read.
+    Expr* target = assign->target;
+    while (auto* m = dyn_cast<MemberExpr>(target)) {
+        if (m->staticMember || !m->base->type || !m->base->type->isStruct()) break;
+        target = m->base; // a field of a struct is part of where the struct is
+    }
+    if (auto* index = dyn_cast<IndexExpr>(target); index && index->base->type && index->base->type->is(TypeKind::Ptr))
+        return false;
     return true; // an element or a field
 }
 
@@ -423,6 +465,118 @@ void IRGen::releaseLock() {
     enter(done);
 }
 
+bool IRGen::lockFreeReads() const { return threaded_ && fn_ && fn_->lockMark && !fn_->writes; }
+
+llvm::Value* IRGen::readGlobalLockFree(Symbol* sym, const Type* type, bool borrowed) {
+    if (!lockFreeReads() || !readsLockFree(type) || sym->storage != Storage::Var || !isGlobalSlot(sym)) return nullptr;
+    llvm::Value* slot = slots_.at(sym);
+    llvm::Value* value = lockFreeRead(
+        nullptr, [&] { return builder_.CreateLoad(lower(type), slot, sym->name); },
+        isCounted(type) ? std::function<void(llvm::Value*)>([&](llvm::Value* v) { emitRetain(v, type); }) : nullptr,
+        isCounted(type) ? std::function<void(llvm::Value*)>([&](llvm::Value* v) { emitRelease(v, type); }) : nullptr);
+    if (borrowed && isCounted(type)) addTemp(value, type); // the count is the statement's
+    return value;
+}
+
+llvm::Constant* IRGen::immortalObject() {
+    if (immortal_) return immortal_;
+    // Just a header, flagged immortal: counting it does nothing.
+    llvm::Constant* header =
+        llvm::ConstantStruct::get(headerTy_, {builder_.getInt64(1), llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                                              llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                                              llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                                              builder_.getInt32(kObjImmortal), builder_.getInt32(0)});
+    return immortal_ = new llvm::GlobalVariable(*module_, headerTy_, true, llvm::GlobalValue::PrivateLinkage, header,
+                                                "alder.immortal");
+}
+
+llvm::Value* IRGen::lockFreeRead(llvm::Value* obj, const std::function<llvm::Value*()>& load,
+                                 const std::function<void(llvm::Value*)>& own,
+                                 const std::function<void(llvm::Value*)>& undo) {
+    auto loadOwned = [&] {
+        llvm::Value* v = load();
+        if (own) own(v);
+        return v;
+    };
+    llvm::BasicBlock* join = newBlock("read.done");
+    std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> incoming;
+    llvm::BasicBlock* versioned = newBlock("read.shared");
+    if (obj) { // an object no other thread sees: just read it
+        llvm::BasicBlock* plain = newBlock("read.plain");
+        builder_.CreateCondBr(sharedTest(obj, false), versioned, plain);
+        enter(plain);
+        incoming.push_back({loadOwned(), builder_.GetInsertBlock()});
+        builder_.CreateBr(join);
+    } else {
+        builder_.CreateBr(versioned);
+    }
+    enter(versioned);
+    llvm::Value* word =
+        obj ? builder_.CreateStructGEP(headerTy_, obj, 5, "lock.word")
+            : static_cast<llvm::Value*>(module_->getOrInsertGlobal("alder_globals_lock", builder_.getInt32Ty()));
+    llvm::BasicBlock* retry = newBlock("read.try");
+    builder_.CreateBr(retry);
+    enter(retry);
+    llvm::LoadInst* before = builder_.CreateLoad(builder_.getInt32Ty(), word, "version");
+    before->setAtomic(llvm::AtomicOrdering::Acquire);
+    before->setAlignment(llvm::Align(4));
+    llvm::BasicBlock* busy = newBlock("read.busy");
+    llvm::BasicBlock* attempt = newBlock("read.attempt");
+    builder_.CreateCondBr(builder_.CreateTrunc(before, builder_.getInt1Ty(), "writing"), busy, attempt);
+
+    // A writer has it: wait, or (holding it, or other locks) read under a lock.
+    enter(busy);
+    llvm::Value* held = builder_.CreateCall(runtime(Runtime::ReadWait), {word});
+    llvm::BasicBlock* locked = newBlock("read.locked");
+    builder_.CreateCondBr(builder_.CreateICmpNE(held, builder_.getInt32(0)), locked, retry);
+    enter(locked);
+    incoming.push_back({loadOwned(), builder_.GetInsertBlock()});
+    builder_.CreateBr(join);
+
+    // The read, then the version again. The loads may race with a writer (their values are
+    // only used once the version shows none was at work), so race detection skips them.
+    enter(attempt);
+    llvm::Value* value = load();
+    llvm::MDNode* noSanitize = llvm::MDNode::get(context_, {});
+    for (llvm::Instruction& inst : *builder_.GetInsertBlock())
+        if (isa<llvm::LoadInst>(inst)) inst.setMetadata(llvm::LLVMContext::MD_nosanitize, noSanitize);
+    builder_.CreateFence(llvm::AtomicOrdering::Acquire);
+    llvm::LoadInst* after = builder_.CreateLoad(builder_.getInt32Ty(), word, "version.after");
+    after->setAtomic(llvm::AtomicOrdering::Monotonic);
+    after->setAlignment(llvm::Align(4));
+    if (own) {
+        // A reference: counted only once the check shows it came from a finished write (so the
+        // object is all there), then checked again: if the object still held it after the
+        // count was taken, it can't have been dropped; if not, the count is given back and
+        // it's read again. (A dropped object isn't freed until this thread's next quiescent
+        // point, so counting it is safe either way.)
+        llvm::BasicBlock* count = newBlock("read.count");
+        builder_.CreateCondBr(builder_.CreateICmpEQ(before, after), count, retry);
+        enter(count);
+        own(value);
+        builder_.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+        after = builder_.CreateLoad(builder_.getInt32Ty(), word, "version.counted");
+        after->setAtomic(llvm::AtomicOrdering::Monotonic);
+        after->setAlignment(llvm::Align(4));
+    }
+    incoming.push_back({value, builder_.GetInsertBlock()});
+    llvm::BasicBlock* again = retry;
+    if (undo) {
+        again = newBlock("read.undo");
+        builder_.CreateCondBr(builder_.CreateICmpEQ(before, after), join, again);
+        enter(again);
+        undo(value);
+        builder_.CreateBr(retry);
+        enter(join);
+    } else {
+        builder_.CreateCondBr(builder_.CreateICmpEQ(before, after), join, retry);
+        enter(join);
+    }
+    llvm::PHINode* phi = builder_.CreatePHI(value->getType(), static_cast<unsigned>(incoming.size()), "read");
+    for (auto& [v, from] : incoming) phi->addIncoming(v, from);
+    return phi;
+}
+
 llvm::Value* IRGen::listField(llvm::Value* list, unsigned index) {
     lockIfShared(list);
     return builder_.CreateStructGEP(listTy_, list, index);
@@ -439,6 +593,70 @@ void IRGen::shareInto(llvm::Value* container, llvm::Value* value, const Type* ty
     if (!threaded_ || !container || !isCounted(type)) return;
     forEachRef(value, type, true,
                [&](llvm::Value* ref, bool) { builder_.CreateCall(runtime(Runtime::ShareInto), {container, ref}); });
+}
+
+// ============================================================================
+// Atomics (the std's `atomic` module)
+// ============================================================================
+
+llvm::Value* IRGen::emitAtomic(CallExpr* call, const std::string& op, int order) {
+    using llvm::AtomicOrdering;
+    static const AtomicOrdering orders[] = {AtomicOrdering::Monotonic, AtomicOrdering::Acquire, AtomicOrdering::Release,
+                                            AtomicOrdering::AcquireRelease, AtomicOrdering::SequentiallyConsistent};
+    AtomicOrdering ordering = orders[order];
+    Expr* place = call->args[0].value;
+    const Type* type = place->type;
+    // The address, with no lock: the operation is the synchronisation.
+    llvm::Value* address;
+    if (auto* member = dyn_cast<MemberExpr>(place)) {
+        if (member->staticMember) {
+            address = slots_.at(member->staticMember);
+        } else {
+            const ClassLayout& layout = layoutOf(member->base->type->decl);
+            address = builder_.CreateStructGEP(
+                layout.type, emitExpr(member->base),
+                layout.fieldIndex.at(member->base->type->decl->findMember(member->member)), member->member + ".addr");
+        }
+    } else {
+        auto* index = cast<IndexExpr>(place);
+        llvm::Value* p = emitExpr(index->base);
+        address = ptrElement(p, index->base->type, emitExpr(index->indices[0]), index->span);
+    }
+    // A `bool` is a byte in memory (LLVM's atomics take whole bytes).
+    bool isBool = type->is(TypeKind::Bool);
+    llvm::Type* memTy = isBool ? builder_.getInt8Ty() : lower(type);
+    llvm::Align align(sizeOf(memTy));
+    auto toMem = [&](llvm::Value* v) { return isBool ? builder_.CreateZExt(v, memTy) : v; };
+    auto fromMem = [&](llvm::Value* v) { return isBool ? builder_.CreateTrunc(v, builder_.getInt1Ty()) : v; };
+    auto value = [&](size_t i) { return toMem(emitExprAs(call->args[i].value, type)); };
+
+    if (op == "load") {
+        llvm::LoadInst* load = builder_.CreateLoad(memTy, address, "atomic.load");
+        load->setAtomic(ordering);
+        load->setAlignment(align);
+        return fromMem(load);
+    }
+    if (op == "store") {
+        llvm::StoreInst* store = builder_.CreateStore(value(1), address);
+        store->setAtomic(ordering);
+        store->setAlignment(align);
+        return nullptr;
+    }
+    if (op == "cas") {
+        llvm::Value* expected = value(1);
+        llvm::Value* desired = value(2);
+        // A failed `cas` only reads: the order's reading half.
+        AtomicOrdering failure = llvm::AtomicCmpXchgInst::getStrongestFailureOrdering(ordering);
+        llvm::AtomicCmpXchgInst* cas =
+            builder_.CreateAtomicCmpXchg(address, expected, desired, align, ordering, failure);
+        return builder_.CreateExtractValue(cas, 1, "swapped");
+    }
+    llvm::AtomicRMWInst::BinOp rmw = op == "swap"  ? llvm::AtomicRMWInst::Xchg
+                                     : op == "add" ? llvm::AtomicRMWInst::Add
+                                                   : llvm::AtomicRMWInst::Sub;
+    llvm::Value* old = builder_.CreateAtomicRMW(rmw, address, value(1), align, ordering);
+    old->setName("atomic.old");
+    return fromMem(old);
 }
 
 } // namespace alder

@@ -1,0 +1,49 @@
+# Readers take objects out of shared ones without locks while a writer keeps replacing them,
+# dropping the old ones: a dropped object waits until no reader can still be holding it, so
+# each read gets a whole, live object (run under AddressSanitizer too). Everything is freed
+# by the end.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+
+class Item:
+    n: int = 0
+    tag: string = ""
+
+    fn __init__(self, n: int, tag: string):
+        self.n = n
+        self.tag = tag
+
+class Holder:
+    item: Item = Item(-1, "")
+
+fn writer(h: Holder, names: list[string], rounds: int):
+    for i in range(rounds):
+        h.item = Item(i, "item " + str(i))
+        names[i % 4] = "name " + str(i)
+
+fn reader(h: Holder, names: list[string], rounds: int) -> int:
+    bad = 0
+    for _ in range(rounds):
+        it = h.item
+        if it.tag != "item " + str(it.n) and it.tag != "":
+            bad += 1
+        s = names[2]
+        if len(s) < 4:
+            bad += 1
+    return bad
+
+fn main() -> void:
+    h = Holder()
+    names = ["a name", "a name", "a name", "a name"]
+    bad = 0
+    with threads:
+        spawn writer(h, names, 30000)
+        hs: list[thread[int]] = []
+        for _ in range(4):
+            hs.append(spawn reader(h, names, 30000))
+        for t in hs:
+            bad += t.join()
+    print(h.item.n, bad)
+
+# CHECK: 29999 0
+# CHECK: rc-stats: [[N:[0-9]+]] allocated, [[N]] freed, 0 live

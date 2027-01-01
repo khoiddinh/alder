@@ -1,0 +1,77 @@
+# Keyword argument errors: an unknown name (with a suggestion), a parameter given twice (by
+# position and by name, or by name twice), a required parameter left out (named, also for
+# positional calls), keywords on a builtin, a keyword argument of the wrong type, and a
+# positional argument after a keyword one (a parse error, in its own file). An override or
+# an interface method must use the same parameter names and defaults as the method it stands
+# for, since a call through either type can name them or leave them out.
+#
+# RUN: split-file %s %t
+# RUN: not %alderc --dump-types %t/errors.adr 2>&1 >/dev/null | %FileCheck %s
+# RUN: not %alderc --dump-types %t/methods.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=METHODS
+# RUN: not %alderc --dump-types %t/order.adr 2>&1 >/dev/null | %FileCheck %s --check-prefix=ORDER
+
+#--- errors.adr
+fn greet(name: string, greeting: string = "hello") -> string:
+    return greeting + name
+
+fn pair(a: int, b: int, c: int) -> int:
+    return a
+
+fn main():
+    print(greet("a", greting="x"))
+    print(greet("a", name="b"))
+    print(greet(greeting="x", greeting="y", name="a"))
+    print(greet(greeting="x"))
+    print(len(xs=[1]))
+    print(greet("a", greeting=3))
+    print(pair(1))
+
+# CHECK: errors.adr:8:22: error: `greet` has no parameter `greting`
+# CHECK: help: did you mean `greeting`?
+# CHECK: errors.adr:1:4: note: `greet` is declared here
+# CHECK: errors.adr:9:22: error: `name` is given twice
+# CHECK: errors.adr:9:17: note: it's argument 1, given here
+# CHECK: errors.adr:10:31: error: `greeting` is given twice
+# CHECK: errors.adr:10:17: note: given here first
+# CHECK: errors.adr:11:11: error: `greet` needs `name`
+# CHECK: errors.adr:12:15: error: this call doesn't take keyword arguments (`xs=`)
+# CHECK: help: pass it by position
+# CHECK: errors.adr:13:31: error: argument 2 (`greeting`) should be `string`, but it's `int`
+# CHECK: errors.adr:14:11: error: `pair` needs `b` and `c`
+# CHECK: 7 errors generated.
+
+#--- order.adr
+fn f(a: int, b: int) -> int:
+    return a
+
+fn main():
+    print(f(a=1, 2))
+
+# ORDER: order.adr:5:18: error: a positional argument can't come after a keyword argument (`a=`)
+
+#--- methods.adr
+interface Shape:
+    fn area(self, scale: int = 1) -> int
+    fn name(self, upper: bool = false) -> string
+
+class Sq{Shape}:
+    side: int = 1
+    fn area(self, factor: int = 1) -> int:
+        return self.side * factor
+    fn name(self, upper: bool = true) -> string:
+        return "sq"
+
+class Base:
+    fn f(self, x: int, y: int = 2) -> int:
+        return x
+
+class Derived(Base):
+    fn f(self, x: int, y: int) -> int:
+        return y
+
+# METHODS: methods.adr:7:19: error: this parameter is `factor`, but it's `scale` in `Shape`'s `area`
+# METHODS: help: use the same name: a call can name it (`scale=...`) through either
+# METHODS: methods.adr:9:33: error: `upper`'s default is `true` here, but `false` in `Shape`'s `name`
+# METHODS: note: a call through either type would otherwise get a different value
+# METHODS: help: write `upper: ... = false`
+# METHODS: methods.adr:17:24: error: `y` has no default here, but `2` in the method it overrides in `Base`

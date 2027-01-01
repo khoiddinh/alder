@@ -1,0 +1,29 @@
+# Atomic operations, for building lock-free structures in `unsafe` code (see "Atomics" in
+# Alder.md). Each works on a field of an object, a static field, or what a pointer points at,
+# holding an integer, a `bool` or a `ptr` (`add` and `sub`: integers only):
+#
+#     atomic.load(x, order)                  the value
+#     atomic.store(x, v, order)              sets it
+#     atomic.swap(x, v, order)               sets it; the value before
+#     atomic.cas(x, expected, new, order)    sets it to `new` if it's `expected`; whether it did
+#     atomic.add(x, n, order)                adds `n`; the value before
+#     atomic.sub(x, n, order)                subtracts `n`; the value before
+#
+# `order` may be left out, meaning `SEQ_CST`. It must be one of the constants below, and one
+# that makes sense for the operation: a load is `RELAXED`, `ACQUIRE` or `SEQ_CST`, a store
+# `RELAXED`, `RELEASE` or `SEQ_CST`. A `cas` that fails only reads, with the order's
+# reading half.
+#
+# The operations are built into the compiler (each is one machine instruction, or a short
+# loop where the processor has none).
+
+# No ordering: the operation itself is atomic, nothing more (counters, statistics).
+const RELAXED = 0
+# Reads after this one see everything written before the `RELEASE` that wrote what it read.
+const ACQUIRE = 1
+# Writes before this one are seen by an `ACQUIRE` that reads what it wrote.
+const RELEASE = 2
+# Both, for operations that read and write.
+const ACQ_REL = 3
+# Both, and every `SEQ_CST` operation in every thread happens in one order all threads agree on.
+const SEQ_CST = 4
