@@ -6,6 +6,7 @@
 #include "codegen/IRGen.h"
 
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/SaveAndRestore.h>
@@ -193,11 +194,26 @@ llvm::Value* IRGen::elementAddress(llvm::Value* seqValue, const Type* seqType, l
         // (a load after the check only runs when it passes, so it can't be moved out).
         llvm::Value* len = builder_.CreateLoad(i64, listField(seqValue, kListLen), "len");
         llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), listField(seqValue, kListData), "data");
-        llvm::Value* n = normalize(len);
+        // One unsigned compare for the common case, 0 <= i < len; a negative index is worked
+        // out only when that fails.
+        llvm::BasicBlock* from = builder_.GetInsertBlock();
+        llvm::BasicBlock* other = newBlock("index.other");
+        llvm::BasicBlock* found = newBlock("index.found");
+        llvm::MDBuilder weights(context_);
+        builder_.CreateCondBr(builder_.CreateICmpULT(i, len), found, other, weights.createLikelyBranchWeights());
+        enter(other);
+        llvm::Value* fromEnd = builder_.CreateAdd(i, len, "i");
+        llvm::Value* bad =
+            builder_.CreateOr(builder_.CreateICmpSGE(i, builder_.getInt64(0)), builder_.CreateICmpUGE(fromEnd, len));
         checkOrPanic(
-            builder_.CreateICmpUGE(n, len),
-            [&] { builder_.CreateCall(runtime(Runtime::PanicIndex), {i, len, cString("list"), loc}); },
+            bad, [&] { builder_.CreateCall(runtime(Runtime::PanicIndex), {i, len, cString("list"), loc}); },
             "index.out_of_range");
+        llvm::BasicBlock* fromOther = builder_.GetInsertBlock();
+        builder_.CreateBr(found);
+        enter(found);
+        llvm::PHINode* n = builder_.CreatePHI(i64, 2, "i");
+        n->addIncoming(i, from);
+        n->addIncoming(fromEnd, fromOther);
         return builder_.CreateInBoundsGEP(elemTy, data, n, "element");
     }
     // A view: the index must be inside the view, and the view's element inside the list now.
@@ -420,6 +436,61 @@ void IRGen::emitExtend(llvm::Value* list, llvm::Value* source, const Type* sourc
     builder_.CreateCall(runtime(Runtime::ListExtend), {list, builder_.CreateExtractValue(source, kViewList),
                                                        builder_.CreateExtractValue(source, kViewStart),
                                                        builder_.CreateExtractValue(source, kViewLen)});
+}
+
+namespace {
+/// `a + b` on strings.
+const BinaryExpr* stringJoin(const Expr* expr) {
+    auto* bin = dyn_cast<BinaryExpr>(expr);
+    return bin && bin->op == BinaryOp::Add && bin->lhs->type->is(TypeKind::String) &&
+                   bin->rhs->type->is(TypeKind::String)
+               ? bin
+               : nullptr;
+}
+
+/// `str(x)` of something that isn't a string: its argument.
+const Expr* formatted(const Expr* expr) {
+    auto* call = dyn_cast<CallExpr>(expr);
+    auto* name = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
+    if (!name || !name->symbol || name->symbol->kind != SymbolKind::BuiltinFunction || name->name != "str" ||
+        call->args.size() != 1)
+        return nullptr;
+    return call->args[0].value->type->is(TypeKind::String) ? nullptr : call->args[0].value;
+}
+} // namespace
+
+bool IRGen::buildsString(const Expr* expr) {
+    size_t pieces = 0;
+    bool formats = false;
+    std::function<void(const Expr*)> walk = [&](const Expr* e) {
+        if (const BinaryExpr* join = stringJoin(e)) {
+            walk(join->lhs);
+            walk(join->rhs);
+            return;
+        }
+        ++pieces;
+        formats = formats || formatted(e);
+    };
+    walk(expr);
+    return pieces > 2 || formats;
+}
+
+void IRGen::emitStringPieces(llvm::Value* buf, Expr* expr) {
+    if (const BinaryExpr* join = stringJoin(expr)) {
+        emitStringPieces(buf, join->lhs);
+        emitStringPieces(buf, join->rhs);
+        return;
+    }
+    if (const Expr* value = formatted(expr)) {
+        emitFormat(buf, emitExpr(const_cast<Expr*>(value)), value->type, /*quoted=*/false, location(expr->span));
+        return;
+    }
+    if (auto* text = dyn_cast<StringLiteralExpr>(expr)) {
+        builder_.CreateCall(runtime(Runtime::BufLit),
+                            {buf, cString(text->value), builder_.getInt64(static_cast<int64_t>(text->value.size()))});
+        return;
+    }
+    builder_.CreateCall(runtime(Runtime::BufStr), {buf, emitExpr(expr)});
 }
 
 llvm::Value* IRGen::emitConcat(llvm::Value* lhs, llvm::Value* rhs, const Type* type) {

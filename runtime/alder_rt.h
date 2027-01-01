@@ -78,6 +78,7 @@ enum {
     ALDER_OBJ_ARENA_DATA = 1u << 4, // a list in a region whose elements are in its arena too
     // 1u << 5 is a temporary mark of the thread handover walk (thread.c)
     ALDER_OBJ_DROPPED = 1u << 6, // its `__del__` has run
+    ALDER_OBJ_STACK = 1u << 7,   // in a function's stack frame (§23): taken apart, not freed, at a count of zero
 };
 
 /// The header at the start of every heap object (40 bytes).
@@ -116,7 +117,7 @@ typedef struct AlderMap {
     int64_t used;      // entries used, removed ones included
     int64_t entry_cap; // entries allocated
     int64_t index_cap; // index slots: a power of two, or 0 before the first insert
-    int64_t* index;    // entry numbers; -1 for an empty slot
+    int64_t* index;    // entry numbers (low 40 bits) and 23 bits of their hash; -1 for an empty slot
     char* entries;     // {hash, key, value} each; a hash of 0 marks a removed entry
     // B-tree
     struct AlderBNode* root;
@@ -125,6 +126,7 @@ typedef struct AlderMap {
     int64_t cached_version;
     char* cached_key; // the key's slot in the map, or NULL
     char* cached_slot; // what find_slot returned for it
+    uint64_t cached_summary; // for a string key, its summary: a short key is matched without reading it
 } AlderMap;
 
 /// A loop's position in a map or set. Generated code keeps it on the stack.
@@ -148,9 +150,10 @@ extern _Thread_local const AlderLoc* alder_std_caller;
 
 /// Text being formatted for `print` or `str()`. Generated code keeps it on the stack.
 typedef struct AlderBuf {
-    char* data;
+    char* data; // `small` until the text outgrows it
     int64_t len;
     int64_t cap;
+    char small[64];
 } AlderBuf;
 
 extern const AlderTypeInfo alder_string_type;
@@ -351,6 +354,9 @@ void alder_raw_check(void* p, int64_t bytes, const AlderLoc* loc);
 
 /// A new instance of a class (`type` is its AlderClassInfo), fields zeroed, count 1.
 AlderObject* alder_object_new(const AlderTypeInfo* type);
+/// Make `obj` (`type->elem_size` bytes in a stack frame) a new object of `type`, like
+/// `alder_object_new`: counted once, fields zeroed, never tracked by the cycle collector.
+void alder_object_init_stack(AlderObject* obj, const AlderTypeInfo* type);
 
 // ---- formatting (print and str) ----
 void alder_buf_init(AlderBuf* buf);
@@ -370,6 +376,7 @@ void alder_buf_map(AlderBuf* buf, AlderMap* m, void (*format_value)(AlderBuf*, c
                    const AlderLoc* loc);
 void alder_buf_print_line(AlderBuf* buf);
 AlderString* alder_buf_to_string(AlderBuf* buf);
+AlderString* alder_str_append_buf(AlderString* a, AlderBuf* buf);
 
 // ---- errors (§12) ----
 

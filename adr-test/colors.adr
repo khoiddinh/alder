@@ -1,0 +1,231 @@
+# Every kind of syntax in one file, to check the editor colours.
+# It also compiles and runs: build/alderc adr-test/colors.adr -o out/colors && out/colors
+
+# ---- imports ----
+import math
+import atomic as at
+from gc import gc_collect
+from math import (gcd,                 # a list in parentheses
+                  clamp as limit)
+
+# ---- constants and globals ----
+const MAX_SIZE = 1_000
+const MASK: int = 0xFF & 0b1010 | 0o17
+const RATIO = 1.5e3
+counter: int = 0
+
+# ---- C functions ----
+extern fn strlen(s: ptr[uint{8}]) -> uint{64}
+
+# ---- errors ----
+class PortError(Error):
+    pass
+
+# ---- interfaces, classes, structs ----
+interface Shape:
+    fn area(self) -> float
+    fn name(final self) -> string
+
+class Base:
+    static made: int = 0
+    id: int
+
+    fn __init__(self, id: int) -> void:
+        self.id = id
+        Base.made += 1
+
+    static fn total() -> int:
+        return Base.made
+
+class Circle(Base){Shape}:
+    r: float
+    label: string? = none
+
+    fn __init__(self, r: float):
+        super().__init__(7)
+        self.r = r
+
+    fn area(self) -> float:
+        return math.PI * self.r * self.r
+
+    fn name(final self) -> string:
+        return "circle"
+
+    fn __str__(self) -> string:
+        return "Circle(" + str(self.r) + ")"
+
+struct Vec2:
+    x: float
+    y: float
+
+    fn scale(ref self, k: float) -> void:
+        self.x *= k
+        self.y *= k
+
+class Box[T]:
+    value: T
+
+    fn __init__(self, value: T):
+        self.value = value
+
+    fn get(self) -> T:
+        return self.value
+
+# ---- functions ----
+fn largest[T: Comparable](xs: list[T]) -> T:
+    best = xs[0]
+    for x in xs:
+        if x > best:
+            best = x
+    return best
+
+fn bump(ref n: int, by: int = 1) -> void:
+    n += by
+
+fn modifiers(final xs: list[int], copy ys: list[int]) -> int:
+    ys.append(len(xs))
+    return len(ys)
+
+fn divmod(a: int, b: int) -> (int, int):
+    return a / b, a % b
+
+fn parse_port(s: string) -> int raises ValueError, PortError:
+    n = try int(s)
+    if n < 1 or n > 65535:
+        raise PortError("out of range: " + str(n))
+    return n
+
+# ---- control flow ----
+fn control(n: int) -> string:
+    i = 0
+    while true:
+        i += 1
+        if i == 2:
+            continue
+        elif i > n and not false:
+            break
+        else:
+            pass
+    for (k: int, v: string) in enumerate(["a", "b"]):
+        print(k, v)
+    match i:
+        case 1:
+            return "one"
+        case _:
+            return "many" if i > 3 else "few"
+
+fn bits(a: int, b: int) -> int:
+    c = (a & b) | (a ^ b) | ~a
+    c <<= 2
+    c >>= 1
+    c &= 0xFF
+    return c << 1 >> 1
+
+# ---- error handling ----
+fn errors() -> void:
+    try:
+        print(parse_port("99999"))
+    except PortError as e:
+        print("bad port:", e.message)
+    except ValueError as e:
+        print("not a number:", e)
+    finally:
+        print("done")
+    match try? parse_port("8080"):
+        case none:
+            print("invalid")
+        case port:
+            print("port", port)
+
+# ---- collections ----
+fn containers() -> void:
+    nums: list[int] = [5, 3, 9]
+    ages: map[string, int] = {"ann": 31, "bo": 27}
+    sorted_ages: map{ordered}[string, int] = {"z": 1, "a": 2}
+    seen: set[int] = {1, 2, 3}
+    small: int{32} = 12
+    pair = (3, "three")
+    part = nums{0:2}
+    ages["cy"] = ages.get("cy", 0) + 1
+    final last = nums[-1]
+    print(nums[1:], part, ages["cy"], sorted_ages, 2 in seen, small, pair[1], last)
+    print("escapes:\t\"quoted\" \\")
+
+# ---- blocks: region, defer, unsafe, del ----
+fn blocks() -> void:
+    defer print("deferred")
+    region:
+        temp = [1, 2, 3]
+        print(len(temp))
+    unsafe:
+        p = alloc[uint{8}](3)
+        defer del p
+        p[0] = 72
+        p[1] = 105
+        p[2] = 0
+        print(strlen(p))
+        q = alloc[int](1)
+        del q
+
+unsafe fn first(p: ptr[int]) -> int:
+    return p[0]
+
+# ---- threads ----
+class Shared:
+    hits: int = 0
+
+fn work(s: Shared, n: int) -> int:
+    for _ in range(n):
+        s.hits += 1
+    return n
+
+fn produce(ch: channel[int]) -> void:
+    for i in range(3):
+        ch.send(i)
+    ch.close()
+
+fn idle() -> void:
+    pass
+
+unsafe fn add_atomic(s: Shared) -> void:
+    at.add(s.hits, 1, at.RELAXED)
+
+fn threads_demo() -> void:
+    s = Shared()
+    ch = channel[int]()
+    with threads:
+        t: thread[int] = spawn work(s, 100)
+        spawn produce(ch)
+        for item in ch:
+            print("got", item)
+        print("joined", t.join())
+    spawn daemon idle()
+    lock s:
+        s.hits += 1
+    lock final s:
+        print(s.hits)
+    unsafe:
+        add_atomic(s)
+
+fn main() -> int:
+    c = Circle(2.0)
+    shapes: list[Shape] = [c]
+    for shape in shapes:
+        print(shape.name(), shape.area(), c)
+    v = Vec2(1.0, 2.0)
+    v.scale(k=2.0)
+    n = 1
+    bump(ref n, by=4)
+    q, _ = divmod(17, 5)
+    print(v.x, n, q, Box[int](5).get(), largest([1, 8, 3]), Base.total())
+    print(modifiers([1], [2]), control(4), bits(6, 3), MASK, MAX_SIZE, RATIO)
+    errors()
+    containers()
+    blocks()
+    threads_demo()
+    print(gcd(12, 18), limit(15, 0, 10))
+    assert n != 0, "n must not be zero"
+    if n < 0:
+        panic("unreachable")
+    gc_collect()
+    return 0

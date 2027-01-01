@@ -183,6 +183,12 @@ llvm::Value* IRGen::emitBinary(BinaryExpr* bin) {
         llvm::Value* rhs = emitExprAs(bin->rhs, type);
         return emitCompare(bin->op, lhs, rhs, type, bin->span);
     }
+    if (buildsString(bin)) {
+        llvm::Value* buf = createSlot(bufTy_, "concat.buf");
+        builder_.CreateCall(runtime(Runtime::BufInit), {buf});
+        emitStringPieces(buf, bin);
+        return builder_.CreateCall(runtime(Runtime::BufToString), {buf}, "concat");
+    }
     llvm::Value* lhs = emitExpr(bin->lhs);
     llvm::Value* rhs = emitExpr(bin->rhs);
     const Type* type = bin->lhs->type;

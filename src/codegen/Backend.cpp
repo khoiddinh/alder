@@ -5,12 +5,15 @@
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/IRReader/IRReader.h>
+#include <llvm/Linker/Linker.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/FileUtilities.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/Program.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
@@ -21,6 +24,7 @@
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 
 #include <memory>
+#include <set>
 
 namespace alder {
 
@@ -120,6 +124,72 @@ void Backend::optimize(llvm::Module& module) const {
     pipeline.run(module, modules);
 }
 
+void Backend::linkRuntimeBitcode(llvm::Module& module) const {
+    llvm::SMDiagnostic error;
+    std::unique_ptr<llvm::Module> rt = llvm::parseIRFile(options_.runtimeBitcode, error, module.getContext());
+    if (!rt) return; // not built: everything is called in the library, as at -O0
+    rt->setTargetTriple(module.getTargetTriple());
+    rt->setDataLayout(module.getDataLayout());
+    // Its constructors run in the library, not again here.
+    for (const char* name : {"llvm.global_ctors", "llvm.global_dtors", "llvm.used", "llvm.compiler.used"})
+        if (llvm::GlobalVariable* g = rt->getNamedGlobal(name)) g->eraseFromParent();
+
+    // A function that uses one of the runtime's private variables (directly or through a
+    // private function) can't be copied: the copy would have variables of its own. It stays
+    // a call into the library.
+    std::set<const llvm::Function*> tied;
+    auto usesPrivateState = [](const llvm::Function& f) {
+        for (const llvm::BasicBlock& b : f)
+            for (const llvm::Instruction& i : b)
+                for (const llvm::Value* op : i.operands()) {
+                    const llvm::Value* v = op->stripPointerCasts();
+                    if (auto* g = llvm::dyn_cast<llvm::GlobalVariable>(v);
+                        g && g->hasLocalLinkage() && !g->isConstant())
+                        return true;
+                    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(op))
+                        for (const llvm::Value* inner : ce->operands())
+                            if (auto* g = llvm::dyn_cast<llvm::GlobalVariable>(inner->stripPointerCasts());
+                                g && g->hasLocalLinkage() && !g->isConstant())
+                                return true;
+                }
+        return false;
+    };
+    for (llvm::Function& f : *rt)
+        if (!f.isDeclaration() && usesPrivateState(f)) tied.insert(&f);
+    for (bool changed = true; changed;) { // and whatever calls those private functions
+        changed = false;
+        for (llvm::Function& f : *rt) {
+            if (f.isDeclaration() || tied.count(&f)) continue;
+            for (llvm::BasicBlock& b : f)
+                for (llvm::Instruction& i : b)
+                    if (auto* call = llvm::dyn_cast<llvm::CallBase>(&i))
+                        if (auto* callee = call->getCalledFunction();
+                            callee && callee->hasLocalLinkage() && tied.count(callee) && tied.insert(&f).second)
+                            changed = true;
+        }
+    }
+    for (llvm::Function& f : *rt) {
+        if (f.isDeclaration()) continue;
+        // The program's functions say nothing about the CPU; differing attributes would stop
+        // inlining.
+        f.removeFnAttr("target-cpu");
+        f.removeFnAttr("target-features");
+        f.removeFnAttr("tune-cpu");
+        if (f.hasLocalLinkage()) continue; // copied only if something copied uses it
+        if (tied.count(&f))
+            f.deleteBody();
+        else
+            f.setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
+    }
+    for (llvm::GlobalVariable& g : rt->globals()) {
+        if (g.hasLocalLinkage() || g.isDeclaration()) continue; // private ones: constants, as checked above
+        g.setInitializer(nullptr);                              // the library's
+        g.setLinkage(llvm::GlobalValue::ExternalLinkage);
+        g.setComdat(nullptr);
+    }
+    llvm::Linker::linkModules(module, std::move(rt), llvm::Linker::LinkOnlyNeeded);
+}
+
 Status Backend::emitMachineCode(llvm::Module& module, const std::string& path, llvm::CodeGenFileType type) const {
     auto out = openOutput(path, type == llvm::CodeGenFileType::AssemblyFile);
     if (!out) return std::unexpected(out.error());
@@ -174,6 +244,16 @@ Status Backend::emit(llvm::Module& module) const {
             }
     }
     for (llvm::Function& f : module) f.removeFnAttr(kLibraryAttr);
+    // AddressSanitizer must see each object's allocation and free, so the runtime uses malloc
+    // for them instead of its pool (runtime/pool.c reads this, a weak 0 there otherwise).
+    if (options_.sanitizeAddress)
+        new llvm::GlobalVariable(
+            module, llvm::Type::getInt8Ty(module.getContext()), true, llvm::GlobalValue::ExternalLinkage,
+            llvm::ConstantInt::get(llvm::Type::getInt8Ty(module.getContext()), 1), "alder_plain_malloc");
+    // Sanitized builds call the runtime as it is: inlined runtime code would be instrumented.
+    if (options_.optLevel > 0 && !options_.sanitizeAddress && !options_.sanitizeThread &&
+        !options_.runtimeBitcode.empty())
+        linkRuntimeBitcode(module);
     optimize(module);
     const std::string& path = options_.outputPath;
     switch (options_.kind) {

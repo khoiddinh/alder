@@ -50,6 +50,7 @@ void IRGen::declareStructs(ModuleNode* module) {
     std::vector<ClassDecl*> decls;
     for (Node* item : module->items)
         if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->isStruct) decls.push_back(cls);
+    for (ClassDecl* cls : decls) allTypes_.push_back(cls->symbol);
     for (ClassDecl* cls : decls) structLayout(cls->symbol);
     for (ClassDecl* cls : decls) {
         for (FuncDecl* m : cls->methods) declareFunction(m);

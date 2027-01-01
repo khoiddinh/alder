@@ -75,12 +75,39 @@ static const AlderString* load_string(const void* p) {
     return s;
 }
 
+/// Whether `n` bytes at `a` and `b` are the same. Short ones are compared with two loads each
+/// that may overlap (inside the `n` bytes), rather than a call to memcmp.
+static inline int bytes_eq(const char* a, const char* b, int64_t n) {
+    if (n >= 8 && n <= 16) {
+        uint64_t a0, a1, b0, b1;
+        memcpy(&a0, a, 8);
+        memcpy(&b0, b, 8);
+        memcpy(&a1, a + n - 8, 8);
+        memcpy(&b1, b + n - 8, 8);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    if (n >= 4 && n < 8) {
+        uint32_t a0, a1, b0, b1;
+        memcpy(&a0, a, 4);
+        memcpy(&b0, b, 4);
+        memcpy(&a1, a + n - 4, 4);
+        memcpy(&b1, b + n - 4, 4);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    if (n < 4) {
+        for (int64_t i = 0; i < n; ++i)
+            if (a[i] != b[i]) return 0;
+        return 1;
+    }
+    return memcmp(a, b, (size_t)n) == 0;
+}
+
 static int key_eq(Type* t, const void* a, const void* b) {
     switch (t->key_kind) {
     case ALDER_KEY_STRING: {
         const AlderString* x = load_string(a);
         const AlderString* y = load_string(b);
-        return x == y || (x->len == y->len && memcmp(x->data, y->data, (size_t)x->len) == 0);
+        return x == y || (x->len == y->len && bytes_eq(x->data, y->data, x->len));
     }
     case ALDER_KEY_FLOAT: return load_float(t, a) == load_float(t, b);
     default: return load_bits(t, a) == load_bits(t, b);
@@ -215,9 +242,15 @@ static _Noreturn void panic_missing(Type* t, const void* key, const AlderLoc* lo
 // Hash table
 // ============================================================================
 
-enum { ENTRY_KEY = 8, ENTRY_VALUE = 16 };
+// An entry is its key's hash, the key, for a string key the key's summary (string_prefix: a
+// short key is compared without reading its string, a cache miss), and the value.
+enum { ENTRY_KEY = 8, ENTRY_SUMMARY = 16 };
 
-static int64_t entry_size(Type* t) { return ENTRY_VALUE + value_stride(t); }
+static uint64_t string_prefix(const AlderString* s);
+
+static int64_t entry_value(Type* t) { return t->key_kind == ALDER_KEY_STRING ? 24 : 16; }
+
+static int64_t entry_size(Type* t) { return entry_value(t) + value_stride(t); }
 
 static char* entry_at(const AlderMap* m, int64_t e) { return m->entries + e * entry_size(m->header.type); }
 
@@ -227,16 +260,34 @@ static uint64_t entry_hash(const char* entry) {
     return h;
 }
 
-/// The entry holding `key`, or -1.
-static int64_t hash_find(const AlderMap* m, const void* key, uint64_t h) {
+// An index slot holds an entry's number and some bits of its hash (from above the ones that
+// choose the slot), so a probe that lands on another key's slot rarely reads the entry (a
+// cache miss).
+enum { INDEX_ENTRY_BITS = 40 };
+static const uint64_t INDEX_ENTRY_MASK = ((uint64_t)1 << INDEX_ENTRY_BITS) - 1;
+static uint64_t index_tag(uint64_t h) { return (h << 1 >> (INDEX_ENTRY_BITS + 1)) << INDEX_ENTRY_BITS; }
+
+/// The entry holding `key`, or -1. `summary` is the key's, for a string key.
+static int64_t hash_find(const AlderMap* m, const void* key, uint64_t h, uint64_t summary) {
     if (!m->index_cap) return -1;
     Type* t = m->header.type;
     uint64_t mask = (uint64_t)m->index_cap - 1;
+    uint64_t tag = index_tag(h);
+    int strings = t->key_kind == ALDER_KEY_STRING;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
-        int64_t e = m->index[i];
-        if (e < 0) return -1;
+        int64_t slot = m->index[i];
+        if (slot < 0) return -1;
+        if (((uint64_t)slot & ~INDEX_ENTRY_MASK) != tag) continue;
+        int64_t e = (int64_t)((uint64_t)slot & INDEX_ENTRY_MASK);
         const char* entry = entry_at(m, e);
-        if (entry_hash(entry) == h && key_eq(t, entry + ENTRY_KEY, key)) return e;
+        if (entry_hash(entry) != h) continue;
+        if (strings) {
+            uint64_t other;
+            memcpy(&other, entry + ENTRY_SUMMARY, 8);
+            if (other != summary) continue;
+            if ((summary & 0xff) < 8) return e; // the whole string is in the summary
+        }
+        if (key_eq(t, entry + ENTRY_KEY, key)) return e;
     }
 }
 
@@ -244,7 +295,7 @@ static void index_insert(AlderMap* m, uint64_t h, int64_t e) {
     uint64_t mask = (uint64_t)m->index_cap - 1;
     uint64_t i = h & mask;
     while (m->index[i] >= 0) i = (i + 1) & mask;
-    m->index[i] = e;
+    m->index[i] = (int64_t)(index_tag(h) | (uint64_t)e);
 }
 
 /// Rebuild with room to grow, dropping removed entries.
@@ -276,7 +327,12 @@ static char* hash_add(AlderMap* m, const void* key, uint64_t h) {
     int64_t e = m->used++;
     char* entry = entry_at(m, e);
     memcpy(entry, &h, 8);
-    store_key(m->header.type, entry + ENTRY_KEY, key);
+    Type* t = m->header.type;
+    store_key(t, entry + ENTRY_KEY, key);
+    if (t->key_kind == ALDER_KEY_STRING) {
+        uint64_t summary = string_prefix(load_string(key));
+        memcpy(entry + ENTRY_SUMMARY, &summary, 8);
+    }
     index_insert(m, h, e);
     return entry;
 }
@@ -292,8 +348,39 @@ typedef struct AlderBNode {
     int32_t leaf;
     struct AlderBNode* child[2 * BT_T];
     uint64_t keys[BT_MAX];
+    // For string keys, a summary of each (string_prefix) that decides most comparisons in a
+    // search without reading the strings, which would be a cache miss each. Unused for other
+    // keys.
+    uint64_t prefix[BT_MAX];
     char values[]; // BT_MAX values, value_stride bytes each
 } AlderBNode;
+
+/// A string's first 7 bytes (big-endian, padded with zeros), then its length capped at 8 in
+/// the low byte. Two strings whose prefixes differ compare as the prefixes do (a string whose
+/// first bytes equal another's and that's shorter is a prefix of it, so it comes first); equal
+/// prefixes with a length under 8 mean equal strings. Only longer strings that agree in their
+/// first 7 bytes need their text compared.
+static uint64_t string_prefix(const AlderString* s) {
+    uint64_t p = 0;
+    int64_t n = s->len < 7 ? s->len : 7;
+    for (int64_t i = 0; i < n; ++i) p |= (uint64_t)(unsigned char)s->data[i] << (56 - 8 * i);
+    return p | (uint64_t)(s->len < 8 ? s->len : 8);
+}
+
+/// A key being searched for, with what its comparisons need worked out once.
+typedef struct {
+    const void* key;
+    uint64_t prefix; // string keys
+} Probe;
+
+static Probe probe_of(Type* t, const void* key) {
+    Probe p = {key, 0};
+    if (t->key_kind == ALDER_KEY_STRING) p.prefix = string_prefix(load_string(key));
+    return p;
+}
+
+/// Key `i` of `x` compared with the probe's key.
+static inline int bt_cmp(Type* t, const struct AlderBNode* x, int i, const Probe* p);
 
 static char* bt_key(AlderBNode* x, int i) { return (char*)&x->keys[i]; }
 static char* bt_value(Type* t, AlderBNode* x, int i) { return x->values + i * value_stride(t); }
@@ -308,6 +395,7 @@ static AlderBNode* bt_node(Type* t, int leaf) {
 static void bt_move(Type* t, AlderBNode* to, int at, AlderBNode* from, int start, int count) {
     if (count <= 0) return;
     memmove(&to->keys[at], &from->keys[start], (size_t)count * 8);
+    memmove(&to->prefix[at], &from->prefix[start], (size_t)count * 8);
     int64_t vs = value_stride(t);
     if (vs) memmove(bt_value(t, to, at), bt_value(t, from, start), (size_t)(count * vs));
 }
@@ -316,12 +404,20 @@ static void bt_move_children(AlderBNode* to, int at, AlderBNode* from, int start
     if (count > 0) memmove(&to->child[at], &from->child[start], (size_t)count * sizeof(AlderBNode*));
 }
 
-/// The first position in `x` whose key is >= `key`.
-static int bt_lower_bound(Type* t, AlderBNode* x, const void* key) {
+static inline int bt_cmp(Type* t, const AlderBNode* x, int i, const Probe* p) {
+    if (t->key_kind == ALDER_KEY_STRING) {
+        if (x->prefix[i] != p->prefix) return x->prefix[i] < p->prefix ? -1 : 1;
+        if ((p->prefix & 0xff) < 8) return 0; // the whole of both strings, and equal
+    }
+    return key_cmp(t, &x->keys[i], p->key);
+}
+
+/// The first position in `x` whose key is >= the probe's.
+static int bt_lower_bound(Type* t, AlderBNode* x, const Probe* p) {
     int lo = 0, hi = x->n;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
-        if (key_cmp(t, bt_key(x, mid), key) < 0)
+        if (bt_cmp(t, x, mid, p) < 0)
             lo = mid + 1;
         else
             hi = mid;
@@ -331,9 +427,10 @@ static int bt_lower_bound(Type* t, AlderBNode* x, const void* key) {
 
 static AlderBNode* bt_find(const AlderMap* m, const void* key, int* at) {
     Type* t = m->header.type;
+    Probe p = probe_of(t, key);
     for (AlderBNode* x = m->root; x; x = x->child[*at]) {
-        *at = bt_lower_bound(t, x, key);
-        if (*at < x->n && key_cmp(t, bt_key(x, *at), key) == 0) return x;
+        *at = bt_lower_bound(t, x, &p);
+        if (*at < x->n && bt_cmp(t, x, *at, &p) == 0) return x;
         if (x->leaf) return NULL;
     }
     return NULL;
@@ -365,18 +462,20 @@ static AlderBNode* bt_add(AlderMap* m, const void* key, int* at) {
         bt_split_child(t, s, 0);
     }
     AlderBNode* x = m->root;
+    Probe p = probe_of(t, key);
     for (;;) {
-        int i = bt_lower_bound(t, x, key);
+        int i = bt_lower_bound(t, x, &p);
         if (x->leaf) {
             bt_move(t, x, i + 1, x, i, x->n - i);
             store_key(t, bt_key(x, i), key);
+            x->prefix[i] = p.prefix;
             ++x->n;
             *at = i;
             return x;
         }
         if (x->child[i]->n == BT_MAX) {
             bt_split_child(t, x, i);
-            if (key_cmp(t, key, bt_key(x, i)) > 0) ++i;
+            if (bt_cmp(t, x, i, &p) < 0) ++i;
         }
         x = x->child[i];
     }
@@ -429,9 +528,10 @@ static void bt_remove(AlderMap* m, const void* key) {
     Type* t = m->header.type;
     uint64_t moved; // a predecessor or successor's key, copied up over the removed one
     AlderBNode* x = m->root;
+    Probe probe = probe_of(t, key);
     for (;;) {
-        int i = bt_lower_bound(t, x, key);
-        if (i < x->n && key_cmp(t, bt_key(x, i), key) == 0) {
+        int i = bt_lower_bound(t, x, &probe);
+        if (i < x->n && bt_cmp(t, x, i, &probe) == 0) {
             if (x->leaf) {
                 bt_move(t, x, i, x, i + 1, x->n - i - 1);
                 --x->n;
@@ -444,14 +544,14 @@ static void bt_remove(AlderMap* m, const void* key) {
                 while (!p->leaf) p = p->child[p->n];
                 bt_move(t, x, i, p, p->n - 1, 1);
                 memcpy(&moved, bt_key(x, i), 8);
-                key = &moved;
+                probe = probe_of(t, &moved);
                 x = y;
             } else if (z->n >= BT_T) { // or its successor, from z
                 AlderBNode* p = z;
                 while (!p->leaf) p = p->child[0];
                 bt_move(t, x, i, p, 0, 1);
                 memcpy(&moved, bt_key(x, i), 8);
-                key = &moved;
+                probe = probe_of(t, &moved);
                 x = z;
             } else { // both minimal: merge them around the key and remove it from there
                 bt_merge(t, x, i);
@@ -548,7 +648,7 @@ static void map_each(const AlderMap* m, Visit visit, void* ctx) {
     }
     for (int64_t e = 0; e < m->used; ++e) {
         char* entry = entry_at(m, e);
-        if (entry_hash(entry)) visit(ctx, entry + ENTRY_KEY, entry + ENTRY_VALUE);
+        if (entry_hash(entry)) visit(ctx, entry + ENTRY_KEY, entry + entry_value(t));
     }
 }
 
@@ -573,7 +673,7 @@ AlderMap* alder_map_new(const AlderTypeInfo* type) {
 }
 
 /// The value slot for `key` (for a set, the key slot: just a sign it's there), or NULL.
-static char* search_slot(const AlderMap* m, const void* key, char** key_slot) {
+static char* search_slot(const AlderMap* m, const void* key, uint64_t summary, char** key_slot) {
     Type* t = m->header.type;
     if (is_ordered(t)) {
         int i;
@@ -582,22 +682,27 @@ static char* search_slot(const AlderMap* m, const void* key, char** key_slot) {
         *key_slot = bt_key(x, i);
         return is_set(t) ? bt_key(x, i) : bt_value(t, x, i);
     }
-    int64_t e = hash_find(m, key, key_hash(t, key));
+    int64_t e = hash_find(m, key, key_hash(t, key), summary);
     if (e < 0) return NULL;
     char* entry = entry_at(m, e);
     *key_slot = entry + ENTRY_KEY;
-    return is_set(t) ? entry + ENTRY_KEY : entry + ENTRY_VALUE;
+    return is_set(t) ? entry + ENTRY_KEY : entry + entry_value(t);
 }
 
 /// The slot of `key`'s value (its key, for a set), or NULL; `key_slot`, if given, gets the
 /// key's slot. Remembers what it found, for a following lookup of the same key.
 static char* find_slot(AlderMap* m, const void* key, char** key_slot) {
-    if (m->cached_key && m->cached_version == m->version && key_eq(m->header.type, m->cached_key, key)) {
+    Type* t = m->header.type;
+    int strings = t->key_kind == ALDER_KEY_STRING;
+    uint64_t summary = strings ? string_prefix(load_string(key)) : 0;
+    if (m->cached_key && m->cached_version == m->version &&
+        (strings ? summary == m->cached_summary && ((summary & 0xff) < 8 || key_eq(t, m->cached_key, key))
+                 : key_eq(t, m->cached_key, key))) {
         if (key_slot) *key_slot = m->cached_key;
         return m->cached_slot;
     }
     char* found_key;
-    char* slot = search_slot(m, key, &found_key);
+    char* slot = search_slot(m, key, summary, &found_key);
     if (!slot) return NULL;
     if (key_slot) *key_slot = found_key;
     // A map shared between threads is only read there (§22), and reads mustn't write.
@@ -605,6 +710,7 @@ static char* find_slot(AlderMap* m, const void* key, char** key_slot) {
         m->cached_version = m->version;
         m->cached_key = found_key;
         m->cached_slot = slot;
+        m->cached_summary = summary;
     }
     return slot;
 }
@@ -652,7 +758,7 @@ void alder_map_set(AlderMap* m, const void* key, void* value) {
     } else {
         char* entry = hash_add(m, key, key_hash(t, key));
         key_slot = entry + ENTRY_KEY;
-        slot = entry + ENTRY_VALUE;
+        slot = entry + entry_value(t);
     }
     retain_key(t, key_slot);
     if (size) memcpy(slot, value, size);
@@ -808,7 +914,8 @@ void* alder_map_last(AlderMap* m, const AlderLoc* loc) {
 /// Append the keys of `x`'s subtree in [lo, hi); returns 0 once past `hi`.
 static int bt_range(Type* t, AlderBNode* x, const void* lo, const void* hi, ListCtx* ctx) {
     if (!x) return 1;
-    for (int i = bt_lower_bound(t, x, lo); i <= x->n; ++i) {
+    Probe p = probe_of(t, lo);
+    for (int i = bt_lower_bound(t, x, &p); i <= x->n; ++i) {
         if (!x->leaf && !bt_range(t, x->child[i], lo, hi, ctx)) return 0;
         if (i == x->n) break;
         if (key_cmp(t, bt_key(x, i), hi) >= 0) return 0;
@@ -855,7 +962,7 @@ int8_t alder_map_next(AlderMap* m, AlderMapIter* it, void** key_out, void** valu
         char* entry = entry_at(m, it->pos++);
         if (!entry_hash(entry)) continue;
         *key_out = entry + ENTRY_KEY;
-        if (value_out) *value_out = entry + ENTRY_VALUE;
+        if (value_out) *value_out = entry + entry_value(t);
         return 1;
     }
     return 0;
@@ -933,7 +1040,7 @@ void rt_map_free_contents(AlderMap* m) {
         char* entry = entry_at(m, e);
         if (!entry_hash(entry)) continue;
         release_key(t, entry + ENTRY_KEY);
-        release_value(t, entry + ENTRY_VALUE);
+        release_value(t, entry + entry_value(t));
     }
     free(m->entries);
     free(m->index);

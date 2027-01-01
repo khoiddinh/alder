@@ -10,6 +10,7 @@
 #include <functional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace alder {
@@ -130,6 +131,7 @@ BuiltinEffect builtinEffect(CallExpr* c) {
 constexpr size_t kMaxParams = 60;
 constexpr uint64_t kGlobal = uint64_t(1) << 63; // a global or static field, or what's in one
 constexpr uint64_t kFresh = uint64_t(1) << 62;  // an object made during the call
+constexpr uint64_t kSite = uint64_t(1) << 61;   // the one object whose escape is being checked (§23)
 
 uint64_t paramBit(size_t i) { return i < kMaxParams ? uint64_t(1) << i : kGlobal; }
 
@@ -391,6 +393,16 @@ public:
         }
     }
 
+    /// For one object: made by `site` (a constructor call) into the local `var`. `run` then
+    /// also works out whether the object may outlive `var`'s block (`escaped`): whether it (as
+    /// opposed to what it holds) may end up anywhere but `var` and the call's own temporaries.
+    SummaryWalker(Program& program, RefTypes& refs, FuncDecl* fn, const CallExpr* site, const Symbol* var)
+        : SummaryWalker(program, refs, fn) {
+        site_ = site;
+        siteVar_ = var;
+    }
+    bool escaped() const { return escaped_; }
+
     Summary run() {
         for (int round = 0; round < 8; ++round) { // variables' sets grow; go again until they stop
             changed_ = false;
@@ -412,11 +424,14 @@ public:
     }
     void refBinding(const Symbol* sym, Expr* iterable) { refBindings_[sym] = iterable; }
     void region(RegionStmt* r) { walkBlock(*this, r->body); }
-    void raise(RaiseStmt* r) { eval(r->value); } // copied out if it leaves a region
+    void raise(RaiseStmt* r) { // copied out if it leaves a region
+        if (eval(r->value).reach & kSite) escaped_ = true;
+    }
     void handles(TryStmt*) {}
     void ret(ReturnStmt* r) {
         Origin v = eval(r->value);
         out_.returns |= v.reach; // the result, or anything it holds, may be any of these
+        if (v.reach & kSite) escaped_ = true;
     }
     void indices(Expr* target) {
         if (auto* i = dyn_cast<IndexExpr>(target)) {
@@ -430,13 +445,14 @@ public:
     /// A `for` loop's variable: an element of the iterable.
     Origin element(Expr* iterable) {
         Origin v = eval(iterable);
-        return {v.reach, v.reach};
+        return {v.reach & ~kSite, v.reach & ~kSite}; // nothing holds the checked object (that's an escape)
     }
 
     void assign(Expr* target, Expr*, Origin v, SourceSpan) {
         if (auto* n = dyn_cast<NameExpr>(target)) {
             Symbol* sym = n->symbol;
             if (!sym) return;
+            if (site_ && sym == siteVar_) escaped_ = true; // replaced: its block holds more than one
             if (sym->kind == SymbolKind::Global) {
                 store(v.reach, kGlobal, false);
             } else if (auto it = refBindings_.find(sym); it != refBindings_.end()) {
@@ -457,6 +473,10 @@ public:
             return;
         }
         if (auto* i = dyn_cast<IndexExpr>(target)) {
+            if (i->base->type && i->base->type->is(TypeKind::Ptr)) { // raw memory: anything may read it
+                store(v.reach, kGlobal, false);
+                return;
+            }
             storeInto(i->base, v.reach);
             if (isMap(i->base) && !i->indices.empty()) storeInto(i->base, eval(i->indices[0]).reach); // the key
         }
@@ -464,6 +484,13 @@ public:
 
     Origin eval(Expr* e) {
         if (!e) return {};
+        if (site_)
+            if (auto* spawn = dyn_cast<SpawnExpr>(e)) { // the new thread keeps what it's given
+                auto* m = dyn_cast<MemberExpr>(spawn->call->callee);
+                if (m && !m->staticMember && (eval(m->base).reach & kSite)) escaped_ = true;
+                for (CallArg& a : spawn->call->args)
+                    if (eval(a.value).reach & kSite) escaped_ = true;
+            }
         if (!refs_.holds(e->type)) {
             visit(e);
             return {};
@@ -480,13 +507,13 @@ public:
             auto* m = cast<MemberExpr>(e);
             if (m->staticMember) return {kGlobal, kGlobal};
             Origin b = eval(m->base);
-            return {b.reach, b.reach}; // something the base holds
+            return {b.reach & ~kSite, b.reach & ~kSite}; // something the base holds
         }
         case NodeKind::Index: {
             auto* i = cast<IndexExpr>(e);
             for (Expr* x : i->indices) eval(x);
             Origin b = eval(i->base);
-            return {b.reach, b.reach};
+            return {b.reach & ~kSite, b.reach & ~kSite};
         }
         case NodeKind::Slice: {
             auto* s = cast<SliceExpr>(e);
@@ -494,10 +521,12 @@ public:
             eval(s->stop);
             Origin b = eval(s->base);
             if (s->base->type && s->base->type->is(TypeKind::String)) return {kFresh, kFresh};
-            return {kFresh, kFresh | b.reach}; // a new list of the same elements
+            return {kFresh, kFresh | (b.reach & ~kSite)}; // a new list of the same elements
         }
         case NodeKind::Call: return call(cast<CallExpr>(e));
-        case NodeKind::Copy: eval(cast<CopyExpr>(e)->operand); return {kFresh, kFresh};
+        case NodeKind::Copy: // `copy(x)` of an object nothing else refers to is that object
+            if (eval(cast<CopyExpr>(e)->operand).reach & kSite) escaped_ = true;
+            return {kFresh, kFresh};
         case NodeKind::Try: return eval(cast<TryExpr>(e)->operand);
         case NodeKind::Conditional: { // either side
             auto* c = cast<ConditionalExpr>(e);
@@ -528,6 +557,9 @@ private:
     RefTypes& refs_;
     FuncDecl* fn_;
     Symbol* self_ = nullptr;
+    const CallExpr* site_ = nullptr;
+    const Symbol* siteVar_ = nullptr;
+    bool escaped_ = false;
     Summary out_;
     std::unordered_map<const Symbol*, size_t> params_;
     std::unordered_map<const Symbol*, Origin> vars_;
@@ -535,6 +567,7 @@ private:
     bool changed_ = false;
 
     void grow(const Symbol* sym, uint64_t alias, uint64_t reach) {
+        if (sym != siteVar_ && ((alias | reach) & kSite)) escaped_ = true; // another name for it
         Origin& o = vars_[sym];
         Origin before = o;
         o.alias |= alias;
@@ -552,6 +585,7 @@ private:
 
     /// Values from `sources` stored where `targets` says.
     void store(uint64_t sources, uint64_t targets, bool assigned) {
+        if (sources & kSite) escaped_ = true;
         if (!targets) return;
         std::vector<uint64_t>& to = assigned ? out_.assigned : out_.into;
         for (size_t k = 0; k + 1 < to.size(); ++k)
@@ -561,6 +595,7 @@ private:
 
     /// Storing into the object `object` is: into each parameter object or global it may be.
     void storeInto(Expr* object, uint64_t sources) {
+        if (sources & kSite) escaped_ = true;
         if (!sources) return;
         if (auto* m = dyn_cast<MemberExpr>(object); m && m->staticMember) {
             store(sources, kGlobal, false);
@@ -585,6 +620,9 @@ private:
             BuiltinEffect effect = builtinEffect(c);
             uint64_t args = 0;
             for (const Origin& a : written) args |= a.reach;
+            // Given a raw pointer (`atomic.store(p, x)`), it may write the others through it.
+            for (CallArg& a : c->args)
+                if (a.value->type && a.value->type->is(TypeKind::Ptr)) store(args, kGlobal, false);
             if (effect.stores && member) {
                 storeInto(member->base, args);
                 return {};
@@ -595,8 +633,15 @@ private:
             if (!effect.makes) o.alias |= given;
             return o;
         }
+        if (callees.known && callees.receiver && callees.fns.empty()) {
+            // A method with no summary to go by (a generic class's, say): it may keep anything.
+            if (receiver.reach & kSite) escaped_ = true;
+            for (const Origin& a : written)
+                if (a.reach & kSite) escaped_ = true;
+        }
         Origin result;
-        if (callees.isNew) result = {kFresh, kFresh};
+        bool isSite = c == site_;
+        if (callees.isNew) result = isSite ? Origin{kSite, kSite} : Origin{kFresh, kFresh};
         if (callees.fns.empty() && !callees.isNew) { // a struct: made of its arguments
             result = {kFresh, kFresh};
             for (const Origin& a : written) result.reach |= a.reach;
@@ -607,9 +652,18 @@ private:
             size_t n = s ? s->into.size() - 1 : 0;
             auto originOf = [&](size_t k) -> Origin {
                 if (k >= args.size()) return {};
-                if (!args[k]) return {kFresh, kFresh}; // a constructor's new object
+                if (!args[k])
+                    return isSite ? Origin{kSite, kSite} : Origin{kFresh, kFresh}; // a constructor's new object
                 return eval(args[k]);
             };
+            for (size_t k = 0; k < args.size() && k < fn->params.size(); ++k) {
+                // A `copy` parameter may be given the object itself (when nothing else refers
+                // to it), and then keep it; a function with no body may keep anything.
+                if ((!s || fn->params[k].mode == ParamMode::Copy) && (originOf(k).reach & kSite)) escaped_ = true;
+            }
+            // `__init__` keeping `self` in something it holds (or in itself).
+            if (isSite && s && !args.empty() && !args[0] && ((s->into[0] & paramBit(0)) || s->assigned[0]))
+                escaped_ = true;
             if (!s) { // not analysed (no body): it may return or keep anything
                 result.alias |= kFresh;
                 for (size_t k = 0; k < args.size(); ++k) result.alias |= originOf(k).reach;
@@ -1058,11 +1112,11 @@ private:
 
 } // namespace
 
-void checkRegions(ModuleNode* module, TypeChecker& checker, const SourceManager& sources, DiagnosticEngine& diags) {
-    RefTypes refs(checker);
-    Program program(module);
-    // Summaries only grow, so this ends; each round sees the last round's summaries of the
-    // functions it calls.
+namespace {
+
+/// Every function's summary. They only grow, so this ends; each round sees the last round's
+/// summaries of the functions it calls.
+void computeSummaries(Program& program, RefTypes& refs) {
     for (bool changed = true; changed;) {
         changed = false;
         for (FuncDecl* fn : program.functions()) {
@@ -1079,7 +1133,80 @@ void checkRegions(ModuleNode* module, TypeChecker& checker, const SourceManager&
             }
         }
     }
+}
+
+/// `x = C(...)` and `x: C = C(...)`: a local made from a class's constructor, of that class.
+void findObjectSites(Stmt* s, std::vector<std::pair<const CallExpr*, const Symbol*>>& out) {
+    if (!s) return;
+    auto site = [&](const Symbol* var, Expr* value) {
+        auto* call = dyn_cast_or_null<CallExpr>(value);
+        auto* name = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
+        if (var && var->kind == SymbolKind::Local && name && name->symbol && name->symbol->kind == SymbolKind::Class &&
+            call->type == var->type)
+            out.emplace_back(call, var);
+    };
+    auto block = [&](BlockStmt* b) { findObjectSites(b, out); };
+    switch (s->kind()) {
+    case NodeKind::Block:
+        for (Stmt* inner : cast<BlockStmt>(s)->stmts) findObjectSites(inner, out);
+        return;
+    case NodeKind::AssignStmt: {
+        auto* a = cast<AssignStmt>(s);
+        if (a->declares && !a->op) site(a->declared, a->value);
+        return;
+    }
+    case NodeKind::VarDeclStmt: {
+        auto* d = cast<VarDeclStmt>(s);
+        site(d->symbol, d->init);
+        return;
+    }
+    case NodeKind::IfStmt:
+        for (CondBlock& b : cast<IfStmt>(s)->branches) block(b.body);
+        block(cast<IfStmt>(s)->elseBody);
+        return;
+    case NodeKind::WhileStmt: return block(cast<WhileStmt>(s)->body);
+    case NodeKind::ForStmt: return block(cast<ForStmt>(s)->body);
+    case NodeKind::MatchStmt:
+        for (MatchCase& c : cast<MatchStmt>(s)->cases) block(c.body);
+        return;
+    case NodeKind::TryStmt: {
+        auto* t = cast<TryStmt>(s);
+        block(t->body);
+        for (ExceptClause& e : t->excepts) block(e.body);
+        block(t->finallyBody);
+        return;
+    }
+    case NodeKind::WithStmt: return block(cast<WithStmt>(s)->body);
+    case NodeKind::RegionStmt: return block(cast<RegionStmt>(s)->body);
+    case NodeKind::UnsafeStmt: return block(cast<UnsafeStmt>(s)->body);
+    default: return;
+    }
+}
+
+} // namespace
+
+void checkRegions(ModuleNode* module, TypeChecker& checker, const SourceManager& sources, DiagnosticEngine& diags) {
+    RefTypes refs(checker);
+    Program program(module);
+    computeSummaries(program, refs);
     for (FuncDecl* fn : program.functions()) RegionChecker(program, refs, sources, diags, fn).run();
+}
+
+std::unordered_set<const CallExpr*> findStackObjects(ModuleNode* module, TypeChecker& checker) {
+    RefTypes refs(checker);
+    Program program(module);
+    computeSummaries(program, refs);
+    std::unordered_set<const CallExpr*> found;
+    for (FuncDecl* fn : program.functions()) {
+        std::vector<std::pair<const CallExpr*, const Symbol*>> sites;
+        findObjectSites(fn->body, sites);
+        for (auto [call, var] : sites) {
+            SummaryWalker walker(program, refs, fn, call, var);
+            walker.run();
+            if (!walker.escaped()) found.insert(call);
+        }
+    }
+    return found;
 }
 
 } // namespace alder

@@ -89,7 +89,8 @@ private:
         std::vector<const Symbol*> subclasses;                  // direct ones
         llvm::GlobalVariable* info = nullptr;                   // AlderClassInfo, then the vtable
         llvm::Function* ctor = nullptr;                         // alder.C.new
-        FuncDecl* init = nullptr;                               // the `__init__` it runs, if any
+        llvm::Function* initAt = nullptr; // alder.C.init: the same, for an object already allocated (first argument)
+        FuncDecl* init = nullptr;         // the `__init__` it runs, if any
     };
 
     /// A counted value (string, list or view) and its type.
@@ -267,6 +268,8 @@ private:
         MapEq,
         BufMap,
         StrAppend,
+        StrAppendBuf,
+        ObjectInitStack,
         PerfNow,
         PerfRecord,
         ObjectNew,
@@ -577,10 +580,17 @@ private:
     llvm::Value* emitMember(MemberExpr* member);
     /// Whether a subclass of `cls` (at any depth) overrides the method `name`.
     bool overriddenBelow(const Symbol* cls, const std::string& name);
+    /// The one class whose objects (its own, or its subclasses') can be behind a value of this
+    /// interface, or null when there are more, or a struct implements it.
+    const Symbol* soleImplementer(const Symbol* iface);
+    std::vector<const Symbol*> allTypes_; // every class and struct in the program
     /// The function to call for `fn` on `obj`, whose static class is `cls`: `fn` itself, or a
     /// vtable lookup when subclasses override it.
     llvm::Value* methodTarget(llvm::Value* obj, const Symbol* cls, FuncDecl* fn);
     llvm::Value* emitConstruct(CallExpr* call, Symbol* cls);
+    /// Constructor calls whose object lives in the calling function's frame (§23,
+    /// `findStackObjects`).
+    std::unordered_set<const CallExpr*> stackObjects_;
     llvm::Value* emitMethodCall(CallExpr* call, MemberExpr* member);
     llvm::FunctionType* functionType(const Signature& sig, bool method);
     /// Call the dunder `name` on `self` (of class `type`) with values already computed; null
@@ -635,6 +645,12 @@ private:
     void emitListSetLen(llvm::Value* list, llvm::Value* n, const Type* listType);
     void emitExtend(llvm::Value* list, llvm::Value* source, const Type* sourceType, SourceSpan at);
     llvm::Value* emitConcat(llvm::Value* lhs, llvm::Value* rhs, const Type* type);
+    /// Whether `expr` builds a string out of pieces (strings joined with `+`, and `str(x)`)
+    /// that are better written one after another into a buffer than made into strings of their
+    /// own: with more than two pieces, or any `str(x)` of something not a string.
+    bool buildsString(const Expr* expr);
+    /// Write `expr`'s text into `buf`, piece by piece, in evaluation order.
+    void emitStringPieces(llvm::Value* buf, Expr* expr);
     llvm::Value* listToView(llvm::Value* list);
     /// A new list (+1) with a view's elements (nested lists copied too).
     llvm::Value* copyView(llvm::Value* view, const Type* type, Expr* operand);
@@ -764,6 +780,7 @@ private:
     std::unordered_map<const Symbol*, ClassLayout> classes_;
     std::unordered_map<const Symbol*, StructLayout> structs_;
     std::unordered_map<std::string, llvm::Constant*> itables_;
+    std::unordered_map<const Symbol*, const Symbol*> soleImplementers_;
 
     std::unordered_map<const FuncDecl*, llvm::Function*> functions_;
     std::unordered_map<const Symbol*, llvm::Value*> slots_; // variables' storage addresses

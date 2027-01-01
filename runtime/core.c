@@ -59,7 +59,7 @@ void* rt_alloc_object(const AlderTypeInfo* type, size_t size) {
     }
     int gc_tracked = type->flags & ALDER_TYPE_GC;
     if (gc_tracked) rt_gc_before_alloc(t);
-    AlderObject* obj = rt_malloc(size);
+    AlderObject* obj = rt_obj_alloc(size);
     obj->rc = 1;
     obj->gc_prev = NULL;
     obj->gc_next = NULL;
@@ -122,11 +122,15 @@ static void retain_elements(const AlderList* list, int64_t start, int64_t count)
 }
 
 void alder_free(AlderObject* obj) {
+    if (obj->flags & ALDER_OBJ_STACK) { // its memory is the frame's
+        rt_free_contents(obj);
+        return;
+    }
     RtThread* t = &rt_thread;
     ++t->frees;
     if (obj->gc_next) rt_gc_untrack(t, obj);
     rt_free_contents(obj);
-    free(obj);
+    rt_obj_free(obj);
 }
 
 void rt_free_contents(AlderObject* obj) {
@@ -404,34 +408,46 @@ AlderString* alder_str_concat(const AlderString* a, const AlderString* b) {
     return s;
 }
 
-AlderString* alder_str_append(AlderString* a, const AlderString* b) {
-    if (b->len == 0) return a;
-    // Only the caller can see `a`, so it may change in place: strings are values, and nothing
-    // can tell. A string grown this way keeps room to spare (log2 of its capacity, in bytes
-    // after the fields and including the NUL, is in the header's `reserved`), so building a
-    // string by repeated `+=` takes linear time, as in CPython.
+/// `a` followed by `len` bytes at `data` (`chars` characters), which aren't in `a`. Only the
+/// caller can see `a`, so it may change in place: strings are values, and nothing can tell. A
+/// string grown this way keeps room to spare (log2 of its capacity, in bytes after the fields
+/// and including the NUL, is in the header's `reserved`), so building a string by repeated
+/// `+=` takes linear time, as in CPython.
+static AlderString* str_append_bytes(AlderString* a, const char* data, int64_t len, int64_t chars) {
+    if (len == 0) return a;
+    int64_t a_len = a->len;
     if (a->header.rc != 1 || (a->header.flags & (RT_SLOW_FLAGS | ALDER_OBJ_FROZEN))) {
+        AlderString* s = str_alloc(a_len + len);
+        memcpy(s->data, a->data, (size_t)a_len);
+        memcpy(s->data + a_len, data, (size_t)len);
+        s->chars = a->chars + chars;
+        rt_release(&a->header);
+        return s;
+    }
+    uint64_t capacity = a->header.reserved ? (uint64_t)1 << a->header.reserved : (uint64_t)a_len + 1;
+    uint64_t needed = (uint64_t)(a_len + len) + 1;
+    if (needed > capacity) {
+        unsigned shift = 4;
+        while (((uint64_t)1 << shift) < needed) ++shift;
+        a = rt_obj_realloc(a, sizeof(AlderString) + ((size_t)1 << shift));
+        a->header.reserved = shift;
+    }
+    memcpy(a->data + a_len, data, (size_t)len);
+    a->len = a_len + len;
+    a->chars += chars;
+    a->data[a->len] = '\0';
+    return a;
+}
+
+AlderString* alder_str_append(AlderString* a, const AlderString* b) {
+    // `s += s` can't reach here with one reference to `s`, but stay safe: b's text moves if
+    // `a` is reallocated.
+    if (a == b) {
         AlderString* s = alder_str_concat(a, b);
         rt_release(&a->header);
         return s;
     }
-    int64_t a_len = a->len;
-    int64_t b_len = b->len;
-    int same = a == b; // `s += s` (it can't be, as `a` has one reference, but stay safe)
-    uint64_t capacity = a->header.reserved ? (uint64_t)1 << a->header.reserved : (uint64_t)a_len + 1;
-    uint64_t needed = (uint64_t)(a_len + b_len) + 1;
-    if (needed > capacity) {
-        unsigned shift = 4;
-        while (((uint64_t)1 << shift) < needed) ++shift;
-        a = rt_realloc(a, sizeof(AlderString) + ((size_t)1 << shift));
-        a->header.reserved = shift;
-        if (same) b = a;
-    }
-    memcpy(a->data + a_len, b->data, (size_t)b_len);
-    a->len = a_len + b_len;
-    a->chars += same ? a->chars : b->chars;
-    a->data[a->len] = '\0';
-    return a;
+    return str_append_bytes(a, b->data, b->len, b->chars);
 }
 
 int8_t alder_str_eq(const AlderString* a, const AlderString* b) {
@@ -477,11 +493,12 @@ typedef struct {
     char data[2];
 } AlderChar;
 
-static AlderChar ascii_chars[128];
+// Not `static`: an optimised program inlines `alder_str_index` and reads it directly.
+AlderChar alder_ascii_chars[128];
 
 __attribute__((constructor)) static void init_ascii_chars(void) {
     for (int c = 0; c < 128; ++c) {
-        AlderChar* s = &ascii_chars[c];
+        AlderChar* s = &alder_ascii_chars[c];
         s->header.rc = 1;
         s->header.type = &alder_string_type;
         s->header.flags = ALDER_OBJ_IMMORTAL;
@@ -492,9 +509,9 @@ __attribute__((constructor)) static void init_ascii_chars(void) {
     }
 }
 
-static AlderString* ascii_char(unsigned char c) { return (AlderString*)&ascii_chars[c]; }
+static AlderString* ascii_char(unsigned char c) { return (AlderString*)&alder_ascii_chars[c]; }
 
-AlderString* alder_str_index(const AlderString* s, int64_t index, const AlderLoc* loc) {
+__attribute__((noinline)) static AlderString* str_index_slow(const AlderString* s, int64_t index, const AlderLoc* loc) {
     int64_t i = index < 0 ? index + s->chars : index;
     if (i < 0 || i >= s->chars) alder_panic_index(index, s->chars, "string", loc);
     int64_t begin = byte_offset(s, i);
@@ -502,6 +519,14 @@ AlderString* alder_str_index(const AlderString* s, int64_t index, const AlderLoc
     int64_t end = begin + 1;
     while (end < s->len && is_continuation((unsigned char)s->data[end])) ++end;
     return alder_str_new(s->data + begin, end - begin);
+}
+
+AlderString* alder_str_index(const AlderString* s, int64_t index, const AlderLoc* loc) {
+    // ASCII text (every byte a character) at a valid, non-negative index: small enough to be
+    // inlined into an optimised program.
+    if (__builtin_expect(s->len == s->chars && (uint64_t)index < (uint64_t)s->len, 1))
+        return ascii_char((unsigned char)s->data[index]);
+    return str_index_slow(s, index, loc);
 }
 
 int64_t alder_str_ord(const AlderString* s, const AlderLoc* loc) {
@@ -678,17 +703,30 @@ void alder_list_truncate(AlderList* list, int64_t n) {
 // ============================================================================
 
 void alder_buf_init(AlderBuf* buf) {
-    buf->data = NULL;
+    buf->data = buf->small; // short text (most of it) needs no allocation
     buf->len = 0;
-    buf->cap = 0;
+    buf->cap = (int64_t)sizeof buf->small;
 }
 
-static void buf_reserve(AlderBuf* buf, int64_t extra) {
-    if (buf->len + extra <= buf->cap) return;
-    int64_t cap = buf->cap < 64 ? 64 : buf->cap * 2;
+static void buf_free(AlderBuf* buf) {
+    if (buf->data != buf->small) free(buf->data);
+}
+
+__attribute__((noinline)) static void buf_grow(AlderBuf* buf, int64_t extra) {
+    int64_t cap = buf->cap * 2;
     while (cap < buf->len + extra) cap *= 2;
-    buf->data = checked_realloc(buf->data, (size_t)cap);
+    if (buf->data == buf->small) {
+        char* data = checked_realloc(NULL, (size_t)cap);
+        memcpy(data, buf->small, (size_t)buf->len);
+        buf->data = data;
+    } else {
+        buf->data = checked_realloc(buf->data, (size_t)cap);
+    }
     buf->cap = cap;
+}
+
+static inline void buf_reserve(AlderBuf* buf, int64_t extra) {
+    if (__builtin_expect(buf->len + extra > buf->cap, 0)) buf_grow(buf, extra);
 }
 
 void alder_buf_lit(AlderBuf* buf, const char* s, int64_t len) {
@@ -699,16 +737,41 @@ void alder_buf_lit(AlderBuf* buf, const char* s, int64_t len) {
 
 static void buf_cstr(AlderBuf* buf, const char* s) { alder_buf_lit(buf, s, (int64_t)strlen(s)); }
 
+/// The decimal digits of `v`, written backwards from `end`; returns where they start.
+static char* format_u64(uint64_t v, char* end) {
+    static const char pairs[] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+                                "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+                                "8081828384858687888990919293949596979899";
+    char* p = end;
+    while (v >= 100) {
+        unsigned k = (unsigned)(v % 100) * 2;
+        v /= 100;
+        *--p = pairs[k + 1];
+        *--p = pairs[k];
+    }
+    if (v >= 10) {
+        *--p = pairs[v * 2 + 1];
+        *--p = pairs[v * 2];
+    } else {
+        *--p = (char)('0' + v);
+    }
+    return p;
+}
+
 void alder_buf_i64(AlderBuf* buf, int64_t v) {
     char text[24];
-    snprintf(text, sizeof text, "%lld", (long long)v);
-    buf_cstr(buf, text);
+    char* end = text + sizeof text;
+    uint64_t magnitude = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    char* p = format_u64(magnitude, end);
+    if (v < 0) *--p = '-';
+    alder_buf_lit(buf, p, end - p);
 }
 
 void alder_buf_u64(AlderBuf* buf, uint64_t v) {
     char text[24];
-    snprintf(text, sizeof text, "%llu", (unsigned long long)v);
-    buf_cstr(buf, text);
+    char* end = text + sizeof text;
+    char* p = format_u64(v, end);
+    alder_buf_lit(buf, p, end - p);
 }
 
 void alder_buf_bool(AlderBuf* buf, int8_t v) { buf_cstr(buf, v ? "true" : "false"); }
@@ -829,7 +892,7 @@ void alder_buf_str_repr(AlderBuf* buf, const AlderString* s) {
 void alder_buf_print_line(AlderBuf* buf) {
     alder_buf_lit(buf, "\n", 1);
     fwrite(buf->data, 1, (size_t)buf->len, stdout);
-    free(buf->data);
+    buf_free(buf);
     alder_buf_init(buf);
 }
 
@@ -838,8 +901,16 @@ _Noreturn void rt_panic_buf(AlderBuf* buf, const AlderLoc* loc) { alder_panic(bu
 
 /// The text as a new string, and free the buffer.
 AlderString* alder_buf_to_string(AlderBuf* buf) {
-    AlderString* s = alder_str_new(buf->data ? buf->data : "", buf->len);
-    free(buf->data);
+    AlderString* s = alder_str_new(buf->data, buf->len);
+    buf_free(buf);
+    alder_buf_init(buf);
+    return s;
+}
+
+/// `s += <text built in buf>`: `a` followed by the buffer's text; frees the buffer.
+AlderString* alder_str_append_buf(AlderString* a, AlderBuf* buf) {
+    AlderString* s = str_append_bytes(a, buf->data, buf->len, count_chars(buf->data, buf->len));
+    buf_free(buf);
     alder_buf_init(buf);
     return s;
 }

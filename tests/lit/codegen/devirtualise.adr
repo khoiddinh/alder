@@ -1,0 +1,57 @@
+# Calls through an interface that only one class implements (it or its subclasses) don't go
+# through the itable: the method is called directly, or through the class's vtable when a
+# subclass overrides it. An interface with two implementers keeps the itable call. Checked
+# before optimisation, where the calls are as generated.
+#
+# UNSUPPORTED: asan
+# RUN: %alderc %s --emit-llvm -o - | %FileCheck %s
+
+interface Shape:
+    fn area(self) -> int
+
+interface Named:
+    fn name(self) -> string
+
+interface Sized:
+    fn size(self) -> int
+
+class Square{Shape, Named}:
+    side: int = 2
+    fn area(self) -> int:
+        return self.side * self.side
+    fn name(self) -> string:
+        return "square"
+
+class BigSquare(Square):
+    fn name(self) -> string:
+        return "big square"
+
+class Box{Sized}:
+    fn size(self) -> int:
+        return 1
+
+class Bag{Sized}:
+    fn size(self) -> int:
+        return 2
+
+fn area_of(s: Shape) -> int:
+    return s.area()
+
+fn name_of(n: Named) -> string:
+    return n.name()
+
+fn size_of(s: Sized) -> int:
+    return s.size()
+
+fn main():
+    print(area_of(Square()), name_of(BigSquare()), size_of(Box()), size_of(Bag()))
+
+# CHECK-LABEL: define internal i64 @alder.area_of(
+# CHECK-NOT:   itable
+# CHECK:       call i64 @alder.Square.area(
+# CHECK-LABEL: define internal ptr @alder.name_of(
+# CHECK-NOT:   itable
+# CHECK:       vtable.slot
+# CHECK-LABEL: define internal i64 @alder.size_of(
+# CHECK:       %itable = extractvalue
+# CHECK-LABEL: define

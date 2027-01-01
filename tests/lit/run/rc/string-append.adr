@@ -1,6 +1,8 @@
 # `s += t` on a local appends in place when nothing else holds the string, so building a
 # string piece by piece takes linear time. Another reference (an alias, a list element), a
 # global or a `ref` parameter makes it copy instead, so no other name sees the change.
+# Strings joined with `+` and `str(x)` are written into one buffer, and `s += <such a join>`
+# appends the buffer's text, so the pieces are never strings of their own.
 #
 # RUN: %alderc --rc-stats %s -o %t
 # RUN: %t 2>&1 | %FileCheck %s
@@ -37,6 +39,11 @@ fn main() -> void:
     w = g
     g += "!"
     print(g, w, v[len(v) - 1])
+    x = "π"
+    y = x
+    x += str(3) + "." + str(14)
+    z = "[" + str(1.5) + "|" + str(true) + "|" + x + "]"
+    print(x, y, len(x), z, len(z))
 
 # CHECK:      abcd ab
 # CHECK-NEXT: abcdabcd 8
@@ -44,4 +51,5 @@ fn main() -> void:
 # CHECK-NEXT: ['0', '01', '012', '0123', '01234']
 # CHECK-NEXT: 54
 # CHECK-NEXT: global! global !
-# CHECK-NEXT: rc-stats: 42 allocated, 42 freed, 0 live
+# CHECK-NEXT: π3.14 π 5 [1.5|true|π3.14] 16
+# CHECK-NEXT: rc-stats: 26 allocated, 26 freed, 0 live

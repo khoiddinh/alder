@@ -2,6 +2,7 @@
 #include "codegen/IRGen.h"
 
 #include "codegen/Backend.h"
+#include "sema/Regions.h"
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
@@ -458,6 +459,7 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* source, std::unique_pt
     }
     ModuleNode* module = &filtered;
     if (!checkSupported(module)) return nullptr;
+    stackObjects_ = findStackObjects(module, checker_);
 
     module_ = std::move(into);
     declareRuntimeTypes();
@@ -498,7 +500,8 @@ void IRGen::declareRuntimeTypes() {
     stringTy_ = llvm::StructType::create(context_, {headerTy_, i64, i64}, "alder.string"); // text follows
     listTy_ = llvm::StructType::create(context_, {headerTy_, i64, i64, ptr}, "alder.list");
     viewTy_ = llvm::StructType::create(context_, {ptr, i64, i64}, "alder.view");
-    bufTy_ = llvm::StructType::create(context_, {ptr, i64, i64}, "alder.buf");
+    bufTy_ = llvm::StructType::create(context_, {ptr, i64, i64, llvm::ArrayType::get(builder_.getInt8Ty(), 64)},
+                                      "alder.buf"); // AlderBuf
     locTy_ = llvm::StructType::create(context_, {ptr, ptr, i32, i32}, "alder.loc");
     typeInfoTy_ = llvm::StructType::create(context_, {ptr, i32, i32, i64, ptr, i32, i32}, "alder.typeinfo");
     mapTy_ = llvm::StructType::create(context_, {headerTy_, i64, i64}, "alder.map"); // the rest is the runtime's
@@ -632,8 +635,29 @@ void IRGen::emitFunction(FuncDecl* fn) {
     pushScope(); // the parameters the function owns
     size_t i = 0;
     unsigned argNo = 0;
+    // A borrowed object is kept alive by the caller for the whole call: telling the optimiser
+    // it can be read lets it hoist loads of its fields, length and data out of loops.
+    auto knownObject = [&](llvm::Argument* arg, const Type* type) {
+        uint64_t bytes = 0;
+        if (type->is(TypeKind::List))
+            bytes = sizeOf(listTy_);
+        else if (type->is(TypeKind::String))
+            bytes = sizeOf(stringTy_);
+        else if (type->isMapOrSet())
+            bytes = sizeOf(mapTy_);
+        else if (type->isClass() && type->decl && type->decl->kind == SymbolKind::Class)
+            bytes = sizeOf(layoutOf(type->decl).type);
+        if (!bytes) return;
+        arg->addAttr(llvm::Attribute::NonNull);
+        arg->addAttr(llvm::Attribute::NoUndef);
+        arg->addAttr(llvm::Attribute::getWithDereferenceableBytes(context_, bytes));
+        arg->addAttr(llvm::Attribute::getWithAlignment(context_, llvm::Align(8)));
+    };
     for (const Param& p : fn->params) {
         llvm::Argument* arg = f->getArg(argNo++);
+        if (p.isSelf && owner->kind == SymbolKind::Class) knownObject(arg, p.symbol->type);
+        if (!p.isSelf && (sig.modes[i] == ParamMode::Default || sig.modes[i] == ParamMode::Final))
+            knownObject(arg, p.symbol->type);
         if (p.isSelf && owner->kind == SymbolKind::Struct) { // the receiver's own storage
             slots_[p.symbol] = arg;
             state.self = p.symbol;
@@ -897,6 +921,15 @@ void IRGen::emitAssign(AssignStmt* assign) {
     if (type->is(TypeKind::String) && name && stable(name, /*acrossStatements=*/false)) {
         // `s += t` on a local: the variable's reference goes to the runtime, which appends in
         // place when nothing else holds the string. Nothing in `t` can replace `s` meanwhile.
+        if (buildsString(assign->value)) {
+            llvm::Value* buf = createSlot(bufTy_, "append.buf");
+            builder_.CreateCall(runtime(Runtime::BufInit), {buf});
+            emitStringPieces(buf, assign->value);
+            llvm::Value* owned = builder_.CreateLoad(lower(type), address, "current");
+            builder_.CreateStore(builder_.CreateCall(runtime(Runtime::StrAppendBuf), {owned, buf}, "appended"),
+                                 address);
+            return;
+        }
         llvm::Value* rhs = emitExpr(assign->value);
         llvm::Value* owned = builder_.CreateLoad(lower(type), address, "current");
         builder_.CreateStore(builder_.CreateCall(runtime(Runtime::StrAppend), {owned, rhs}, "appended"), address);
@@ -1426,6 +1459,7 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::PowI64: return declare("alder_pow_i64", i64, {i64, i64, ptr});
     case Runtime::StrConcat: return declare("alder_str_concat", ptr, {ptr, ptr});
     case Runtime::StrAppend: return declare("alder_str_append", ptr, {ptr, ptr});
+    case Runtime::StrAppendBuf: return declare("alder_str_append_buf", ptr, {ptr, ptr});
     case Runtime::StrEq: return declare("alder_str_eq", i8, {ptr, ptr});
     case Runtime::StrCmp: return declare("alder_str_cmp", i64, {ptr, ptr});
     case Runtime::StrIndex: return declare("alder_str_index", ptr, {ptr, i64, ptr});
@@ -1490,6 +1524,7 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::PerfNow: return declare("alder_perf_now", i64, {});
     case Runtime::PerfRecord: return declare("alder_perf_record", voidTy, {ptr, i64});
     case Runtime::ObjectNew: return declare("alder_object_new", ptr, {ptr});
+    case Runtime::ObjectInitStack: return declare("alder_object_init_stack", voidTy, {ptr, ptr});
     case Runtime::BufObject: return declare("alder_buf_object", voidTy, {ptr, ptr});
     case Runtime::ParseInt:
         return declare("alder_parse_int", ptr, {ptr, builder_.getInt32Ty(), builder_.getInt32Ty(), ptr});

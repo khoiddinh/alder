@@ -78,14 +78,15 @@ target_compile_definitions(alder_core PUBLIC ALDER_VERSION="${PROJECT_VERSION}")
 if(LLVM_LINK_LLVM_DYLIB)
   target_link_libraries(alder_core PUBLIC LLVM)
 else()
-  llvm_map_components_to_libnames(ALDER_LLVM_LIBS support core transformutils passes target native instrumentation)
+  llvm_map_components_to_libnames(ALDER_LLVM_LIBS support core transformutils passes target native instrumentation
+    irreader linker)
   target_link_libraries(alder_core PUBLIC ${ALDER_LLVM_LIBS})
 endif()
 target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 # ---- Runtime library (linked into every compiled Alder program) ----
 set(ALDER_RT_SOURCES runtime/core.c runtime/gc.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c
-    runtime/raw.c runtime/region.c runtime/thread.c)
+    runtime/pool.c runtime/raw.c runtime/region.c runtime/thread.c)
 add_library(alder_rt STATIC ${ALDER_RT_SOURCES})
 set_target_properties(alder_rt PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
@@ -94,15 +95,40 @@ target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
 add_library(alder_rt_tsan STATIC ${ALDER_RT_SOURCES})
 set_target_properties(alder_rt_tsan PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(alder_rt_tsan PRIVATE -O1 -g -fsanitize=thread -Wall -Wextra)
+target_compile_definitions(alder_rt_tsan PRIVATE ALDER_NO_POOL) # TSan must see each allocation
+# The same again as LLVM bitcode, built by LLVM's own clang so this LLVM can read it. An
+# optimised build links it in before optimising, so small runtime functions (string
+# comparison, indexing, ...) can be inlined into the program; the library above is still
+# linked for the rest. (Backend::linkRuntimeBitcode)
+find_program(ALDER_CLANG clang PATHS ${LLVM_TOOLS_BINARY_DIR} NO_DEFAULT_PATH REQUIRED)
+find_program(ALDER_LLVM_LINK llvm-link PATHS ${LLVM_TOOLS_BINARY_DIR} NO_DEFAULT_PATH REQUIRED)
+set(ALDER_RT_BITCODE_PARTS)
+foreach(src ${ALDER_RT_SOURCES})
+  get_filename_component(part ${src} NAME_WE)
+  set(bc ${CMAKE_BINARY_DIR}/rt-bc/${part}.bc)
+  add_custom_command(OUTPUT ${bc}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/rt-bc
+    COMMAND ${ALDER_CLANG} -std=c11 -O2 -emit-llvm -c ${CMAKE_SOURCE_DIR}/${src} -o ${bc}
+    DEPENDS ${src} runtime/alder_rt.h runtime/internal.h
+    COMMENT "Compiling ${src} to bitcode")
+  list(APPEND ALDER_RT_BITCODE_PARTS ${bc})
+endforeach()
+set(ALDER_RT_BITCODE ${CMAKE_BINARY_DIR}/alder_rt.bc)
+add_custom_command(OUTPUT ${ALDER_RT_BITCODE}
+  COMMAND ${ALDER_LLVM_LINK} ${ALDER_RT_BITCODE_PARTS} -o ${ALDER_RT_BITCODE}
+  DEPENDS ${ALDER_RT_BITCODE_PARTS}
+  COMMENT "Linking the runtime's bitcode")
+add_custom_target(alder_rt_bitcode DEPENDS ${ALDER_RT_BITCODE})
 
 # ---- Compiler executable ----
 add_executable(alderc src/driver/main.cpp)
 target_link_libraries(alderc PRIVATE alder_core)
-add_dependencies(alderc alder_rt alder_rt_tsan)
+add_dependencies(alderc alder_rt alder_rt_tsan alder_rt_bitcode)
 # Where alderc finds the runtime when linking (overridable with ALDER_RUNTIME at run time).
 target_compile_definitions(alderc PRIVATE ALDER_RUNTIME_LIB="$<TARGET_FILE:alder_rt>"
                                           ALDER_RUNTIME_TSAN_LIB="$<TARGET_FILE:alder_rt_tsan>" ALDER_LLVM_BIN_DIR="${LLVM_TOOLS_BINARY_DIR}"
-                                          ALDER_STD_DIR="${CMAKE_SOURCE_DIR}/std")
+                                          ALDER_STD_DIR="${CMAKE_SOURCE_DIR}/std"
+                                          ALDER_RUNTIME_BITCODE="${ALDER_RT_BITCODE}")
 
 # ---- Unit tests (GoogleTest) ----
 include(FetchContent)

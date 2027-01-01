@@ -22,10 +22,10 @@ struct NodeObj {
 };
 const int64_t nodeRefs[] = {offsetof(NodeObj, a), offsetof(NodeObj, b)};
 AlderClassInfo nodeInfo = {
-    {"Node", ALDER_KIND_CLASS, kGc, sizeof(NodeObj), nullptr, 0, 0}, 2, nodeRefs, nullptr, nullptr};
+    {"Node", ALDER_KIND_CLASS, kGc, sizeof(NodeObj), nullptr, 0, 0}, 2, nodeRefs, nullptr, nullptr, nullptr};
 /// The same, but not marked: the compiler found it can't be part of a cycle.
 AlderClassInfo plainInfo = {
-    {"Plain", ALDER_KIND_CLASS, 0, sizeof(NodeObj), nullptr, 0, 0}, 2, nodeRefs, nullptr, nullptr};
+    {"Plain", ALDER_KIND_CLASS, 0, sizeof(NodeObj), nullptr, 0, 0}, 2, nodeRefs, nullptr, nullptr, nullptr};
 /// `list[Node]`.
 AlderTypeInfo listInfo = {"list[Node]", ALDER_KIND_LIST, kGc, sizeof(void*), &nodeInfo.base, 0, 0};
 

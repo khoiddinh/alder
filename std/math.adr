@@ -31,3 +31,6 @@ fn radians(degrees: float) -> float:
 
 fn degrees(radians: float) -> float:
     return radians * 180.0 / PI
+
+fn cos(degrees: float) -> float:
+    return 

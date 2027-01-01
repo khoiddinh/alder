@@ -1,6 +1,7 @@
 # An `extern fn` is declared under its C name, with C's widening of small integers and
 # `bool`. A debug build allocates through the runtime's record and checks each `p[i]`; an
-# optimised one calls plain calloc and free, and indexes directly (here, all inlined into
+# optimised one calls plain calloc and free (the runtime's `alder_raw_alloc` and
+# `alder_raw_free`, inlined from its bitcode), and indexes directly (here, all inlined into
 # `main`). `ptr[T]?` is the bare
 # pointer (null is `none`).
 #
@@ -33,5 +34,5 @@ fn main() -> void:
 # DEBUG:       call ptr @alder_raw_alloc_checked(i64 4, i64 8
 # DEBUG:       call void @alder_raw_free_checked(
 # OPT-NOT:     alder_raw_check
-# OPT:         call ptr @alder_raw_alloc(i64 4, i64 8
-# OPT:         call void @alder_raw_free(
+# OPT:         call {{.*}}ptr @calloc(i64 {{.*}}32, i64 {{.*}}1)
+# OPT:         call void @free(

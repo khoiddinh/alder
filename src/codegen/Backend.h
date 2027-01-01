@@ -26,6 +26,7 @@ struct BackendOptions {
     unsigned optLevel = 0;        // -O0 … -O3
     std::string outputPath;       // "-" writes IR or assembly to stdout
     std::string runtimeLib;       // the static runtime library linked into executables
+    std::string runtimeBitcode;   // the same as bitcode, linked in before optimising (-O1 and up)
     bool sanitizeAddress = false; // --sanitize=address: instrument with AddressSanitizer
     bool sanitizeThread = false;  // --sanitize=thread: instrument with ThreadSanitizer
     // Where LLVM's own clang lives. A sanitized program links with it, since the sanitizer
@@ -55,6 +56,10 @@ private:
     Backend(std::unique_ptr<llvm::TargetMachine> machine, BackendOptions options);
 
     void optimize(llvm::Module& module) const;
+    /// Links in the runtime's bitcode, its functions as `available_externally` (so they can be
+    /// inlined, and calls that aren't still go to the library) and its variables as
+    /// declarations of the library's.
+    void linkRuntimeBitcode(llvm::Module& module) const;
     std::expected<void, std::string> emitMachineCode(llvm::Module& module, const std::string& path,
                                                      llvm::CodeGenFileType type) const;
     std::expected<void, std::string> link(const std::string& objectPath) const;

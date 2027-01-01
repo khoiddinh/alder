@@ -136,4 +136,4 @@ fn main() -> void:
 # CHECK-NEXT: anything
 # CHECK-NEXT: no label
 # CHECK-NEXT: 2none
-# CHECK-NEXT: rc-stats: 26 allocated, 26 freed, 0 live
+# CHECK-NEXT: rc-stats: 23 allocated, 23 freed, 0 live

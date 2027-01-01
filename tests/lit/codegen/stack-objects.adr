@@ -1,0 +1,184 @@
+# Escape analysis (§23): an object made into a local, `x = C(...)`, lives in the function's
+# stack frame when it can't outlive the local's block: it's only read, written through `x`,
+# called on, or lent to functions that don't keep it. It still has a count, and `__del__` runs
+# when the block ends. Anything that may let it outlive the block keeps it on the heap: being
+# returned, stored (in a field, an element, a global, raw memory, another variable), raised,
+# copied, given to a new thread or a `copy` parameter, kept by its own `__init__`, or `x`
+# being replaced.
+#
+# UNSUPPORTED: asan
+# RUN: %alderc --emit-llvm %s -o - | %FileCheck %s --check-prefix=IR
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+# RUN: %alderc --rc-stats --sanitize=address %s -o %t.asan && %t.asan 2>&1 | %FileCheck %s
+
+class Vec:
+    x: float
+    y: float
+
+    fn __init__(self, x: float, y: float):
+        self.x = x
+        self.y = y
+
+    fn length2(self) -> float:
+        return self.x * self.x + self.y * self.y
+
+class Res:
+    name: string
+    next: Res? = none
+
+    fn __init__(self, name: string):
+        self.name = name
+
+    fn __del__(self):
+        print("del", self.name)
+
+class Registered:
+    id: int = 7
+
+    fn __init__(self):
+        registry.append(self)
+
+class Oops(Error):
+    fn __init__(self, message: string):
+        super().__init__(message)
+
+registry: list[Registered] = []
+kept: list[Res] = []
+
+fn keep(r: Res):
+    kept.append(r)
+
+fn show(r: Res) -> string:
+    return "<" + r.name + ">"
+
+fn take(copy r: Res) -> string:
+    return r.name
+
+fn work(r: Res) -> int:
+    return len(r.name)
+
+# IR-LABEL: define internal double @alder.lengths(
+# IR:         alder_object_init_stack(ptr %stack.Vec
+fn lengths(n: int) -> float:
+    total = 0.0
+    for i in range(n):
+        v = Vec(float(i), 1.0)
+        total += v.length2()
+    return total
+
+# Lent to a function that only reads it, holding one that escapes.
+# IR-LABEL: define internal void @alder.lent(
+# IR:         alder_object_init_stack(ptr %stack.Res
+# IR-NOT:     alder_object_init_stack
+fn lent():
+    a = Res("a")
+    b = Res("b")
+    a.next = b
+    print(show(a), a.name, len(a.name))
+
+# IR-LABEL: define internal ptr @alder.returned(
+# IR-NOT:     alder_object_init_stack
+fn returned() -> Res:
+    r = Res("returned")
+    return r
+
+# IR-LABEL: define internal void @alder.stored(
+# IR-NOT:     alder_object_init_stack
+fn stored():
+    r = Res("stored")
+    keep(r)
+    s = Res("appended")
+    kept.append(s)
+    t = Res("aliased")
+    u = t
+    print(u.name)
+
+# IR-LABEL: define internal void @alder.copied(
+# IR-NOT:     alder_object_init_stack
+fn copied():
+    r = Res("copied")
+    print(take(copy(r)))
+    s = Res("to copy param")
+    print(take(s))
+
+# IR-LABEL: define internal void @alder.replaced(
+# IR-NOT:     alder_object_init_stack
+fn replaced():
+    r = Res("first")
+    r = Res("second")
+    print(r.name)
+
+# IR-LABEL: define internal void @alder.self_kept(
+# IR-NOT:     alder_object_init_stack
+fn self_kept():
+    r = Registered()
+    print(len(registry), r.id)
+
+# IR-LABEL: define internal {{.*}} @alder.raised(
+# IR-NOT:     alder_object_init_stack
+fn raised() raises Oops:
+    e = Oops("raised")
+    raise e
+
+# IR-LABEL: define internal void @alder.threaded(
+# IR-NOT:     alder_object_init_stack
+fn threaded():
+    r = Res("threaded")
+    with threads:
+        t = spawn work(r)
+        print(t.join())
+
+# IR-LABEL: define internal void @alder.raw(
+# IR-NOT:     alder_object_init_stack
+fn raw():
+    r = Res("raw")
+    unsafe:
+        p = alloc[Res?](1)
+        p[0] = r
+        p[0] = none
+        del p
+
+# IR-LABEL: define internal void @alder.main(
+
+fn main():
+    print(lengths(1000))
+    lent()
+    print(returned().name)
+    stored()
+    copied()
+    replaced()
+    self_kept()
+    try:
+        raised()
+    except Oops as e:
+        print("caught", e.message)
+    threaded()
+    raw()
+    print(len(kept))
+
+# `lengths` makes its 1000 `Vec`s and `lent` its `a` in their frames: only the others count.
+# CHECK:      332834500.0
+# CHECK-NEXT: <a> a 1
+# CHECK-NEXT: del a
+# CHECK-NEXT: del b
+# CHECK-NEXT: returned
+# CHECK-NEXT: del returned
+# CHECK-NEXT: aliased
+# CHECK-NEXT: del aliased
+# `copy(r)` at r's last use hands over r itself; a `copy` parameter's object is freed in `take`.
+# CHECK-NEXT: del copied
+# CHECK-NEXT: copied
+# CHECK-NEXT: del to copy param
+# CHECK-NEXT: to copy param
+# CHECK-NEXT: del first
+# CHECK-NEXT: second
+# CHECK-NEXT: del second
+# CHECK-NEXT: 1 7
+# CHECK-NEXT: caught raised
+# CHECK-NEXT: 8
+# CHECK-NEXT: del threaded
+# CHECK-NEXT: del raw
+# CHECK-NEXT: 2
+# CHECK-NEXT: del stored
+# CHECK-NEXT: del appended
+# CHECK-NEXT: rc-stats: 17 allocated, 17 freed, 0 live

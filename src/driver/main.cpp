@@ -265,6 +265,7 @@ int main(int argc, char* argv[]) {
     output.sanitizeAddress = opts.sanitizeAddress;
     output.sanitizeThread = opts.sanitizeThread;
     output.llvmBinDir = ALDER_LLVM_BIN_DIR;
+    output.runtimeBitcode = ALDER_RUNTIME_BITCODE;
     if (output.outputPath == opts.inputPath) {
         std::cerr << "alderc: error: the output would overwrite the source file '" << opts.inputPath
                   << "' (choose another name with -o)\n";

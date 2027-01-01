@@ -766,6 +766,7 @@ static void* thread_main(void* arg) {
     reclaim(0);
     unregister_reader();
     retired_orphan(); // the rest waits for the other threads
+    rt_pool_thread_exit();
     __atomic_fetch_add(&total_allocs, me->allocs, __ATOMIC_RELAXED);
     __atomic_fetch_add(&total_frees, me->frees, __ATOMIC_RELAXED);
     me->allocs = me->frees = 0;

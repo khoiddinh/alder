@@ -78,6 +78,7 @@ void IRGen::declareClasses(ModuleNode* module) {
     std::vector<ClassDecl*> decls;
     for (Node* item : module->items)
         if (auto* cls = dyn_cast<ClassDecl>(item); cls && !cls->isStruct) decls.push_back(cls);
+    for (ClassDecl* cls : decls) allTypes_.push_back(cls->symbol);
     for (ClassDecl* cls : decls) layoutOf(cls->symbol);
     for (ClassDecl* cls : decls) {
         for (FuncDecl* m : cls->methods) declareFunction(m);
@@ -162,21 +163,32 @@ void IRGen::declareConstructor(ClassDecl* cls) {
         ret = llvm::StructType::get(context_, {builder_.getPtrTy(), builder_.getPtrTy()});
     auto* f = llvm::Function::Create(llvm::FunctionType::get(ret, params, false), llvm::Function::InternalLinkage,
                                      "alder." + irName(cls->symbol) + ".new", module_.get());
+    params.insert(params.begin(), builder_.getPtrTy());
+    layout.initAt = llvm::Function::Create(llvm::FunctionType::get(ret, params, false), llvm::Function::InternalLinkage,
+                                           "alder." + irName(cls->symbol) + ".init", module_.get());
     layout.ctor = f;
     layout.init = init;
 }
 
 void IRGen::emitConstructor(ClassDecl* cls) {
-    // `alder.C.new(args…)`: allocate, set every field's default (base class fields too), then
-    // run `__init__` (the class's own, or the nearest base's) with the same arguments.
+    // `alder.C.new(args…)`: allocate, then `alder.C.init(obj, args…)`: set every field's
+    // default (base class fields too), then run `__init__` (the class's own, or the nearest
+    // base's) with the same arguments. An object in a stack frame gets only the second.
     ClassLayout& layout = layoutOf(cls->symbol);
-    llvm::Function* f = layout.ctor;
-    FuncDecl* init = layout.init;
     llvm::IRBuilderBase::InsertPointGuard keep(builder_);
+    {
+        llvm::Function* make = layout.ctor;
+        builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", make));
+        std::vector<llvm::Value*> args{builder_.CreateCall(runtime(Runtime::ObjectNew), {layout.info}, "obj")};
+        for (llvm::Argument& a : make->args()) args.push_back(&a);
+        builder_.CreateRet(builder_.CreateCall(layout.initAt, args));
+    }
+    llvm::Function* f = layout.initAt;
+    FuncDecl* init = layout.init;
     FunctionState state{f, cls->name, nullptr};
     llvm::SaveAndRestore current(fn_, &state);
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
-    llvm::Value* obj = builder_.CreateCall(runtime(Runtime::ObjectNew), {layout.info}, "obj");
+    llvm::Value* obj = f->getArg(0);
     for (const Symbol* field : layout.fields) {
         auto* decl = dyn_cast_or_null<FieldDecl>(field->decl);
         if (!decl || !decl->init) continue;
@@ -187,7 +199,8 @@ void IRGen::emitConstructor(ClassDecl* cls) {
     llvm::Value* err = nullptr;
     if (init) {
         std::vector<llvm::Value*> args{obj};
-        for (llvm::Argument& a : f->args()) args.push_back(&a);
+        for (llvm::Argument& a : f->args())
+            if (a.getArgNo() > 0) args.push_back(&a);
         llvm::Value* result = builder_.CreateCall(functions_.at(init), args);
         if (!checker_.signature(init).raises.empty()) err = result;
     }
@@ -294,6 +307,39 @@ bool IRGen::overriddenBelow(const Symbol* cls, const std::string& name) {
     return false;
 }
 
+const Symbol* IRGen::soleImplementer(const Symbol* iface) {
+    if (auto it = soleImplementers_.find(iface); it != soleImplementers_.end()) return it->second;
+    std::function<bool(const Symbol*)> extends = [&](const Symbol* i) { // i is iface or extends it
+        if (i == iface) return true;
+        for (const Symbol* super : i->interfaces)
+            if (extends(super)) return true;
+        return false;
+    };
+    auto implementsHere = [&](const Symbol* type) {
+        for (const Symbol* i : type->interfaces)
+            if (extends(i)) return true;
+        return false;
+    };
+    const Symbol* sole = nullptr;
+    bool many = false;
+    for (const Symbol* type : allTypes_) {
+        if (!implementsHere(type)) continue;
+        if (type->kind != SymbolKind::Class) {
+            many = true; // a struct's value is boxed: leave it to the itable
+            break;
+        }
+        bool inherited = false; // a subclass of an implementer is covered by it
+        for (const Symbol* b = type->base; b && !inherited; b = b->base) inherited = implementsHere(b);
+        if (inherited) continue;
+        if (sole) {
+            many = true;
+            break;
+        }
+        sole = type;
+    }
+    return soleImplementers_[iface] = many ? nullptr : sole;
+}
+
 llvm::Value* IRGen::methodTarget(llvm::Value* obj, const Symbol* cls, FuncDecl* fn) {
     if (!overriddenBelow(cls, fn->name)) return functions_.at(fn);
     // obj->type is the class info, and the vtable follows it.
@@ -308,6 +354,12 @@ llvm::Value* IRGen::methodTarget(llvm::Value* obj, const Symbol* cls, FuncDecl* 
 
 llvm::Value* IRGen::emitConstruct(CallExpr* call, Symbol* cls) {
     const ClassLayout& layout = layoutOf(cls);
+    if (stackObjects_.count(call)) { // in this frame: it's never used after its variable's block
+        llvm::Value* obj = createSlot(layout.type, "stack." + cls->name);
+        builder_.CreateCall(runtime(Runtime::ObjectInitStack), {obj, layout.info});
+        if (!layout.init) return builder_.CreateCall(layout.initAt, {obj}, "new");
+        return emitCallWith(call, checker_.signature(layout.init), layout.initAt, obj, "new");
+    }
     if (!layout.init) return builder_.CreateCall(layout.ctor, {}, "new");
     return emitCallWith(call, checker_.signature(layout.init), layout.ctor, nullptr, "new");
 }
@@ -346,6 +398,16 @@ llvm::Value* IRGen::emitMethodCall(CallExpr* call, MemberExpr* member) {
         while (idecl->methods[index]->name != member->member) ++index;
         FuncDecl* fn = idecl->methods[index];
         llvm::Value* obj = builder_.CreateExtractValue(receiver, 0, "obj");
+        // Only one class can be behind it: call its method (directly, unless a subclass
+        // overrides it).
+        const Symbol* sole = idecl->typeParams.empty() && base->elems.empty() ? soleImplementer(base->decl) : nullptr;
+        if (sole) {
+            const ClassLayout& layout = layoutOf(sole);
+            FuncDecl* impl = layout.vtable[layout.slots.at(member->member)];
+            const Signature& sig = checker_.signature(fn); // as through the itable
+            llvm::FunctionCallee target(functionType(sig, true), methodTarget(obj, sole, impl));
+            return emitCallWith(call, sig, target, obj, "call");
+        }
         llvm::Value* itable = builder_.CreateExtractValue(receiver, 1, "itable");
         llvm::Value* entry = builder_.CreateConstInBoundsGEP1_32(builder_.getPtrTy(), itable, index);
         llvm::Value* target = builder_.CreateLoad(builder_.getPtrTy(), entry, member->member + ".impl");

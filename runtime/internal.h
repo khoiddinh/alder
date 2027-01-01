@@ -7,6 +7,7 @@
 
 #include <pthread.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 _Noreturn void rt_out_of_memory(void);
 void* rt_malloc(size_t size);
@@ -100,6 +101,70 @@ typedef struct RtThread {
 } RtThread;
 
 extern _Thread_local RtThread rt_thread;
+
+// ---- Object memory (pool.c) ----
+
+enum { RT_POOL_MAX = 512, RT_POOL_CLASSES = RT_POOL_MAX / 16 + 1, RT_POOL_LIST_LIMIT = 4096 };
+#define RT_POOL_CHUNK ((size_t)256 << 10)
+
+typedef struct PoolBlock {
+    struct PoolBlock* next;
+} PoolBlock;
+
+typedef struct RtPool {
+    PoolBlock* free[RT_POOL_CLASSES]; // by class: size / 16, rounded up
+    int64_t len[RT_POOL_CLASSES];
+    PoolBlock* spare[RT_POOL_CLASSES]; // a full list, taken when `free` runs out
+    int64_t spare_len[RT_POOL_CLASSES];
+} RtPool;
+
+extern _Thread_local RtPool rt_pool;
+extern char* rt_pool_base;
+extern char* rt_pool_end;
+void* rt_pool_refill(size_t c);
+void rt_pool_spill(size_t c);
+void rt_pool_thread_exit(void);
+void* rt_obj_realloc(void* old, size_t size);
+
+static inline int rt_pool_owns(const void* p) {
+    return (const char*)p >= rt_pool_base && (const char*)p < rt_pool_end;
+}
+
+static inline size_t rt_pool_class(const void* p) {
+    const char* chunk = rt_pool_base + (((const char*)p - rt_pool_base) & ~(RT_POOL_CHUNK - 1));
+    return *(const size_t*)chunk;
+}
+
+/// Memory for an object of `size` bytes (not zeroed).
+static inline void* rt_obj_alloc(size_t size) {
+    size_t c = (size + 15) / 16;
+    if (__builtin_expect(c < RT_POOL_CLASSES, 1)) {
+        RtPool* pool = &rt_pool;
+        PoolBlock* b = pool->free[c];
+        if (__builtin_expect(b != NULL, 1)) {
+            pool->free[c] = b->next;
+            --pool->len[c];
+            return b;
+        }
+        if ((b = rt_pool_refill(c))) return b;
+    }
+    void* p = malloc(size ? size : 1);
+    if (!p) rt_out_of_memory();
+    return p;
+}
+
+static inline void rt_obj_free(void* p) {
+    if (!rt_pool_owns(p)) {
+        free(p);
+        return;
+    }
+    size_t c = rt_pool_class(p);
+    RtPool* pool = &rt_pool;
+    PoolBlock* b = p;
+    b->next = pool->free[c];
+    pool->free[c] = b;
+    if (__builtin_expect(++pool->len[c] >= RT_POOL_LIST_LIMIT, 0)) rt_pool_spill(c);
+}
 
 // Tracked allocations between collections of the young generation: RT_GC_YOUNG_MIN, doubling
 // after each collection that finds nothing (up to RT_GC_YOUNG_MAX), so a program that makes no

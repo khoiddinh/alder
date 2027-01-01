@@ -201,4 +201,4 @@ fn main() -> int:
 # CHECK-NEXT: dflt1 3 Tag(name='origin') [Tag(name='f')]
 # CHECK-NEXT: Tag(name='o3') x! o3!
 # CHECK-NEXT: [Tag(name='dflt1'), Tag(name='second')]
-# CHECK-NEXT: rc-stats: 30 allocated, 30 freed, 0 live
+# CHECK-NEXT: rc-stats: 29 allocated, 29 freed, 0 live

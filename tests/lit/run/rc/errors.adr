@@ -124,4 +124,4 @@ fn main() -> void:
 # CHECK-NEXT: app error 4
 # CHECK-NEXT: 12000 none none -9223372036854775808 none
 # CHECK-NEXT: 1000.0 inf none none -0.5
-# CHECK-NEXT: rc-stats: 44 allocated, 44 freed, 0 live
+# CHECK-NEXT: rc-stats: 37 allocated, 37 freed, 0 live

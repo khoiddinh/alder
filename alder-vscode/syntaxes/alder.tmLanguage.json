@@ -321,10 +321,28 @@
       "begin": "\\b(?:(static|unsafe|extern)\\s+)?(?:(unsafe|extern)\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
       "beginCaptures": {
         "1": {
-          "name": "storage.modifier.alder"
+          "patterns": [
+            {
+              "name": "keyword.control.unsafe.alder",
+              "match": "unsafe"
+            },
+            {
+              "name": "storage.modifier.alder",
+              "match": "static|extern"
+            }
+          ]
         },
         "2": {
-          "name": "storage.modifier.alder"
+          "patterns": [
+            {
+              "name": "keyword.control.unsafe.alder",
+              "match": "unsafe"
+            },
+            {
+              "name": "storage.modifier.alder",
+              "match": "static|extern"
+            }
+          ]
         },
         "3": {
           "name": "storage.type.function.alder"
@@ -759,7 +777,16 @@
               "name": "punctuation.accessor.dot.alder"
             },
             "2": {
-              "name": "entity.name.function.member.alder"
+              "patterns": [
+                {
+                  "name": "support.function.magic.alder",
+                  "match": "__\\w+__"
+                },
+                {
+                  "name": "entity.name.function.member.alder",
+                  "match": ".+"
+                }
+              ]
             }
           }
         },

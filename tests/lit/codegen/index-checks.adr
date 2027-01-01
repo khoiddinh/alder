@@ -1,0 +1,42 @@
+# A list index is checked with one unsigned compare, `0 <= i < len`, marked likely; only when
+# that fails is a negative index worked out (from the end) and checked again. So at -O2 a loop
+# over `range(len(xs))` loses its checks and is vectorised. A borrowed list parameter is marked
+# as there for the whole call, so its length and data can be loaded before a loop.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc %s --emit-llvm -o - | %FileCheck %s
+# RUN: %alderc %s -O2 --emit-llvm -o - | %FileCheck %s --check-prefix=OPT
+# RUN: %alderc %s -o %t && echo "abcdef" | %t | %FileCheck %s --check-prefix=OUT
+
+fn last(xs: list[int]) -> int:
+    return xs[-1]
+
+fn total(xs: list[int]) -> int:
+    t = 0
+    for i in range(len(xs)):
+        t += xs[i]
+    return t
+
+fn main():
+    xs: list[int] = []
+    for i in range(len(input()) + 1):
+        xs.append(i)
+    print(total(xs), last(xs), xs[-7], xs[0])
+
+# CHECK:      define internal i64 @alder.last(ptr noundef nonnull align 8 dereferenceable(64) %xs)
+# CHECK:        %len = load i64
+# CHECK:        %data = load ptr
+# CHECK:        [[IN:%.*]] = icmp ult i64 -1, %len
+# CHECK-NEXT:   br i1 [[IN]], label %index.found, label %index.other, !prof [[LIKELY:![0-9]+]]
+# CHECK:      index.other:
+# CHECK-NEXT:   %i = add i64 -1, %len
+# CHECK:      index.found:
+# CHECK-NEXT:   %i{{[0-9]*}} = phi i64 [ -1, %entry ], [ %i, %index.out_of_range.ok ]
+# CHECK:      [[LIKELY]] = !{!"branch_weights", i32 {{[0-9]+}}, i32 1}
+
+# OUT: 21 6 0 0
+
+# OPT:        define {{.*}}i32 @main()
+# OPT-NOT:      call void @alder_panic_index(i64 %
+# OPT:          call i64 @llvm.vector.reduce.add

@@ -62,4 +62,4 @@ fn main() -> void:
 # CHECK-NEXT: ['a', 'b', 'c'] 0 50
 # CHECK-NEXT: 1 false true
 # CHECK-NEXT: 0 0
-# CHECK-NEXT: rc-stats: 37 allocated, 37 freed, 0 live
+# CHECK-NEXT: rc-stats: 36 allocated, 36 freed, 0 live

@@ -82,4 +82,4 @@ fn main() -> void:
 # CHECK-NEXT: sub del second 0
 # CHECK-NEXT: del second
 # CHECK-NEXT: del global
-# CHECK-NEXT: rc-stats: 11 allocated, 11 freed, 0 live
+# CHECK-NEXT: rc-stats: 10 allocated, 10 freed, 0 live

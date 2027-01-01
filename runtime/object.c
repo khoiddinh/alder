@@ -24,6 +24,18 @@ AlderObject* alder_object_new(const AlderTypeInfo* type) {
     return obj;
 }
 
+void alder_object_init_stack(AlderObject* obj, const AlderTypeInfo* type) {
+    // Nothing that outlives the frame refers to it (the compiler checked), so it can't be part
+    // of a cycle through the heap, and the collector needn't know it.
+    obj->rc = 1;
+    obj->gc_prev = NULL;
+    obj->gc_next = NULL;
+    obj->type = type;
+    obj->flags = ALDER_OBJ_STACK;
+    obj->reserved = 0;
+    memset((char*)obj + sizeof(AlderObject), 0, (size_t)type->elem_size - sizeof(AlderObject));
+}
+
 __attribute__((noinline)) void rt_object_drop(AlderObject* obj) {
     const AlderClassInfo* info = class_info(obj);
     if (!info->drop || (obj->flags & ALDER_OBJ_DROPPED)) return;
