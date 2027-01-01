@@ -476,7 +476,7 @@ llvm::Value* IRGen::emitCall(CallExpr* call) {
         if (call->type->is(TypeKind::Channel)) return emitChannelNew(call->type);
         if (call->type->isMapOrSet())
             return builder_.CreateCall(runtime(Runtime::MapNew), {typeInfo(call->type)}, "map");
-        return builder_.CreateCall(runtime(Runtime::ListNew), {typeInfo(call->type), builder_.getInt64(0)}, "list");
+        return emitNewList(call, call->type, 0);
     }
 
     Symbol* sym = cast<NameExpr>(call->callee)->symbol;

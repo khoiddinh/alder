@@ -1,0 +1,33 @@
+# A method without a body is called through the vtable (a subclass's is what runs); its own
+# function, which is only what the abstract class's vtable slot holds, panics. With one
+# subclass overriding it the call still goes through the vtable, since the abstract class
+# could have others.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc %s --emit-llvm -o - | %FileCheck %s
+
+abstract class Shape:
+    fn area(self) -> float
+
+class Square(Shape):
+    side: float = 2.0
+
+    fn area(self) -> float:
+        return self.side * self.side
+
+fn total(s: Shape) -> float:
+    return s.area()
+
+fn main():
+    print(total(Square()))
+
+# CHECK-LABEL: define internal double @alder.total(
+# CHECK: %class_info = load ptr
+# CHECK: %area.impl = load ptr, ptr %vtable.slot
+# CHECK: call double %area.impl(
+
+# CHECK-LABEL: define internal double @alder.Shape.area(
+# CHECK-NEXT: entry:
+# CHECK-NEXT: call void @alder_panic(ptr @{{.*}}, i64 {{[0-9]+}}, ptr @{{.*}})
+# CHECK-NEXT: unreachable

@@ -106,6 +106,8 @@ private:
     // ---- class rules (TypeCheckerClasses.cpp) ----
     /// Overrides, interface conformance and field defaults, then `checkInitializer`.
     void checkClassRules(ClassDecl* cls);
+    void checkImplementsAbstract(ClassDecl* cls); // a class that can be created has every method
+    void addLeftInterfaceMethods(ClassDecl* cls); // an abstract class's interface methods it leaves out
     void checkDel(ClassDecl* cls, FuncDecl* del);
     /// `__init__` sets every field (and calls the base `__init__`) before using `self`.
     void checkInitializer(ClassDecl* cls, FuncDecl* init);

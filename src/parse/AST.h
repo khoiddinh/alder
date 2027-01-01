@@ -13,6 +13,7 @@ namespace alder {
 class Type;    // semantic type, filled in by the type checker (§5)
 struct Symbol; // filled in by name resolution (§4)
 class FuncDecl;
+class InterfaceDecl;
 
 // ============================================================================
 // Node kinds. Every AST node records its kind for llvm::isa / dyn_cast.
@@ -745,6 +746,10 @@ public:
     bool isStatic = false;
     bool isExtern = false;
     bool isUnsafe = false;
+    bool isAbstract = false; // a method of an abstract class written without a body
+    /// Added by the type checker to an abstract class for a method of this interface that the
+    /// class leaves to its subclasses (it has the interface's signature, `Self` being the class).
+    InterfaceDecl* implicitFrom = nullptr;
     /// A standard library function whose first parameter is `self: string` (set by the
     /// resolver): a method of the built-in type, called as `s.split(",")`, and not a name.
     bool builtinMethod = false;
@@ -772,6 +777,7 @@ public:
     ClassDecl(SourceSpan span, bool isStruct, std::string name, SourceSpan nameSpan)
         : Node(NodeKind::ClassDecl, span), isStruct(isStruct), name(std::move(name)), nameSpan(nameSpan) {}
     bool isStruct;
+    bool isAbstract = false; // `abstract class`: never constructed itself; may leave methods without a body
     std::string name;
     SourceSpan nameSpan;
     std::vector<TypeParam> typeParams;

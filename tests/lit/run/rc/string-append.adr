@@ -52,4 +52,4 @@ fn main() -> void:
 # CHECK-NEXT: 54
 # CHECK-NEXT: global! global !
 # CHECK-NEXT: π3.14 π 5 [1.5|true|π3.14] 16
-# CHECK-NEXT: rc-stats: 26 allocated, 26 freed, 0 live
+# CHECK-NEXT: rc-stats: 25 allocated, 25 freed, 0 live

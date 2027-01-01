@@ -44,6 +44,7 @@ class Oops(Error):
 
 registry: list[Registered] = []
 kept: list[Res] = []
+lists: list[list[int]] = []
 
 fn keep(r: Res):
     kept.append(r)
@@ -138,6 +139,36 @@ fn raw():
         p[0] = none
         del p
 
+# Lists too: the list is in the frame, its buffer and what it holds on the heap.
+# IR-LABEL: define internal i64 @alder.summed(
+# IR:         alder_list_init_stack(ptr %stack.list
+# IR:         alder_list_init_stack(ptr %stack.list
+fn summed(n: int) -> int:
+    xs: list[int] = []
+    for i in range(n):
+        xs.append(i)
+    rs = [Res("in list")]
+    rs.append(Res("appended to list"))
+    return sum_of(xs) + len(rs[1].name)
+
+fn sum_of(xs: view[int]) -> int:
+    t = 0
+    for x in xs:
+        t += x
+    return t
+
+# IR-LABEL: define internal ptr @alder.list_returned(
+# IR-NOT:     init_stack
+fn list_returned() -> list[int]:
+    xs = [1, 2]
+    return xs
+
+# IR-LABEL: define internal void @alder.list_kept(
+# IR-NOT:     init_stack
+fn list_kept():
+    xs = [3]
+    lists.append(xs)
+
 # IR-LABEL: define internal void @alder.main(
 
 fn main():
@@ -155,8 +186,12 @@ fn main():
     threaded()
     raw()
     print(len(kept))
+    print(summed(100), list_returned(), len(lists))
+    list_kept()
+    print(lists)
 
-# `lengths` makes its 1000 `Vec`s and `lent` its `a` in their frames: only the others count.
+# `lengths` makes its 1000 `Vec`s, `lent` its `a` and `summed` its two lists in their frames:
+# only the others count.
 # CHECK:      332834500.0
 # CHECK-NEXT: <a> a 1
 # CHECK-NEXT: del a
@@ -179,6 +214,10 @@ fn main():
 # CHECK-NEXT: del threaded
 # CHECK-NEXT: del raw
 # CHECK-NEXT: 2
+# CHECK-NEXT: del in list
+# CHECK-NEXT: del appended to list
+# CHECK-NEXT: 4966 [1, 2] 0
+# CHECK-NEXT: {{\[}}[3]]
 # CHECK-NEXT: del stored
 # CHECK-NEXT: del appended
-# CHECK-NEXT: rc-stats: 17 allocated, 17 freed, 0 live
+# CHECK-NEXT: rc-stats: 22 allocated, 22 freed, 0 live

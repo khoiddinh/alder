@@ -32,7 +32,7 @@ fn main() -> void:
 # CHECK:      @alder.itable.Dog.Named = private constant [1 x ptr] [ptr @alder.Dog.name]
 
 # A borrowed object parameter is known to be there for the whole call.
-# CHECK:      define internal void @alder.show(ptr noundef nonnull align 8 dereferenceable(40) %a, %alder.interface %n, ptr noundef nonnull align 8 dereferenceable(40) %d) {
+# CHECK:      define internal void @alder.show(ptr noundef nonnull align 8 dereferenceable(40) %a, %alder.interface %n, ptr noundef nonnull align 8 dereferenceable(40) %d) #{{[0-9]+}} {
 # `legs` is never overridden: a direct call.
 # CHECK:        call i64 @alder.Animal.legs(ptr
 # `Dog` overrides `name`: through the vtable.
@@ -51,14 +51,14 @@ fn main() -> void:
 
 # `d` is only lent to `show`, so it lives in `main`'s frame (escape analysis, §23): the
 # memory is made an object in place, then initialised like one from the heap.
-# CHECK:      define internal void @alder.main() {
+# CHECK:      define internal void @alder.main() #{{[0-9]+}} {
 # CHECK:        call void @alder_object_init_stack(ptr %stack.Dog, ptr @alder.class_info.Dog)
 # CHECK-NEXT:   %new = call ptr @alder.Dog.init(ptr %stack.Dog)
 # CHECK:        insertvalue %alder.interface %{{.*}}, ptr @alder.itable.Dog.Named, 1
 
 # The constructor allocates with the class info, then `alder.Dog.init` sets the fields'
 # defaults and runs `__init__` if there is one.
-# CHECK:      define internal ptr @alder.Dog.new() {
+# CHECK:      define internal ptr @alder.Dog.new() #{{[0-9]+}} {
 # CHECK:        %obj = call ptr @alder_object_new(ptr @alder.class_info.Dog)
 # CHECK-NEXT:   [[MADE:%.*]] = call ptr @alder.Dog.init(ptr %obj)
 # CHECK-NEXT:   ret ptr [[MADE]]

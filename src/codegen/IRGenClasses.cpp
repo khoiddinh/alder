@@ -187,11 +187,13 @@ void IRGen::emitConstructor(ClassDecl* cls) {
     FuncDecl* init = layout.init;
     FunctionState state{f, cls->name, nullptr};
     llvm::SaveAndRestore current(fn_, &state);
+    debugFunction(f, cls->span, cls->name);
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
     llvm::Value* obj = f->getArg(0);
     for (const Symbol* field : layout.fields) {
         auto* decl = dyn_cast_or_null<FieldDecl>(field->decl);
         if (!decl || !decl->init) continue;
+        DebugLine line(*this, decl->span);
         FullExpr full(*this);
         llvm::Value* value = emitOwned(decl->init, field->type); // evaluated for each new object
         builder_.CreateStore(value, fieldAddress(obj, layout, field));

@@ -81,6 +81,7 @@ void IRGen::storeDefaults(llvm::Value* address, const StructLayout& layout) {
     for (const Symbol* field : layout.fields) {
         auto* decl = dyn_cast_or_null<FieldDecl>(field->decl);
         if (!decl || !decl->init) continue;
+        DebugLine line(*this, decl->span);
         FullExpr full(*this);
         llvm::Value* value = emitOwned(decl->init, field->type);
         builder_.CreateStore(value, builder_.CreateStructGEP(layout.type, address, layout.fieldIndex.at(field)));
@@ -94,6 +95,7 @@ void IRGen::emitStructConstructor(ClassDecl* cls) {
     llvm::IRBuilderBase::InsertPointGuard keep(builder_);
     FunctionState state{f, cls->name, nullptr};
     llvm::SaveAndRestore current(fn_, &state);
+    debugFunction(f, cls->span, cls->name);
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
     llvm::AllocaInst* self = createSlot(layout.type, "self");
     builder_.CreateStore(llvm::Constant::getNullValue(layout.type), self);

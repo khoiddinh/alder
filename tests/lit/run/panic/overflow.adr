@@ -3,12 +3,12 @@
 # `MIN / -1`, and `+=`. An optimised build wraps instead.
 #
 # RUN: split-file %s %t
-# RUN: %alderc %t/add.adr -o %t/add && %exitcode %t/add 2>&1 | %FileCheck %s --check-prefix=ADD
-# RUN: %alderc %t/sub.adr -o %t/sub && %exitcode %t/sub 2>&1 | %FileCheck %s --check-prefix=SUB
-# RUN: %alderc %t/mul.adr -o %t/mul && %exitcode %t/mul 2>&1 | %FileCheck %s --check-prefix=MUL
-# RUN: %alderc %t/neg.adr -o %t/neg && %exitcode %t/neg 2>&1 | %FileCheck %s --check-prefix=NEG
-# RUN: %alderc %t/div.adr -o %t/div && %exitcode %t/div 2>&1 | %FileCheck %s --check-prefix=DIV
-# RUN: %alderc %t/compound.adr -o %t/compound && %exitcode %t/compound 2>&1 | %FileCheck %s --check-prefix=COMPOUND
+# RUN: %alderc -O0 %t/add.adr -o %t/add && %exitcode %t/add 2>&1 | %FileCheck %s --check-prefix=ADD
+# RUN: %alderc -O0 %t/sub.adr -o %t/sub && %exitcode %t/sub 2>&1 | %FileCheck %s --check-prefix=SUB
+# RUN: %alderc -O0 %t/mul.adr -o %t/mul && %exitcode %t/mul 2>&1 | %FileCheck %s --check-prefix=MUL
+# RUN: %alderc -O0 %t/neg.adr -o %t/neg && %exitcode %t/neg 2>&1 | %FileCheck %s --check-prefix=NEG
+# RUN: %alderc -O0 %t/div.adr -o %t/div && %exitcode %t/div 2>&1 | %FileCheck %s --check-prefix=DIV
+# RUN: %alderc -O0 %t/compound.adr -o %t/compound && %exitcode %t/compound 2>&1 | %FileCheck %s --check-prefix=COMPOUND
 # RUN: %alderc -O2 %t/wrap.adr -o %t/wrap && %t/wrap | %FileCheck %s --check-prefix=WRAP
 
 #--- add.adr

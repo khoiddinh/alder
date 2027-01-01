@@ -299,6 +299,14 @@ Node* Parser::parseTopLevelItem() {
     }
     case TokenKind::KwClass:
     case TokenKind::KwStruct: return parseClass();
+    case TokenKind::KwAbstract: {
+        SourceSpan start = advance().span;
+        if (check(TokenKind::KwStruct)) fail("structs can't be abstract: nothing inherits from a struct");
+        if (!check(TokenKind::KwClass)) fail("expected `class` after `abstract`, found " + describeCurrent());
+        ClassDecl* cls = parseClass(/*isAbstract=*/true);
+        cls->span = spanFrom(start);
+        return cls;
+    }
     case TokenKind::KwInterface: return parseInterface();
     case TokenKind::Indent:
         report(cur().span, "unexpected indentation");
@@ -409,12 +417,13 @@ Param Parser::parseParam() {
     return p;
 }
 
-ClassDecl* Parser::parseClass() {
+ClassDecl* Parser::parseClass(bool isAbstract) {
     SourceSpan start = cur().span;
     bool isStruct = advance().is(TokenKind::KwStruct);
     const char* what = isStruct ? "struct" : "class";
     const Token& nameTok = expect(TokenKind::Identifier, isStruct ? "a struct name" : "a class name");
     auto* cls = ctx_.make<ClassDecl>(start, isStruct, std::string(nameTok.text), nameTok.span);
+    cls->isAbstract = isAbstract;
 
     if (check(TokenKind::LBracket)) cls->typeParams = parseTypeParams();
 
@@ -476,9 +485,24 @@ void Parser::parseClassMember(ClassDecl* cls) {
 
     if (check(TokenKind::KwFn) || (check(TokenKind::KwUnsafe) && peekAhead(1).is(TokenKind::KwFn))) {
         bool isUnsafe = accept(TokenKind::KwUnsafe);
-        FuncDecl* fn = parseFunc(isStatic, BodyRule::Required);
+        // A method without a body is left for subclasses, which only an abstract class may do.
+        FuncDecl* fn = parseFunc(isStatic, BodyRule::Optional);
         fn->isUnsafe = isUnsafe;
         fn->span = spanFrom(start);
+        if (!fn->body) {
+            fn->isAbstract = true;
+            if (cls->isStruct)
+                report(fn->span, "method `" + fn->name + "` needs a body (':' and an indented block)");
+            else if (!cls->isAbstract)
+                diags_
+                    .error(fn->span, "method `" + fn->name +
+                                         "` has no body, which only an abstract class's methods can leave out")
+                    .help("give it a body after ':', or declare the class `abstract class " + cls->name +
+                          "` so subclasses implement it");
+            else if (isStatic)
+                report(fn->span,
+                       "a static method needs a body: it isn't called on an object, so no subclass can provide one");
+        }
         cls->methods.push_back(fn);
         return;
     }
@@ -607,6 +631,7 @@ Stmt* Parser::parseStatement() {
     case TokenKind::KwExtern: fail("functions can only be declared at the top level of a file");
     case TokenKind::KwClass:
     case TokenKind::KwStruct:
+    case TokenKind::KwAbstract:
     case TokenKind::KwInterface: fail("types can only be declared at the top level of a file");
     case TokenKind::KwElif: fail("`elif` without a matching `if`");
     case TokenKind::KwElse: fail("`else` without a matching `if`");

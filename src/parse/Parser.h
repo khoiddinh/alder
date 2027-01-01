@@ -62,11 +62,11 @@ private:
 
     // ---- declarations ----
     Node* parseTopLevelItem();
-    enum class BodyRule { Required, Extern, InterfaceMethod };
+    enum class BodyRule { Required, Extern, InterfaceMethod, Optional };
     FuncDecl* parseFunc(bool isStatic, BodyRule rule);
     std::vector<TypeParam> parseTypeParams();
     Param parseParam();
-    ClassDecl* parseClass();
+    ClassDecl* parseClass(bool isAbstract = false);
     void parseClassMember(ClassDecl* cls);
     InterfaceDecl* parseInterface();
 

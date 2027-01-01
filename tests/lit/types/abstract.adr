@@ -1,0 +1,58 @@
+# Abstract classes: not created themselves; a class that can be created implements every
+# method its abstract bases left without a body, and every method of their interfaces they
+# didn't implement; `super()` can't call a method without a body; `__init__` needs one.
+#
+# RUN: not %alderc --dump-types %s 2>&1 >/dev/null | %FileCheck %s
+
+interface Named:
+    fn name(self) -> string
+    fn code(self) -> int
+
+abstract class Shape{Named}:
+    fn area(self) -> float
+    fn perimeter(self) -> float
+    fn code(self) -> int:
+        return 1
+
+    fn describe(self) -> string:
+        return self.name() + " " + str(self.area()) # its own code can call them
+
+class Square(Shape):
+    side: float = 1.0
+
+    fn area(self) -> float:
+        return super().area()
+# CHECK: abstract.adr:[[@LINE-5]]:7: error: `Square` doesn't implement `perimeter` and `name`, which have no body
+# CHECK: abstract.adr:[[@LINE-13]]:8: note: `perimeter` is declared without a body in `Shape`
+# CHECK: abstract.adr:[[@LINE-19]]:8: note: `name` is declared without a body in `Named`, which `Shape` implements
+# CHECK: help: implement them in `Square`, or declare it `abstract class Square`
+# CHECK: abstract.adr:[[@LINE-5]]:24: error: `Shape.area` has no body, so `super()` can't call it
+
+abstract class Partial(Shape): # abstract too: it may leave them
+    fn area(self) -> float:
+        return 2.0
+
+class Full(Partial): # inherits `area` and `code`, implements the rest
+    fn perimeter(self) -> float:
+        return 4.0
+    fn name(self) -> string:
+        return "full"
+
+class Wrong(Partial):
+    fn perimeter(self) -> float:
+        return 4.0
+    fn name(self) -> int:
+        return 1
+# CHECK: abstract.adr:[[@LINE-2]]:8: error: `name` overrides the method in `Shape`, so it must have the same signature
+
+abstract class Bad:
+    fn __init__(self) -> void
+# CHECK: abstract.adr:[[@LINE-1]]:8: error: `__init__` needs a body
+
+fn make() -> Shape:
+    return Shape()
+# CHECK: abstract.adr:[[@LINE-1]]:12: error: `Shape` is abstract, so it can't be created itself
+# CHECK: help: create an object of a class that inherits from it
+
+fn ok() -> Shape:
+    return Full()

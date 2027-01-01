@@ -29,6 +29,7 @@ struct BackendOptions {
     std::string runtimeBitcode;   // the same as bitcode, linked in before optimising (-O1 and up)
     bool sanitizeAddress = false; // --sanitize=address: instrument with AddressSanitizer
     bool sanitizeThread = false;  // --sanitize=thread: instrument with ThreadSanitizer
+    bool debugInfo = false;       // -g: on macOS, gather the DWARF into `<output>.dSYM` after linking
     // Where LLVM's own clang lives. A sanitized program links with it, since the sanitizer
     // runtime must match the LLVM version that instrumented the code.
     std::string llvmBinDir;
@@ -63,6 +64,7 @@ private:
     std::expected<void, std::string> emitMachineCode(llvm::Module& module, const std::string& path,
                                                      llvm::CodeGenFileType type) const;
     std::expected<void, std::string> link(const std::string& objectPath) const;
+    std::expected<void, std::string> gatherDebugInfo() const;
 
     std::unique_ptr<llvm::TargetMachine> machine_;
     BackendOptions options_;

@@ -17,10 +17,10 @@ fn touch(n: int) -> void raises ValueError:
 fn main() -> void:
     print(try? check(1))
 
-# CHECK:      define internal { i64, ptr } @alder.check(i64 %n) {
+# CHECK:      define internal { i64, ptr } @alder.check(i64 %n) #{{[0-9]+}} {
 # CHECK:        call ptr @alder.ValueError.new(
 # CHECK:        ret { i64, ptr }
-# CHECK:      define internal ptr @alder.touch(i64 %n) {
+# CHECK:      define internal ptr @alder.touch(i64 %n) #{{[0-9]+}} {
 # CHECK:        call { i64, ptr } @alder.check(
 # CHECK:        %err = extractvalue { i64, ptr } %{{[0-9]+}}, 1
 # CHECK:        icmp ne ptr %err, null

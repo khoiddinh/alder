@@ -92,6 +92,13 @@ bool isSuperCall(Expr* e) {
 
 bool isMap(Expr* e) { return e->type && e->type->is(TypeKind::Map); }
 
+/// `C(...)` for a class `C`: a new object.
+bool isClassNew(const Expr* e) {
+    auto* call = dyn_cast_or_null<CallExpr>(e);
+    auto* name = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
+    return name && name->symbol && name->symbol->kind == SymbolKind::Class;
+}
+
 /// What a builtin does, as far as the escape check cares. This is the one place builtins are
 /// described: everything written in Alder, the standard library included, is described by
 /// reading its body (`Summary`).
@@ -393,10 +400,11 @@ public:
         }
     }
 
-    /// For one object: made by `site` (a constructor call) into the local `var`. `run` then
-    /// also works out whether the object may outlive `var`'s block (`escaped`): whether it (as
-    /// opposed to what it holds) may end up anywhere but `var` and the call's own temporaries.
-    SummaryWalker(Program& program, RefTypes& refs, FuncDecl* fn, const CallExpr* site, const Symbol* var)
+    /// For one object: made by `site` (a constructor call or a new list) into the local `var`.
+    /// `run` then also works out whether the object may outlive `var`'s block (`escaped`):
+    /// whether it (as opposed to what it holds) may end up anywhere but `var` and the call's own
+    /// temporaries.
+    SummaryWalker(Program& program, RefTypes& refs, FuncDecl* fn, const Expr* site, const Symbol* var)
         : SummaryWalker(program, refs, fn) {
         site_ = site;
         siteVar_ = var;
@@ -495,6 +503,11 @@ public:
             visit(e);
             return {};
         }
+        if (e == site_ && !isClassNew(e)) { // a new list: holds its elements
+            Origin o{kSite, kSite};
+            forEachChild(e, [&](Expr* c) { o.reach |= eval(c).reach; });
+            return o;
+        }
         switch (e->kind()) {
         case NodeKind::Name: {
             Symbol* sym = cast<NameExpr>(e)->symbol;
@@ -521,7 +534,8 @@ public:
             eval(s->stop);
             Origin b = eval(s->base);
             if (s->base->type && s->base->type->is(TypeKind::String)) return {kFresh, kFresh};
-            return {kFresh, kFresh | (b.reach & ~kSite)}; // a new list of the same elements
+            if (e->type->is(TypeKind::View)) return {b.alias, b.reach}; // the list itself, lent
+            return {kFresh, kFresh | (b.reach & ~kSite)};               // a new list of the same elements
         }
         case NodeKind::Call: return call(cast<CallExpr>(e));
         case NodeKind::Copy: // `copy(x)` of an object nothing else refers to is that object
@@ -557,7 +571,7 @@ private:
     RefTypes& refs_;
     FuncDecl* fn_;
     Symbol* self_ = nullptr;
-    const CallExpr* site_ = nullptr;
+    const Expr* site_ = nullptr;
     const Symbol* siteVar_ = nullptr;
     bool escaped_ = false;
     Summary out_;
@@ -1135,15 +1149,16 @@ void computeSummaries(Program& program, RefTypes& refs) {
     }
 }
 
-/// `x = C(...)` and `x: C = C(...)`: a local made from a class's constructor, of that class.
-void findObjectSites(Stmt* s, std::vector<std::pair<const CallExpr*, const Symbol*>>& out) {
+/// `x = C(...)`, `x = [...]` and `x = list[T]()` (or with `x: T =`): a local made a new object
+/// of its own type, from a class's constructor or as a new list.
+void findObjectSites(Stmt* s, std::vector<std::pair<const Expr*, const Symbol*>>& out) {
     if (!s) return;
     auto site = [&](const Symbol* var, Expr* value) {
-        auto* call = dyn_cast_or_null<CallExpr>(value);
-        auto* name = call ? dyn_cast<NameExpr>(call->callee) : nullptr;
-        if (var && var->kind == SymbolKind::Local && name && name->symbol && name->symbol->kind == SymbolKind::Class &&
-            call->type == var->type)
-            out.emplace_back(call, var);
+        if (!var || var->kind != SymbolKind::Local || !value || value->type != var->type) return;
+        auto* call = dyn_cast<CallExpr>(value);
+        bool newList =
+            value->type->is(TypeKind::List) && (isa<ListLiteralExpr>(value) || (call && isa<IndexExpr>(call->callee)));
+        if (isClassNew(value) || newList) out.emplace_back(value, var);
     };
     auto block = [&](BlockStmt* b) { findObjectSites(b, out); };
     switch (s->kind()) {
@@ -1192,13 +1207,13 @@ void checkRegions(ModuleNode* module, TypeChecker& checker, const SourceManager&
     for (FuncDecl* fn : program.functions()) RegionChecker(program, refs, sources, diags, fn).run();
 }
 
-std::unordered_set<const CallExpr*> findStackObjects(ModuleNode* module, TypeChecker& checker) {
+std::unordered_set<const Expr*> findStackObjects(ModuleNode* module, TypeChecker& checker) {
     RefTypes refs(checker);
     Program program(module);
     computeSummaries(program, refs);
-    std::unordered_set<const CallExpr*> found;
+    std::unordered_set<const Expr*> found;
     for (FuncDecl* fn : program.functions()) {
-        std::vector<std::pair<const CallExpr*, const Symbol*>> sites;
+        std::vector<std::pair<const Expr*, const Symbol*>> sites;
         findObjectSites(fn->body, sites);
         for (auto [call, var] : sites) {
             SummaryWalker walker(program, refs, fn, call, var);

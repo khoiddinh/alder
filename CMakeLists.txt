@@ -59,6 +59,7 @@ add_library(alder_core STATIC
     src/codegen/IRGenErrors.cpp
     src/codegen/IRGenStructs.cpp
     src/codegen/IRGenThreads.cpp
+    src/codegen/IRGenDebug.cpp
     src/codegen/IRGenUnsafe.cpp
   src/codegen/IRGenFormat.cpp
   src/codegen/IRGenRefCount.cpp
@@ -86,7 +87,7 @@ target_compile_options(alder_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 # ---- Runtime library (linked into every compiled Alder program) ----
 set(ALDER_RT_SOURCES runtime/core.c runtime/gc.c runtime/map.c runtime/object.c runtime/perftime.c runtime/errors.c
-    runtime/pool.c runtime/raw.c runtime/region.c runtime/thread.c)
+    runtime/pool.c runtime/raw.c runtime/region.c runtime/thread.c runtime/trace.c)
 add_library(alder_rt STATIC ${ALDER_RT_SOURCES})
 set_target_properties(alder_rt PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(alder_rt PRIVATE -O2 -Wall -Wextra)
@@ -183,6 +184,13 @@ if(LIT_EXECUTABLE AND FILECHECK_EXECUTABLE AND SPLIT_FILE_EXECUTABLE)
       --param filecheck=${FILECHECK_EXECUTABLE}
       --param split-file=${SPLIT_FILE_EXECUTABLE}
       --param sanitize=address)
+  # The run tests again at -O2: optimised programs must behave the same (plan.md §24).
+  add_test(NAME lit-O2
+    COMMAND ${LIT_EXECUTABLE} -sv ${CMAKE_SOURCE_DIR}/tests/lit/run
+      --param alderc=$<TARGET_FILE:alderc>
+      --param filecheck=${FILECHECK_EXECUTABLE}
+      --param split-file=${SPLIT_FILE_EXECUTABLE}
+      --param opt=2)
   # The thread tests under ThreadSanitizer, to catch data races in generated code.
   add_test(NAME lit-tsan
     COMMAND ${LIT_EXECUTABLE} -sv ${CMAKE_SOURCE_DIR}/tests/lit/run/threads

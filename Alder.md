@@ -2,7 +2,7 @@
 
 Alder is a statically typed language with Python-style syntax (indentation-based blocks) that compiles to native code through **LLVM**. It aims to feel like Python (references everywhere, automatic memory, simple threads) while staying fast and checking types at compile time.
 
-> **Status.** The LLVM compiler (`alderc`) is being rewritten section by section; progress is tracked in [`plan.md`](plan.md). Features not built yet are marked *(planned, §N)*, where N is the section of `plan.md` that delivers them. The old C++ transpiler lives in `legacy/` until the rewrite reaches parity.
+> **Status.** The LLVM compiler (`alderc`) is being rewritten section by section; progress is tracked in [`plan.md`](plan.md). Features not built yet are marked *(planned, §N)*, where N is the section of `plan.md` that delivers them. The old C++ transpiler was removed once the rewrite covered everything it did (its history is in git).
 
 Each feature below comes with a short **Design note** explaining why it works the way it does.
 
@@ -61,7 +61,7 @@ Developer and debugging flags:
 | `--dump-types` | print every declaration with its type: globals, fields, signatures, and each local variable and binding with its inferred type (available now) |
 | `--emit-llvm` | write LLVM IR (`.ll`) instead of a binary (available now) |
 | `-S` / `-c` | write assembly (`.s`) / an object file (`.o`) (available now); `-o -` writes IR or assembly to the terminal |
-| `-g` | include debug info |
+| `-g` | include debug information for lldb or gdb (available now): break on a source line, step, see the backtrace, and print parameters and local variables. Numbers and bools print as values; a struct prints its fields; an object, string or list is a pointer to its contents (`p *node`, `p xs->data[2]`, `p (char*)name->data`). Maps, sets and the rest show their type only. A panic prints the whole stack (see [Panics](#panics)). On macOS the information goes into `<binary>.dSYM` next to the binary, which lldb finds by itself. Works with `-O2` too, where values the optimiser removed show as unavailable |
 | `--sanitize=address\|thread` | build with AddressSanitizer / ThreadSanitizer (catches data races in generated code) |
 | `--rc-stats` | at exit, print how many heap objects were allocated, freed and still live (available now); objects the compiler placed in a function's stack frame, because they can't outlive their variable's block, aren't heap objects and don't count |
 | `--no-perftime` | compile `with perftime(...)` away (available now) |
@@ -787,6 +787,48 @@ fn main() -> int:
 - If the base class has an `__init__`, a subclass's `__init__` must call `super().__init__(...)` before using the base class's fields. `super().method(...)` calls the base class's version of any method.
 - Every method can be overridden, but a call only looks the method up at run time when some subclass actually overrides it: the compiler sees the whole program, so most calls are direct and can be inlined.
 
+### Abstract classes
+
+*(available now)*
+
+An `abstract class` is a base class that is never created itself. Besides fields and ordinary methods, which its subclasses share, it can leave methods without a body, written as a signature like an interface's, for each subclass to implement:
+
+```python
+abstract class Shape:
+    name: string
+
+    fn __init__(self, name: string) -> void:
+        self.name = name
+
+    fn area(self) -> float                 # no body: every subclass provides one
+
+    fn describe(self) -> string:           # an ordinary method can call it
+        return self.name + " of area " + str(self.area())
+
+class Circle(Shape):
+    r: float
+
+    fn __init__(self, r: float) -> void:
+        super().__init__("circle")
+        self.r = r
+
+    fn area(self) -> float:
+        return 3.14159 * self.r * self.r
+
+fn main() -> int:
+    shapes: list[Shape] = [Circle(1.0), Circle(2.0)]
+    for s in shapes:
+        print(s.describe())
+    return 0
+```
+
+- `Shape(...)` is a compile error; create one of its subclasses. An abstract class can still have an `__init__`, which subclasses call with `super().__init__(...)`, and it can be used as a type like any class.
+- A class that can be created must implement every method its abstract base classes left without a body, with the same signature, as for any override. If it doesn't, the error is at the class and names what's missing. A subclass that leaves some of them is declared `abstract class` too.
+- An abstract class can list interfaces in `{}` and implement only some of their methods; the rest are left to its subclasses, as if written without a body, so its own methods can already call them. Where the interface uses `Self`, it means the abstract class.
+- `super().m()` needs a base class with a body for `m`. `__init__` and `static` methods always need a body (they aren't called on a subclass's object), and structs can't be abstract (nothing inherits from them).
+
+> **Design note.** An interface says what a type can do and holds only signatures; an abstract class is a partly built class that its subclasses finish, so it also has fields, an `__init__` and code of its own. A class has at most one base class, abstract or not, and any number of interfaces.
+
 ### Dunder methods
 
 Define these to plug your class into the language:
@@ -885,7 +927,7 @@ fn main() -> int:
 ```
 
 - **Conformance is explicit and checked at the class definition.** If `Circle{Shape}` is missing `describe`, or has the wrong signature, the error points at the class, not at some distant call.
-- Interfaces contain signatures only, no bodies and no fields.
+- Interfaces contain signatures only, no bodies and no fields. For shared fields and code, use an [abstract class](#abstract-classes) as the base class.
 - A method the interface declares with `final self` must be `final self` in the class too, since callers holding a `final` value rely on it.
 - `==` on two interface values compares identity. `print` shows the object as its own class would.
 - The full header is `class Name[T](Base){I1, I2}:`: generic parameters in `[]` (see [Generics](#generics)), the base class in `()`, interfaces in `{}`. Every part is optional, but they always come in that order: `class A:`, `class A(Base):`, `class A{I}:`, `class A(Base){I1, I2}:`, `class Stack[T]{Printable}:`.
@@ -1101,7 +1143,7 @@ An optional **must be opened with `match`** (OCaml-style). Using `n.value` direc
 
 ## Errors
 
-*(panics from `panic`, `assert`, division and modulo by zero, bad shifts and a zero `range` step, out-of-range indexes, `pop` on an empty list, missing map keys and changing a map during a loop available now, §6–8b; errors (`raise`, `try`) §12; integer overflow at `-O0` §17; stack traces §24)*
+*(panics from `panic`, `assert`, division and modulo by zero, bad shifts and a zero `range` step, out-of-range indexes, `pop` on an empty list, missing map keys and changing a map during a loop available now, §6–8b; errors (`raise`, `try`) §12; integer overflow at `-O0` §17; stack traces with `-g` §24)*
 
 Alder separates two kinds of errors:
 
@@ -1125,7 +1167,16 @@ panic: index 10 out of range for list of length 3
   at main (app.adr:12)
 ```
 
-A panic means the program has a bug, so nothing can catch it, not even a thread boundary. A panic in any thread stops the whole program. Output printed before the panic is flushed first, the message goes to stderr, and the exit code is 101. For now the trace shows only where the panic happened; full stack traces come with `-g` *(planned, §24)*.
+A panic means the program has a bug, so nothing can catch it, not even a thread boundary. A panic in any thread stops the whole program. Output printed before the panic is flushed first, the message goes to stderr, and the exit code is 101. The trace shows where the panic happened; a program built with `-g` shows the whole stack *(available now, §24)*:
+
+```
+panic: index 10 out of range for list of length 3
+  at lookup (app.adr:12)
+  called from total (app.adr:20)
+  called from main (app.adr:31)
+```
+
+The frames come from the program's debug information, read by the system's symboliser when the panic happens (`atos` on macOS, `addr2line` on Linux); without one, only the first line is shown. In a thread the stack ends at the function `spawn` started.
 
 ### Raising errors
 
@@ -1770,23 +1821,17 @@ Alder aims for C++-level speed. Most of it is automatic; the rest is opt-in.
 
 ### What the compiler does automatically
 
-*(type-specialised lists, literals in the binary, last-use hand-over and the selective cycle collector available now; the rest planned, §23)*
+*(available now, §23)*
 
-- **Whole-program compilation.** Your program and the std library are compiled and optimised together by LLVM, so small functions (including std functions like `len` and list indexing) are inlined everywhere.
-- **Direct method calls.** Any method that isn't overridden anywhere in the program is called directly (and can be inlined) instead of through a method table.
-- **Stack allocation.** An object that provably never leaves its function (isn't returned, stored elsewhere, or passed to a thread) is put on the stack instead of the heap: no allocation, no reference counting.
-- **Reference-count optimisation.** Passing or assigning a variable for the last time hands its reference over instead of counting up and down, and redundant count pairs are removed. Loop variables are borrowed, not counted.
-- **Type-specialised lists.** `list[float]` element access compiles to a bounds check plus a single load. The bounds check is removed when the compiler can prove the index is in range (`for i in range(len(xs))`).
+- **Whole-program compilation.** Your program and the std library are compiled and optimised together by LLVM, so small functions (including std functions like `len`, `append` and list indexing) are inlined everywhere. At `-O1` and up the runtime's own small functions (string comparison, map lookups, reference counting) are inlined too.
+- **Direct method calls.** A method that isn't overridden anywhere in the program is called directly (and can be inlined) instead of through a method table, and so is a call through an interface that only one class implements.
+- **Stack allocation.** An object or list that provably never leaves its block (isn't returned, stored elsewhere, or passed to a thread) is put in the function's stack frame instead of the heap: no allocation and no counting.
+- **Reference-count optimisation.** Passing, storing or returning a variable for the last time hands its reference over instead of counting up and down. A `match` binding borrows the value being matched. Arguments are borrowed from the caller.
+- **Type-specialised lists.** `list[float]` element access compiles to a bounds check plus a single load. The check is one unsigned compare, and it disappears when the index is provably in range (`for i in range(len(xs))`), so such loops vectorise.
+- **Type-specialised maps and sets.** A lookup is compiled for its key and value types: an `int` key is hashed and compared inline, with no calls. `m[k] = m.get(k, 0) + 1` finds `k` once; the second lookup hits a one-entry cache.
 - **Cycle collector only where needed.** Classes whose fields can't lead back to themselves (most classes) are never tracked by the cycle collector, and collections mostly scan young objects.
 - **Fast allocation.** A per-thread allocator that keeps objects of similar sizes together, instead of plain `malloc`.
-- **Cheap strings.** String literals are built into the binary. Use `StringBuilder` (or `join`) instead of repeated `+` in loops:
-  ```python
-  sb = StringBuilder()
-  for w in words:
-      sb.add(w)
-      sb.add(" ")
-  text = sb.build()
-  ```
+- **Cheap strings.** String literals are built into the binary. A chain of `+` and `str(x)` builds its result in one buffer, with numbers formatted straight into it, and `s += ...` on a local appends in place when nothing else holds `s`, so building a string in a loop is linear. `", ".join(parts)` joins a list in one go.
 
 ### Timing code: `perftime`
 

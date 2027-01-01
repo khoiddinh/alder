@@ -69,6 +69,8 @@ FuncDecl* Cloner::function(FuncDecl* fn, Symbol* sym) {
     copy->isStatic = fn->isStatic;
     copy->isExtern = fn->isExtern;
     copy->isUnsafe = fn->isUnsafe;
+    copy->isAbstract = fn->isAbstract;
+    copy->implicitFrom = fn->implicitFrom;
     copy->symbol = sym;
     copy->typeParams = typeParams(fn->typeParams);
     for (const Param& p : fn->params) {
@@ -102,6 +104,7 @@ ClassDecl* Cloner::cloneClass(ClassDecl* cls, const std::string& name) {
     nodes_[cls] = copy;
     copy->instanceOf = cls;
     copy->builtin = cls->builtin;
+    copy->isAbstract = cls->isAbstract;
     Symbol* old = cls->symbol;
     Symbol* sym = fresh(old, name);
     copy->symbol = sym;

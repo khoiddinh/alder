@@ -1,0 +1,84 @@
+# Abstract classes at run time: the class's own methods call the ones its subclasses
+# implement (`describe` calls `name` and `sound`), an abstract class between two others
+# implements some and leaves the rest, interface methods left to subclasses are called
+# through the abstract class and through the interface, and `Self` in an interface is the
+# abstract class. Plain, -O2 (which devirtualises where it can) and with --rc-stats.
+#
+# RUN: %alderc %s -o %t && %t | %FileCheck %s
+# RUN: %alderc %s -O2 -o %t.opt && %t.opt | %FileCheck %s
+# RUN: %alderc %s --rc-stats -o %t.rc && %t.rc 2>&1 | %FileCheck %s --check-prefix=RC
+
+interface Named:
+    fn name(self) -> string
+
+interface Same:
+    fn same(self, other: Self) -> bool
+
+abstract class Animal{Named, Same}:
+    legs: int
+
+    fn __init__(self, legs: int) -> void:
+        self.legs = legs
+
+    fn sound(self) -> string
+
+    fn describe(self) -> string:
+        return self.name() + " says " + self.sound() + " on " + str(self.legs) + " legs"
+
+    fn __str__(self) -> string:
+        return "<" + self.name() + ">"
+
+class Dog(Animal):
+    fn __init__(self) -> void:
+        super().__init__(4)
+
+    fn name(self) -> string:
+        return "dog"
+
+    fn sound(self) -> string:
+        return "woof"
+
+    fn same(self, other: Animal) -> bool:
+        return other.name() == "dog"
+
+abstract class Bird(Animal):
+    fn __init__(self) -> void:
+        super().__init__(2)
+
+    fn sound(self) -> string:
+        return "tweet"
+
+class Owl(Bird):
+    fn name(self) -> string:
+        return "owl"
+
+    fn sound(self) -> string:
+        return "hoot (" + super().sound() + ")"
+
+    fn same(self, other: Animal) -> bool:
+        return false
+
+fn names(xs: list[Named]) -> string:
+    out = ""
+    for x in xs:
+        out += x.name() + " "
+    return out
+
+fn alike[T: Same](a: T, b: T) -> bool:
+    return a.same(b)
+
+fn as_named(a: Animal) -> Named:
+    return a
+
+fn main():
+    zoo: list[Animal] = [Dog(), Owl()]
+    for a in zoo:
+        print(a.describe(), a)
+    print(names([as_named(zoo[0]), as_named(zoo[1])]))
+    print(zoo[0].same(zoo[1]), zoo[1].same(zoo[0]), alike(zoo[0], zoo[0]))
+
+# CHECK: dog says woof on 4 legs <dog>
+# CHECK-NEXT: owl says hoot (tweet) on 2 legs <owl>
+# CHECK-NEXT: dog owl
+# CHECK-NEXT: false false true
+# RC: rc-stats: {{[0-9]+}} allocated, {{[0-9]+}} freed, 0 live

@@ -1,0 +1,35 @@
+# Map and set lookups pass the map's type info, a constant, to the runtime's `_t` entry points,
+# which are inlined from the runtime's bitcode: at -O2 the lookup is specialised to the key and
+# value types (an int key is hashed and compared inline, the entry size is a constant), and only
+# adding a new key or growing the table is a call.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc %s --emit-llvm -o - | %FileCheck %s
+# RUN: %alderc %s -O2 --emit-llvm -o - | %FileCheck %s --check-prefix=OPT
+# RUN: %alderc %s -O2 -o %t && %t | %FileCheck %s --check-prefix=OUT
+
+fn count(keys: list[int]) -> map[int, int]:
+    m: map[int, int] = {}
+    for k in keys:
+        m[k] = m.get(k, 0) + 1
+    return m
+
+# CHECK-LABEL: define internal ptr @alder.count(
+# CHECK: call ptr @alder_map_find_t(ptr %{{.*}}, ptr %{{.*}}, ptr @"alder.type.map[int, int]")
+# CHECK: call void @alder_map_set_t(ptr %{{.*}}, ptr %{{.*}}, ptr %{{.*}}, ptr @"alder.type.map[int, int]")
+
+# (`count` is inlined into `main`.)
+# OPT-LABEL: define {{.*}} @main(
+# OPT-NOT: call {{.*}}@alder_map_
+# OPT-NOT: call {{.*}}@key_hash
+# OPT-NOT: call {{.*}}@key_eq
+# OPT: call {{.*}}@add_key(
+# OPT: {{^}$}}
+
+fn main():
+    m = count([3, 1, 3, 2, 3, 1])
+    s = {"a", "b"}
+    print(m[3], m[1], m[2], len(m), "b" in s, "c" in s)
+
+# OUT: 3 2 1 3 true false

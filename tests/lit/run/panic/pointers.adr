@@ -3,11 +3,11 @@
 # after free, freeing twice, freeing a pointer into the middle, and a negative `alloc`.
 #
 # RUN: split-file %s %t
-# RUN: %alderc %t/past.adr -o %t/past && %exitcode %t/past 2>&1 | %FileCheck %s --check-prefix=PAST
-# RUN: %alderc %t/freed.adr -o %t/freed && %exitcode %t/freed 2>&1 | %FileCheck %s --check-prefix=FREED
-# RUN: %alderc %t/twice.adr -o %t/twice && %exitcode %t/twice 2>&1 | %FileCheck %s --check-prefix=TWICE
-# RUN: %alderc %t/middle.adr -o %t/middle && %exitcode %t/middle 2>&1 | %FileCheck %s --check-prefix=MIDDLE
-# RUN: %alderc %t/negative.adr -o %t/negative && %exitcode %t/negative 2>&1 | %FileCheck %s --check-prefix=NEGATIVE
+# RUN: %alderc -O0 %t/past.adr -o %t/past && %exitcode %t/past 2>&1 | %FileCheck %s --check-prefix=PAST
+# RUN: %alderc -O0 %t/freed.adr -o %t/freed && %exitcode %t/freed 2>&1 | %FileCheck %s --check-prefix=FREED
+# RUN: %alderc -O0 %t/twice.adr -o %t/twice && %exitcode %t/twice 2>&1 | %FileCheck %s --check-prefix=TWICE
+# RUN: %alderc -O0 %t/middle.adr -o %t/middle && %exitcode %t/middle 2>&1 | %FileCheck %s --check-prefix=MIDDLE
+# RUN: %alderc -O0 %t/negative.adr -o %t/negative && %exitcode %t/negative 2>&1 | %FileCheck %s --check-prefix=NEGATIVE
 
 #--- past.adr
 unsafe fn read(p: ptr[int], i: int) -> int:

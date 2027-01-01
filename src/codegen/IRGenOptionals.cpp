@@ -83,9 +83,7 @@ void IRGen::emitMatchOptional(MatchStmt* stmt, llvm::Value* subject) {
     if (someCase) {
         pushScope(); // the binding's
         if (auto* binding = dyn_cast<NamePattern>(someCase->pattern)) {
-            llvm::Value* value = unwrap(subject, type);
-            if (isCounted(type->elem)) emitRetain(value, type->elem);
-            initVariable(binding->symbol, value);
+            bindToSubject(binding->symbol, unwrap(subject, type), type->elem);
         }
         emitBlock(someCase->body);
         popScope();

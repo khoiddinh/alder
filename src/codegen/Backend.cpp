@@ -204,6 +204,23 @@ Status Backend::emitMachineCode(llvm::Module& module, const std::string& path, l
     return finish(**out, path);
 }
 
+Status Backend::gatherDebugInfo() const {
+    // On macOS the linker leaves the DWARF in the object files and records where they were;
+    // ours is a temporary file, deleted after linking, so dsymutil copies it out first, into
+    // `<output>.dSYM`, where lldb looks.
+    if (!options_.debugInfo || !machine_->getTargetTriple().isOSDarwin()) return {};
+    llvm::ErrorOr<std::string> dsymutil = std::make_error_code(std::errc::no_such_file_or_directory);
+    if (!options_.llvmBinDir.empty()) dsymutil = llvm::sys::findProgramByName("dsymutil", {options_.llvmBinDir});
+    if (!dsymutil) dsymutil = llvm::sys::findProgramByName("dsymutil");
+    if (!dsymutil) return std::unexpected("-g needs `dsymutil` to keep the debug information, and it can't be found");
+    llvm::SmallVector<llvm::StringRef, 2> args = {*dsymutil, options_.outputPath};
+    std::string error;
+    int code = llvm::sys::ExecuteAndWait(*dsymutil, args, std::nullopt, {}, 0, 0, &error);
+    if (code == 0) return {};
+    return std::unexpected("dsymutil failed" +
+                           (error.empty() ? " (exit code " + std::to_string(code) + ")" : ": " + error));
+}
+
 Status Backend::link(const std::string& objectPath) const {
     // The system C compiler knows where this machine's C library and startup files are.
     llvm::ErrorOr<std::string> cc = std::make_error_code(std::errc::no_such_file_or_directory);
@@ -221,7 +238,7 @@ Status Backend::link(const std::string& objectPath) const {
     if (options_.sanitizeThread) args.push_back("-fsanitize=thread");   // links the TSan runtime
     std::string error;
     int code = llvm::sys::ExecuteAndWait(*cc, args, std::nullopt, {}, 0, 0, &error);
-    if (code == 0) return {};
+    if (code == 0) return gatherDebugInfo();
     if (!error.empty()) return std::unexpected("linking failed: " + error);
     return std::unexpected("linking failed (" + *cc + " exited with code " + std::to_string(code) + ")");
 }
@@ -250,11 +267,23 @@ Status Backend::emit(llvm::Module& module) const {
         new llvm::GlobalVariable(
             module, llvm::Type::getInt8Ty(module.getContext()), true, llvm::GlobalValue::ExternalLinkage,
             llvm::ConstantInt::get(llvm::Type::getInt8Ty(module.getContext()), 1), "alder_plain_malloc");
+    // With -g, a panic prints the stack (runtime/trace.c reads this, a weak 0 there otherwise).
+    if (options_.debugInfo)
+        new llvm::GlobalVariable(
+            module, llvm::Type::getInt8Ty(module.getContext()), true, llvm::GlobalValue::ExternalLinkage,
+            llvm::ConstantInt::get(llvm::Type::getInt8Ty(module.getContext()), 1), "alder_debug_traces");
     // Sanitized builds call the runtime as it is: inlined runtime code would be instrumented.
     if (options_.optLevel > 0 && !options_.sanitizeAddress && !options_.sanitizeThread &&
         !options_.runtimeBitcode.empty())
         linkRuntimeBitcode(module);
     optimize(module);
+    // Frame pointers and unwind tables, as clang gives C code: without them a debugger, a
+    // profiler or a panic's stack trace (-g) can't walk past a generated function's frame.
+    for (llvm::Function& f : module) {
+        if (f.isDeclaration()) continue;
+        if (!f.hasFnAttribute("frame-pointer")) f.addFnAttr("frame-pointer", "non-leaf");
+        if (!f.hasUWTable()) f.setUWTableKind(llvm::UWTableKind::Async);
+    }
     const std::string& path = options_.outputPath;
     switch (options_.kind) {
     case OutputKind::LLVMIR: {

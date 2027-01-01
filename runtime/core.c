@@ -334,6 +334,7 @@ _Noreturn void alder_panic(const char* msg, int64_t len, const AlderLoc* loc) {
     const AlderLoc* at = loc->std && alder_std_caller ? alder_std_caller : loc;
     fprintf(stderr, "panic: %.*s\n  at %s (%s:%d)\n", (int)len, msg, at->fn, at->file, at->line);
     if (at != loc) fprintf(stderr, "  in the standard library's %s (%s:%d)\n", loc->fn, loc->file, loc->line);
+    rt_print_trace(at);
     exit(101);
 }
 
@@ -613,6 +614,19 @@ AlderList* alder_list_new(const AlderTypeInfo* type, int64_t cap) {
     list->cap = cap;
     list->data = list_buffer(list, (size_t)(cap * type->elem_size));
     return list;
+}
+
+void alder_list_init_stack(AlderList* list, const AlderTypeInfo* type, int64_t cap) {
+    AlderObject* obj = &list->header;
+    obj->rc = 1;
+    obj->gc_prev = NULL;
+    obj->gc_next = NULL;
+    obj->type = type;
+    obj->flags = ALDER_OBJ_STACK;
+    obj->reserved = 0;
+    list->len = 0;
+    list->cap = cap;
+    list->data = checked_malloc((size_t)(cap * type->elem_size));
 }
 
 /// Make room for at least `min_cap` elements (generated code calls this when a list is full).

@@ -6,6 +6,7 @@
 #include "sema/Type.h"
 #include "sema/TypeChecker.h"
 
+#include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
@@ -24,6 +25,8 @@ struct IRGenOptions {
     bool perftime = true;       // false with --no-perftime: `with perftime(...)` costs nothing
     bool checkOverflow = false; // -O0: integer overflow panics (optimised builds wrap)
     bool checkPointers = false; // -O0: every pointer use is checked against the live allocations
+    bool debugInfo = false;     // -g: DWARF line tables, variables and types (IRGenDebug.cpp)
+    bool optimized = false;     // -O1 and up (recorded in the debug info)
 };
 
 /// Generates LLVM IR from a type-checked module (§6 onward).
@@ -172,6 +175,13 @@ private:
         /// Whether the statement being generated writes to the heap or a global: then the
         /// shared objects it touches are locked for writing.
         bool writes = false;
+        /// With -g: variables to describe once the entry block is complete (IRGenDebug.cpp).
+        struct DebugVariable {
+            const Symbol* sym;
+            llvm::Value* storage;
+            unsigned argNo; // 1-based for parameters, 0 for locals
+        };
+        std::vector<DebugVariable> debugVariables;
     };
 
     /// The temporaries of one full expression: counted values made while evaluating it, which
@@ -270,6 +280,7 @@ private:
         StrAppend,
         StrAppendBuf,
         ObjectInitStack,
+        ListInitStack,
         PerfNow,
         PerfRecord,
         ObjectNew,
@@ -590,7 +601,10 @@ private:
     llvm::Value* emitConstruct(CallExpr* call, Symbol* cls);
     /// Constructor calls whose object lives in the calling function's frame (§23,
     /// `findStackObjects`).
-    std::unordered_set<const CallExpr*> stackObjects_;
+    std::unordered_set<const Expr*> stackObjects_;
+    /// A new list of `type` with room for `cap` elements: in the frame if `site` is one of
+    /// `stackObjects_`, else on the heap.
+    llvm::Value* emitNewList(const Expr* site, const Type* type, int64_t cap);
     llvm::Value* emitMethodCall(CallExpr* call, MemberExpr* member);
     llvm::FunctionType* functionType(const Signature& sig, bool method);
     /// Call the dunder `name` on `self` (of class `type`) with values already computed; null
@@ -724,6 +738,10 @@ private:
     /// Store a variable's first value (owned) and, if it's counted, release it when its
     /// scope ends.
     void initVariable(Symbol* sym, llvm::Value* value);
+    /// A `match` binding to (part of) the subject, which is held for the whole `match`: if
+    /// nothing replaces the binding, it borrows the value (no count, never released or moved
+    /// from); otherwise it gets a count of its own, like any variable.
+    void bindToSubject(Symbol* sym, llvm::Value* value, const Type* type);
     Lifetimes analyzeLifetimes(FuncDecl* fn);
 
     // ---- helpers ----
@@ -756,13 +774,48 @@ private:
                                    const std::function<void(llvm::Function*)>& body);
     uint64_t sizeOf(llvm::Type* type) const;
 
+    // ---- Debug information, with -g (IRGenDebug.cpp) ----
+    /// The compile unit, and the module flags a debugger needs.
+    void startDebugInfo(FileID mainFile);
+    void finishDebugInfo();
+    /// Describe a generated function as the code at `at`, and make instructions inserted into
+    /// it from now on carry that line until `DebugLine` says otherwise.
+    void debugFunction(llvm::Function* f, SourceSpan at, const std::string& name);
+    /// Record a variable's storage to describe when the function is done.
+    void debugVariable(const Symbol* sym, llvm::Value* storage, unsigned argNo = 0);
+    /// Describe the current function's recorded variables.
+    void finishDebugFunction();
+    void attachDebugLocation(llvm::Instruction* inst);
+    llvm::DIFile* debugFile(FileID file);
+    llvm::DIType* debugType(const Type* type);
+    /// While it lives, instructions inserted into the current function carry `at`'s line.
+    class DebugLine {
+    public:
+        DebugLine(IRGen& gen, SourceSpan at);
+        ~DebugLine();
+        DebugLine(const DebugLine&) = delete;
+        DebugLine& operator=(const DebugLine&) = delete;
+
+    private:
+        IRGen& gen_;
+        llvm::Function* fn_ = nullptr;
+        llvm::DILocation* saved_ = nullptr;
+    };
+
+    std::unique_ptr<llvm::DIBuilder> di_;
+    llvm::DICompileUnit* diUnit_ = nullptr;
+    std::unordered_map<uint32_t, llvm::DIFile*> diFiles_;
+    std::unordered_map<const Type*, llvm::DIType*> diTypes_;
+    std::unordered_map<llvm::Function*, llvm::DILocation*> debugLines_; // each function's current line
+
     llvm::LLVMContext& context_;
     DiagnosticEngine& diags_;
     const SourceManager& sources_;
     TypeChecker& checker_;
     Options options_;
     std::unique_ptr<llvm::Module> module_;
-    llvm::IRBuilder<> builder_;
+    // Every instruction the builder inserts passes through `attachDebugLocation` (IRGenDebug.cpp).
+    llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderCallbackInserter> builder_;
     FunctionState* fn_ = nullptr; // the function being generated (owned by emitFunction)
 
     // Runtime layouts (see runtime/alder_rt.h).

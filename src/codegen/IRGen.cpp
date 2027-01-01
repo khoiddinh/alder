@@ -72,7 +72,9 @@ CallExpr* builtinCall(Expr* expr, const char* name) {
 
 IRGen::IRGen(llvm::LLVMContext& context, DiagnosticEngine& diags, const SourceManager& sources, TypeChecker& checker,
              Options options)
-    : context_(context), diags_(diags), sources_(sources), checker_(checker), options_(options), builder_(context) {}
+    : context_(context), diags_(diags), sources_(sources), checker_(checker), options_(options),
+      builder_(context, llvm::ConstantFolder(),
+               llvm::IRBuilderCallbackInserter([this](llvm::Instruction* inst) { attachDebugLocation(inst); })) {}
 
 // ============================================================================
 // Support check
@@ -463,6 +465,7 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* source, std::unique_pt
 
     module_ = std::move(into);
     declareRuntimeTypes();
+    startDebugInfo(source->span.file);
     FuncDecl* userMain = nullptr;
     for (Node* item : module->items) {
         if (auto* fn = dyn_cast<FuncDecl>(item)) {
@@ -488,6 +491,7 @@ std::unique_ptr<llvm::Module> IRGen::generate(ModuleNode* source, std::unique_pt
     llvm::Function* dropGlobals = emitDropGlobals(module);
     emitEntryPoint(userMain, dropGlobals);
     annotateAliasing();
+    finishDebugInfo();
     return std::move(module_);
 }
 
@@ -582,11 +586,13 @@ void IRGen::emitGlobalInitializer(ModuleNode* module) {
                                          llvm::Function::InternalLinkage, "alder.init_globals", module_.get());
     FunctionState state{globalInit_, "the global variables", nullptr};
     llvm::SaveAndRestore current(fn_, &state);
+    debugFunction(globalInit_, module->span, "the global variables");
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", globalInit_));
     startLocking();
     emitStaticFieldInits(module); // static fields first: like constants, they don't depend on globals
     // In file order: a global's initializer may only use globals above it.
     for (auto [sym, init] : globals) {
+        DebugLine line(*this, init->span);
         FullExpr full(*this);
         llvm::Value* value = emitOwned(init, sym->type);
         if (sym->storage == Storage::Final) value = emitFreeze(value, sym->type);
@@ -629,8 +635,15 @@ void IRGen::emitFunction(FuncDecl* fn) {
     state.lifetimes = analyzeLifetimes(fn);
     state.raises = !sig.raises.empty();
     llvm::SaveAndRestore current(fn_, &state);
+    debugFunction(f, fn->span, state.name);
 
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
+    if (fn->isAbstract) {
+        // Its class is abstract, so no object has it as its own method: this is only what the
+        // class's vtable slot holds until a subclass's takes it.
+        emitPanic("abstract method `" + state.name + "` called", fn->nameSpan);
+        return;
+    }
     startLocking();
     pushScope(); // the parameters the function owns
     size_t i = 0;
@@ -655,6 +668,16 @@ void IRGen::emitFunction(FuncDecl* fn) {
     };
     for (const Param& p : fn->params) {
         llvm::Argument* arg = f->getArg(argNo++);
+        // Described once its storage is settled, below (a slot, or the argument itself).
+        struct Describe {
+            IRGen& gen;
+            const Param& p;
+            unsigned argNo;
+            ~Describe() {
+                auto it = gen.slots_.find(p.symbol);
+                if (it != gen.slots_.end()) gen.debugVariable(p.symbol, it->second, argNo);
+            }
+        } describe{*this, p, argNo};
         if (p.isSelf && owner->kind == SymbolKind::Class) knownObject(arg, p.symbol->type);
         if (!p.isSelf && (sig.modes[i] == ParamMode::Default || sig.modes[i] == ParamMode::Final))
             knownObject(arg, p.symbol->type);
@@ -710,6 +733,7 @@ void IRGen::emitFunction(FuncDecl* fn) {
             builder_.CreateUnreachable();
         }
     }
+    finishDebugFunction();
     llvm::EliminateUnreachableBlocks(*f);
 }
 
@@ -718,6 +742,8 @@ void IRGen::emitEntryPoint(FuncDecl* userMain, llvm::Function* dropGlobals) {
     // return the exit code.
     auto* f = llvm::Function::Create(llvm::FunctionType::get(builder_.getInt32Ty(), false),
                                      llvm::Function::ExternalLinkage, "main", module_.get());
+    // Described as the program's `main`, which is usually inlined into it.
+    debugFunction(f, userMain->span, "main");
     builder_.SetInsertPoint(llvm::BasicBlock::Create(context_, "entry", f));
     if (globalInit_) builder_.CreateCall(globalInit_);
     llvm::Value* result = builder_.CreateCall(functions_.at(userMain));
@@ -758,6 +784,7 @@ void IRGen::emitBlock(BlockStmt* block) {
 }
 
 void IRGen::emitStmt(Stmt* stmt) {
+    DebugLine line(*this, stmt->span);
     if (threaded_ && fn_->lockMark && (isa<AssignStmt>(stmt) || isa<UnpackStmt>(stmt))) {
         bool writes = writesShared(stmt);
         llvm::SaveAndRestore mode(fn_->writes, writes);
@@ -1204,10 +1231,7 @@ void IRGen::emitMatchClass(MatchStmt* stmt, llvm::Value* subject) {
             enter(body);
         }
         pushScope(); // the binding's
-        if (name && name->symbol) {
-            emitRetain(subject, type);
-            initVariable(name->symbol, subject);
-        }
+        if (name && name->symbol) bindToSubject(name->symbol, subject, type);
         emitBlock(c.body);
         popScope();
         if (blockOpen()) builder_.CreateBr(end);
@@ -1228,10 +1252,7 @@ void IRGen::emitMatchString(MatchStmt* stmt, llvm::Value* subject) {
         bool catchAll = isa<WildcardPattern>(c.pattern) || (name && !name->isConstant);
         if (catchAll) {
             pushScope(); // the binding's
-            if (name) {
-                emitRetain(subject, type);
-                initVariable(name->symbol, subject);
-            }
+            if (name) bindToSubject(name->symbol, subject, type);
             emitBlock(c.body);
             popScope();
             if (blockOpen()) builder_.CreateBr(end);
@@ -1309,7 +1330,9 @@ llvm::Value* IRGen::slotFor(Symbol* sym) {
         return it->second;
     }
     // A local seen for the first time (its declaration, a loop variable or a case binding).
-    return slots_[sym] = createSlot(lower(sym->type), sym->name);
+    llvm::AllocaInst* slot = createSlot(lower(sym->type), sym->name);
+    debugVariable(sym, slot);
+    return slots_[sym] = slot;
 }
 
 llvm::BasicBlock* IRGen::newBlock(const std::string& name) {
@@ -1493,10 +1516,11 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::RcStats: return declare("alder_rc_stats", voidTy, {});
     case Runtime::StrContains: return declare("alder_str_contains", i8, {ptr, ptr});
     case Runtime::MapNew: return declare("alder_map_new", ptr, {ptr});
-    case Runtime::MapGet: return declare("alder_map_get", ptr, {ptr, ptr, ptr});
-    case Runtime::MapFind: return declare("alder_map_find", ptr, {ptr, ptr});
-    case Runtime::MapContains: return declare("alder_map_contains", i8, {ptr, ptr});
-    case Runtime::MapSet: return declare("alder_map_set", voidTy, {ptr, ptr, ptr});
+    // With the map's type info last: a constant, so the inlined lookup is specialised to it.
+    case Runtime::MapGet: return declare("alder_map_get_t", ptr, {ptr, ptr, ptr, ptr});
+    case Runtime::MapFind: return declare("alder_map_find_t", ptr, {ptr, ptr, ptr});
+    case Runtime::MapContains: return declare("alder_map_contains_t", i8, {ptr, ptr, ptr});
+    case Runtime::MapSet: return declare("alder_map_set_t", voidTy, {ptr, ptr, ptr, ptr});
     case Runtime::MapDelete: return declare("alder_map_delete", i8, {ptr, ptr, ptr});
     case Runtime::MapPop: return declare("alder_map_pop", voidTy, {ptr, ptr, ptr, ptr});
     case Runtime::MapKeys: return declare("alder_map_keys", ptr, {ptr, ptr});
@@ -1525,6 +1549,7 @@ llvm::FunctionCallee IRGen::runtime(Runtime fn) {
     case Runtime::PerfRecord: return declare("alder_perf_record", voidTy, {ptr, i64});
     case Runtime::ObjectNew: return declare("alder_object_new", ptr, {ptr});
     case Runtime::ObjectInitStack: return declare("alder_object_init_stack", voidTy, {ptr, ptr});
+    case Runtime::ListInitStack: return declare("alder_list_init_stack", voidTy, {ptr, ptr, i64});
     case Runtime::BufObject: return declare("alder_buf_object", voidTy, {ptr, ptr});
     case Runtime::ParseInt:
         return declare("alder_parse_int", ptr, {ptr, builder_.getInt32Ty(), builder_.getInt32Ty(), ptr});

@@ -1,0 +1,75 @@
+# -g describes functions (and the constructors and `main`), each statement's line, parameters
+# and local variables, and the types: numbers, strings and lists (their length and data),
+# structs (inline fields) and classes (a pointer to the fields). Lines and variables come out
+# the same at -O2, inlined into their callers.
+#
+# AddressSanitizer changes the IR text this checks:
+# UNSUPPORTED: asan
+# RUN: %alderc %s -g --emit-llvm -o - | %FileCheck %s
+# RUN: %alderc %s -g -c -o %t.o && %dwarfdump --debug-info %t.o | %FileCheck %s --check-prefix=DWARF
+# RUN: %dwarfdump --debug-info %t.o | %FileCheck %s --check-prefix=NAMES
+# RUN: %alderc %s -g -O2 -o %t && %t | %FileCheck %s --check-prefix=OUT
+# RUN: %alderc %s -o %t.plain && %t.plain | %FileCheck %s --check-prefix=OUT
+
+struct Point:
+    x: int
+    y: int
+
+class Node:
+    value: int = 0
+    next: Node?
+
+    fn __init__(self, next: Node?) -> void:
+        self.next = next
+
+fn total(xs: list[int]) -> int:
+    t = 0
+    for x in xs:
+        t += x
+    return t
+
+fn main():
+    p = Point(3, 4)
+    head = Node(Node(none))
+    name = "alder"
+    print(p.x + p.y, head.value, name, total([1, 2, 3]))
+
+# CHECK: define internal i64 @alder.total({{.*}} !dbg [[TOTAL:![0-9]+]]
+# CHECK: #dbg_declare(ptr %xs.addr, [[XS:![0-9]+]],
+# CHECK: #dbg_declare(ptr %t, [[T:![0-9]+]],
+# CHECK: #dbg_declare(ptr %x, [[X:![0-9]+]],
+# CHECK: store i64 %add, ptr %t, align 8, !dbg [[ADD:![0-9]+]]
+# CHECK: define internal ptr @alder.Node.init({{.*}} !dbg [[NODE_INIT:![0-9]+]]
+# CHECK: define i32 @main() #{{[0-9]+}} !dbg
+
+# CHECK: !DICompileUnit(language: DW_LANG_C, file: [[FILE:![0-9]+]], producer: "alderc", isOptimized: false
+# CHECK: [[FILE]] = !DIFile(filename: "debug-info.adr", directory: "{{.+}}")
+# CHECK: [[TOTAL]] = distinct !DISubprogram(name: "total", linkageName: "alder.total", {{.*}}line: 25,
+# CHECK: [[XS]] = !DILocalVariable(name: "xs", arg: 1, {{.*}}line: 25, type: [[LIST:![0-9]+]]
+# CHECK: [[LIST]] = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: [[LISTREC:![0-9]+]]
+# CHECK: [[LISTREC]] = !DICompositeType(tag: DW_TAG_structure_type, name: "list[int]", {{.*}}elements: [[LISTELEMS:![0-9]+]]
+# CHECK: !DIDerivedType(tag: DW_TAG_member, name: "len",
+# CHECK: !DIDerivedType(tag: DW_TAG_member, name: "cap",
+# CHECK: !DIDerivedType(tag: DW_TAG_member, name: "data",
+# CHECK: [[T]] = !DILocalVariable(name: "t", {{.*}}line: 26, type: [[INT:![0-9]+]]
+# CHECK: [[X]] = !DILocalVariable(name: "x", {{.*}}line: 27, type: [[INT]]
+# CHECK: [[ADD]] = !DILocation(line: 28, column: 9, scope: [[TOTAL]])
+# CHECK: [[NODE_INIT]] = distinct !DISubprogram(name: "Node", linkageName: "alder.Node.init", {{.*}}line: 18,
+
+# DWARF: DW_TAG_subprogram
+# DWARF: DW_AT_name ("total")
+# DWARF: DW_TAG_formal_parameter
+# DWARF: DW_AT_name ("xs")
+# DWARF: DW_TAG_variable
+# DWARF: DW_AT_name ("t")
+
+# NAMES-DAG: DW_AT_name ("list[int]")
+# NAMES-DAG: DW_AT_name ("main")
+# NAMES-DAG: DW_AT_name ("Point")
+# NAMES-DAG: DW_AT_name ("Node")
+# NAMES-DAG: DW_AT_name ("string")
+# NAMES-DAG: DW_AT_name ("p")
+# NAMES-DAG: DW_AT_name ("head")
+# NAMES-DAG: DW_AT_name ("name")
+
+# OUT: 7 0 alder 6

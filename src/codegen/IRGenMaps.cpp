@@ -36,16 +36,17 @@ llvm::Value* IRGen::emitMapLiteral(MapLiteralExpr* map) {
     for (size_t i = 0; i < map->keys.size(); ++i) {
         llvm::Value* key = spill(emitExpr(map->keys[i]), "key");
         llvm::Value* value = spill(emitOwned(map->values[i], type->elem), "value"); // the map takes it
-        builder_.CreateCall(runtime(Runtime::MapSet), {result, key, value});
+        builder_.CreateCall(runtime(Runtime::MapSet), {result, key, value, typeInfo(type)});
     }
     return result;
 }
 
 llvm::Value* IRGen::emitSetLiteral(SetLiteralExpr* set) {
-    llvm::Value* result = builder_.CreateCall(runtime(Runtime::MapNew), {typeInfo(set->type)}, "set");
+    llvm::Value* info = typeInfo(set->type);
+    llvm::Value* result = builder_.CreateCall(runtime(Runtime::MapNew), {info}, "set");
     llvm::Value* none = llvm::ConstantPointerNull::get(builder_.getPtrTy());
     for (Expr* e : set->elements)
-        builder_.CreateCall(runtime(Runtime::MapSet), {result, spill(emitExpr(e), "element"), none});
+        builder_.CreateCall(runtime(Runtime::MapSet), {result, spill(emitExpr(e), "element"), none, info});
     return result;
 }
 
@@ -53,7 +54,8 @@ llvm::Value* IRGen::emitMapIndex(IndexExpr* index) {
     const Type* mapType = index->base->type;
     llvm::Value* map = emitExpr(index->base);
     llvm::Value* key = spill(emitExpr(index->indices[0]), "key");
-    llvm::Value* slot = builder_.CreateCall(runtime(Runtime::MapGet), {map, key, location(index->span)}, "slot");
+    llvm::Value* slot =
+        builder_.CreateCall(runtime(Runtime::MapGet), {map, key, location(index->span), typeInfo(mapType)}, "slot");
     llvm::Value* value = builder_.CreateLoad(lower(mapType->elem), slot, "value");
     // Read with a count of its own, like a list element: the map could drop it while it's in use.
     if (isCounted(mapType->elem)) emitRetain(value, mapType->elem);
@@ -68,12 +70,13 @@ void IRGen::emitMapAssign(AssignStmt* assign, IndexExpr* target) {
     llvm::Value* key = spill(emitExpr(target->indices[0]), "key");
     if (!assign->op) {
         llvm::Value* value = spill(emitOwned(assign->value, valueType), "value");
-        builder_.CreateCall(runtime(Runtime::MapSet), {map, key, value});
+        builder_.CreateCall(runtime(Runtime::MapSet), {map, key, value, typeInfo(mapType)});
         return;
     }
     // `m[k] op= v`: look up (it must be there), compute, then store with a second lookup, as
     // Python does. Evaluating `v` may change the map, so nothing points into it meanwhile.
-    llvm::Value* slot = builder_.CreateCall(runtime(Runtime::MapGet), {map, key, location(target->span)}, "slot");
+    llvm::Value* slot =
+        builder_.CreateCall(runtime(Runtime::MapGet), {map, key, location(target->span), typeInfo(mapType)}, "slot");
     llvm::Value* current = builder_.CreateLoad(lower(valueType), slot, "current");
     if (valueType->is(TypeKind::List)) { // `m[k] += ys` appends to the list in place
         addTemp(current, valueType);
@@ -89,7 +92,7 @@ void IRGen::emitMapAssign(AssignStmt* assign, IndexExpr* target) {
     llvm::Value* result = valueType->is(TypeKind::String)
                               ? emitConcat(current, rhs, valueType)
                               : emitArithmetic(*assign->op, current, rhs, valueType, assign->span);
-    builder_.CreateCall(runtime(Runtime::MapSet), {map, key, spill(result, "value")});
+    builder_.CreateCall(runtime(Runtime::MapSet), {map, key, spill(result, "value"), typeInfo(mapType)});
 }
 
 // ============================================================================
@@ -100,7 +103,8 @@ llvm::Value* IRGen::emitMembership(llvm::Value* item, llvm::Value* container, co
                                    SourceSpan at) {
     llvm::Value* found;
     if (containerType->isMapOrSet()) {
-        found = builder_.CreateCall(runtime(Runtime::MapContains), {container, spill(item, "key")});
+        found = builder_.CreateCall(runtime(Runtime::MapContains),
+                                    {container, spill(item, "key"), typeInfo(containerType)});
     } else if (containerType->is(TypeKind::String)) {
         found = builder_.CreateCall(runtime(Runtime::StrContains), {item, container});
     } else { // a list or view: compare element by element
@@ -173,7 +177,7 @@ llvm::Value* IRGen::emitMapMethod(CallExpr* call, MemberExpr* member) {
         llvm::Value* k = keyArg(0);
         llvm::Value* fallback =
             call->args.size() > 1 ? emitExprAs(arg(1), result) : llvm::Constant::getNullValue(lower(result));
-        llvm::Value* slot = builder_.CreateCall(runtime(Runtime::MapFind), {self, k}, "slot");
+        llvm::Value* slot = builder_.CreateCall(runtime(Runtime::MapFind), {self, k, typeInfo(type)}, "slot");
         llvm::BasicBlock* start = builder_.GetInsertBlock();
         llvm::BasicBlock* found = newBlock("get.found");
         llvm::BasicBlock* end = newBlock("get.end");
@@ -203,7 +207,7 @@ llvm::Value* IRGen::emitMapMethod(CallExpr* call, MemberExpr* member) {
                                    "items");
     }
     if (m == "add") {
-        builder_.CreateCall(runtime(Runtime::MapSet), {self, keyArg(0), none});
+        builder_.CreateCall(runtime(Runtime::MapSet), {self, keyArg(0), none, typeInfo(type)});
         return nullptr;
     }
     if (m == "remove") {

@@ -1,0 +1,35 @@
+# Built with -g, a panic prints the program's frames below the panic's line, inlined calls
+# included, the same at -O0 and -O2. A panic in the standard library starts at the
+# program's call into it. Without -g only the panic's line is printed.
+# RUN: %alderc %s -g -o %t && %exitcode %t 2>&1 | %FileCheck %s
+# RUN: %alderc %s -g -O2 -o %t.opt && %exitcode %t.opt 2>&1 | %FileCheck %s
+# RUN: %alderc %s -o %t.plain && %exitcode %t.plain 2>&1 | %FileCheck %s --check-prefix=PLAIN
+
+class Stack:
+    items: list[int] = []
+
+    fn take(self) -> int:
+        return self.items.pop()
+
+fn drain(s: Stack, n: int) -> int:
+    t = 0
+    for _ in range(n):
+        t += s.take()
+    return t
+
+fn main():
+    s = Stack()
+    s.items.append(5)
+    print(drain(s, 2))
+
+# CHECK:      panic: pop from an empty list
+# CHECK-NEXT: at Stack.take ({{.*}}trace.adr:12)
+# CHECK-NEXT: in the standard library's pop[int] ({{.*}}builtins.adr:{{[0-9]+}})
+# CHECK-NEXT: called from drain ({{.*}}trace.adr:17)
+# CHECK-NEXT: called from main ({{.*}}trace.adr:23)
+# CHECK-NEXT: exit code: 101
+
+# PLAIN:      panic: pop from an empty list
+# PLAIN-NEXT: at Stack.take ({{.*}}trace.adr:12)
+# PLAIN-NEXT: in the standard library's pop[int]
+# PLAIN-NEXT: exit code: 101

@@ -1,6 +1,7 @@
 # A heap optional is its value's own pointer, with null for `none`; retaining it checks for
 # null first (releasing always does). A number optional is `{i1, T}`, with `none` all zeros.
-# `match` branches on null or the flag.
+# `match` branches on null or the flag. A binding nothing replaces borrows the subject, which is
+# held for the whole `match`: no count of its own.
 #
 # AddressSanitizer changes the IR text this checks:
 # UNSUPPORTED: asan
@@ -25,16 +26,19 @@ fn half(x: int) -> int?:
 fn main() -> void:
     print(length(Node()), half(3))
 
-# CHECK:      define internal i64 @alder.length(ptr %n) {
+# CHECK:      define internal i64 @alder.length(ptr %n) #{{[0-9]+}} {
 # CHECK:        %some = icmp ne ptr %n1, null
 # CHECK-NEXT:   br i1 %some, label %match.some, label %match.none
+# CHECK:      match.some:
+# CHECK-NEXT:   store ptr %n1, ptr %node
+# CHECK-NEXT:   %node2 = load ptr, ptr %node
 # Reading `node.next` (a `Node?`) retains it only if it isn't `none`.
 # CHECK:        %next = load ptr, ptr %next.addr
 # CHECK-NEXT:   icmp eq ptr %next, null
 # CHECK:      match.none:
 # CHECK-NEXT:   ret i64 0
 
-# CHECK:      define internal { i1, i64 } @alder.half(i64 %x) {
+# CHECK:      define internal { i1, i64 } @alder.half(i64 %x) #{{[0-9]+}} {
 # CHECK:        %some = insertvalue { i1, i64 } { i1 true, i64 poison }, i64 %div, 1
 # CHECK-NEXT:   ret { i1, i64 } %some
 # CHECK:        ret { i1, i64 } zeroinitializer

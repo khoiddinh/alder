@@ -1,0 +1,71 @@
+# A `match` binding borrows the subject, which is held for the whole `match`; it still gets
+# a count of its own wherever it's kept: returned, stored, or (when the case replaces it) as a
+# variable of its own.
+#
+# RUN: %alderc --rc-stats %s -o %t && %t 2>&1 | %FileCheck %s
+# RUN: %alderc --rc-stats -O2 %s -o %t.O2 && %t.O2 2>&1 | %FileCheck %s
+
+class Node:
+    tag: string
+    next: Node? = none
+    fn __init__(self, tag: string):
+        self.tag = tag
+    fn __del__(self):
+        print("del", self.tag)
+
+kept: list[Node] = []
+
+fn first(n: Node?) -> Node?:
+    match n:
+        case none:
+            return none
+        case x:
+            return x
+
+fn keep(n: Node?):
+    match n:
+        case none:
+            pass
+        case x:
+            kept.append(x)
+
+fn replace(n: Node?) -> string:
+    match n:
+        case none:
+            return "none"
+        case x:
+            x = Node("replacement")
+            return x.tag
+
+fn main():
+    a = Node("a")
+    b = first(a)
+    keep(Node("kept"))
+    print(replace(Node("replaced")))
+    match b:
+        case none:
+            print("none")
+        case y:
+            print(y.tag, len(kept))
+    label = "t"
+    match label + "x":
+        case "tx":
+            print("matched")
+        case other:
+            print(other)
+
+# CHECK:      del replacement
+
+# CHECK-NEXT: replacement
+
+# CHECK-NEXT: del replaced
+
+# CHECK-NEXT: a 1
+
+# CHECK-NEXT: matched
+
+# CHECK-NEXT: del a
+
+# CHECK-NEXT: del kept
+
+# CHECK-NEXT: rc-stats: 6 allocated, 6 freed, 0 live

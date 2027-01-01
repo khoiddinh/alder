@@ -223,7 +223,10 @@ void ASTPrinter::printFunc(const FuncDecl* fn) {
 }
 
 void ASTPrinter::printClass(const ClassDecl* cls) {
-    std::string header = std::string(cls->isStruct ? "struct " : "class ") + cls->name + typeParams(cls->typeParams);
+    std::string header = std::string(cls->isStruct     ? "struct "
+                                     : cls->isAbstract ? "abstract class "
+                                                       : "class ") +
+                         cls->name + typeParams(cls->typeParams);
     if (cls->base) header += "(" + printType(cls->base) + ")";
     if (!cls->interfaces.empty())
         header += "{" + join(cls->interfaces, ", ", [&](const TypeExpr* t) { return printType(t); }) + "}";

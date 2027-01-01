@@ -37,6 +37,7 @@ struct Options {
     unsigned optLevel = 0;
     bool rcStats = false;
     bool perftime = true;
+    bool debugInfo = false;
     bool sanitizeAddress = false;
     bool sanitizeThread = false;
     std::map<std::string, std::string> defines; // -D NAME=value
@@ -51,6 +52,7 @@ void printUsage(std::ostream& os) {
           "  -o <file>        where to write the output (default: the source name, as\n"
           "                   prog, prog.o, prog.s or prog.ll; '-' for stdout with -S or --emit-llvm)\n"
           "  -O0 -O1 -O2 -O3  optimisation level (default -O0)\n"
+          "  -g               debug information, for lldb or gdb (on macOS, also writes <output>.dSYM)\n"
           "  -c               write an object file instead of linking\n"
           "  -S               write assembly\n"
           "  --emit-llvm      write LLVM IR (text)\n"
@@ -105,6 +107,8 @@ std::variant<Options, Exit> parseArgs(int argc, char* argv[]) {
             opts.outputKind = alder::OutputKind::LLVMIR;
         } else if (arg == "--rc-stats") {
             opts.rcStats = true;
+        } else if (arg == "-g") {
+            opts.debugInfo = true;
         } else if (arg == "--no-perftime") {
             opts.perftime = false;
         } else if (arg == "--sanitize=address") {
@@ -259,6 +263,7 @@ int main(int argc, char* argv[]) {
     alder::BackendOptions output;
     output.kind = opts.outputKind;
     output.optLevel = opts.optLevel;
+    output.debugInfo = opts.debugInfo;
     output.outputPath =
         opts.outputPath.empty() ? alder::defaultOutputPath(opts.inputPath, opts.outputKind) : opts.outputPath;
     output.runtimeLib = opts.sanitizeThread ? ALDER_RUNTIME_TSAN_LIB : ALDER_RUNTIME_LIB;
@@ -282,7 +287,9 @@ int main(int argc, char* argv[]) {
                                                     {.rcStats = opts.rcStats,
                                                      .perftime = opts.perftime,
                                                      .checkOverflow = opts.optLevel == 0,
-                                                     .checkPointers = opts.optLevel == 0})
+                                                     .checkPointers = opts.optLevel == 0,
+                                                     .debugInfo = opts.debugInfo,
+                                                     .optimized = opts.optLevel > 0})
                                            .generate(module, backend->createModule(opts.inputPath, context));
     diags.printAll(std::cerr);
     if (!ir) return 1;

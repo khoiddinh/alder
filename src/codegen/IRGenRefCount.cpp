@@ -364,6 +364,16 @@ void IRGen::initVariable(Symbol* sym, llvm::Value* value) {
     fn_->scopes.back().slots.push_back({slot, sym->type});
 }
 
+void IRGen::bindToSubject(Symbol* sym, llvm::Value* value, const Type* type) {
+    const Lifetimes& lt = fn_->lifetimes;
+    if (isCounted(type) && (lt.reassigned.count(sym) || lt.refPassed.count(sym))) {
+        emitRetain(value, type);
+        initVariable(sym, value);
+        return;
+    }
+    builder_.CreateStore(value, slotFor(sym)); // not in `owned`: never released or moved from
+}
+
 // ============================================================================
 // Lifetimes: which variables are replaced, passed as `ref`, and where each is last used
 // ============================================================================

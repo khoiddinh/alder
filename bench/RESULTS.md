@@ -4,7 +4,7 @@ Each benchmark is written three times: `name.adr`, `name.cpp` and `name.py`. `ma
 
 The target (Alder.md, "Benchmarks") is within about 1.5× of C++ and 50–100× faster than Python.
 
-`threaded_counter` and `shared_read` (added in §22) are in the history table below.
+`threaded_counter` and `shared_read` (added in §22) and `int_map` (added in §23) are in the history table below.
 
 ## Baseline: end of §9
 
@@ -57,4 +57,4 @@ Re-run at the end of each section. Add a row when a number moves by more than ab
 | §23 | string_building | 1.19× | `s += str(i)` formats `i` straight onto the end of `s` (no string made for it); joins of strings and `str(x)` build one string through a buffer (Alder 37 ms, C++ 32 ms; was 48 ms). `word_count` 1.01× (235 ms) with it: `"w" + str(n)` makes one string, not two. |
 | §23 | word_count | 1.08× | hash entries keep a summary of their string key (as the B-tree does), and the map remembers the summary of the key it last found, so short keys match without reading the map's copy (a cache miss); short compares are inline, not `memcmp` (Alder 246 ms, C++ 228 ms; was 320 ms). |
 | §23 | merge_sort | 1.47× | a list index is checked with one unsigned compare, the negative case worked out only when it fails; borrowed object parameters are marked dereferenceable, so their length and data load before loops (Alder 118 ms, C++ 80 ms). The others moved within noise: nbody 1.09–1.13×, spectral_norm 1.17–1.2×, shared_read 2.3×, threaded_counter 1.08×. |
-
+| §23 | int_map | 1.72× | added: five million pseudo-random int keys from 200,000 counted with `m[k] = m.get(k, 0) + 1`, then looked up and half popped (Alder 80 ms, C++ 46 ms with `++counts[k]`, Python 2150 ms: 27× slower than Alder). Map lookups are specialised to their types: generated code calls the runtime's `_t` entry points with the map's constant type info, and once inlined every choice made on the key kind and entry layout folds away, so an int key is hashed and compared inline. On the counting loop alone this took 243 ms to 69 ms (C++ 36 ms); the rest of the gap is the second lookup that Python's idiom makes, which the last-found cache makes cheap but not free. `word_count` 0.96× (Alder 237 ms, C++ 246 ms). |

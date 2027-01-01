@@ -116,6 +116,8 @@ void TypeChecker::check(ModuleNode* module) {
         }
     for (Node* item : module->items)
         if (auto* cls = dyn_cast<ClassDecl>(item)) resolveInterfaceArgs(cls);
+    for (Node* item : module->items)
+        if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->isAbstract) addLeftInterfaceMethods(cls);
     for (Node* item : module->items) {
         if (auto* cls = dyn_cast<ClassDecl>(item); cls && cls->symbol) {
             const Type* t = typeOfSymbol(cls->symbol);

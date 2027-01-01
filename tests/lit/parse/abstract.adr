@@ -1,0 +1,49 @@
+# `abstract class`: its methods may leave out the body (a signature, like an interface's);
+# anywhere else a method needs one.
+#
+# RUN: split-file %s %t.dir
+# RUN: %alderc --dump-ast %t.dir/ok.adr 2>&1 | %FileCheck %s --check-prefix=AST
+# RUN: not %alderc --dump-ast %s 2>&1 >/dev/null | %FileCheck %s
+
+class Plain:
+    fn nobody(self) -> int
+# CHECK: abstract.adr:[[@LINE-1]]:5: error: method `nobody` has no body, which only an abstract class's methods can leave out
+# CHECK: help: give it a body after ':', or declare the class `abstract class Plain` so subclasses implement it
+
+struct Point:
+    fn norm(self) -> float
+# CHECK: abstract.adr:[[@LINE-1]]:5: error: method `norm` needs a body
+
+abstract class Maker:
+    static fn make() -> int
+# CHECK: abstract.adr:[[@LINE-1]]:5: error: a static method needs a body
+
+abstract struct Nope:
+    x: int
+# CHECK: abstract.adr:[[@LINE-2]]:{{[0-9]+}}: error: structs can't be abstract
+
+abstract fn f() -> void:
+    pass
+# CHECK: abstract.adr:[[@LINE-2]]:{{[0-9]+}}: error: expected `class` after `abstract`, found keyword `fn`
+
+fn g() -> void:
+    abstract class Inner:
+        pass
+# CHECK: abstract.adr:[[@LINE-2]]:5: error: types can only be declared at the top level of a file
+
+#--- ok.adr
+interface Named:
+    fn name(self) -> string
+
+class Base:
+    pass
+
+abstract class Shape(Base){Named}:
+    fn area(self) -> float
+    fn describe(self) -> string:
+        return "shape"
+
+# AST: abstract class Shape(Base){Named}
+# AST-NEXT:   fn area(self) -> float
+# AST-NEXT:   fn describe(self) -> string
+# AST-NEXT:     return "shape"

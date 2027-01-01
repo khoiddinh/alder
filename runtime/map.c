@@ -28,12 +28,18 @@
 
 typedef const AlderTypeInfo Type;
 
-static int is_set(Type* t) { return t->kind == ALDER_KIND_SET; }
-static int is_ordered(Type* t) { return (t->flags & ALDER_TYPE_ORDERED) != 0; }
-static int64_t value_stride(Type* t) { return (t->elem_size + 7) & ~(int64_t)7; }
+// The lookups below are written for a type known when they're inlined: generated code calls
+// the `_t` entry points with the map's type info, a constant, so every choice made on the type
+// (key kind and size, entry layout, value size) folds away, giving code specialised to the key
+// and value types, as a C++ template would. The other entry points pass `m->header.type`.
+#define HOT static inline __attribute__((always_inline))
+
+HOT int is_set(Type* t) { return t->kind == ALDER_KIND_SET; }
+HOT int is_ordered(Type* t) { return (t->flags & ALDER_TYPE_ORDERED) != 0; }
+HOT int64_t value_stride(Type* t) { return (t->elem_size + 7) & ~(int64_t)7; }
 
 /// An integer, unsigned or bool key as a 64-bit number (sign-extended for signed keys).
-static uint64_t load_bits(Type* t, const void* p) {
+HOT uint64_t load_bits(Type* t, const void* p) {
     switch (t->key_size) {
     case 1: {
         uint8_t v;
@@ -58,7 +64,7 @@ static uint64_t load_bits(Type* t, const void* p) {
     }
 }
 
-static double load_float(Type* t, const void* p) {
+HOT double load_float(Type* t, const void* p) {
     if (t->key_size == 4) {
         float f;
         memcpy(&f, p, 4);
@@ -69,7 +75,7 @@ static double load_float(Type* t, const void* p) {
     return d;
 }
 
-static const AlderString* load_string(const void* p) {
+HOT const AlderString* load_string(const void* p) {
     const AlderString* s;
     memcpy(&s, p, sizeof s);
     return s;
@@ -77,7 +83,7 @@ static const AlderString* load_string(const void* p) {
 
 /// Whether `n` bytes at `a` and `b` are the same. Short ones are compared with two loads each
 /// that may overlap (inside the `n` bytes), rather than a call to memcmp.
-static inline int bytes_eq(const char* a, const char* b, int64_t n) {
+HOT int bytes_eq(const char* a, const char* b, int64_t n) {
     if (n >= 8 && n <= 16) {
         uint64_t a0, a1, b0, b1;
         memcpy(&a0, a, 8);
@@ -102,7 +108,7 @@ static inline int bytes_eq(const char* a, const char* b, int64_t n) {
     return memcmp(a, b, (size_t)n) == 0;
 }
 
-static int key_eq(Type* t, const void* a, const void* b) {
+HOT int key_eq(Type* t, const void* a, const void* b) {
     switch (t->key_kind) {
     case ALDER_KEY_STRING: {
         const AlderString* x = load_string(a);
@@ -139,7 +145,7 @@ static int key_cmp(Type* t, const void* a, const void* b) {
     }
 }
 
-static uint64_t mix(uint64_t h) {
+HOT uint64_t mix(uint64_t h) {
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdull;
     h ^= h >> 33;
@@ -164,7 +170,7 @@ static uint64_t hash_bytes(const char* data, int64_t len) {
 }
 
 /// A key's hash, with the top bit set so it's never 0 (the tombstone mark).
-static uint64_t key_hash(Type* t, const void* p) {
+HOT uint64_t key_hash(Type* t, const void* p) {
     uint64_t h;
     switch (t->key_kind) {
     case ALDER_KEY_STRING: {
@@ -185,27 +191,27 @@ static uint64_t key_hash(Type* t, const void* p) {
     return h | (1ull << 63);
 }
 
-static void store_key(Type* t, char* slot, const void* key) {
+HOT void store_key(Type* t, char* slot, const void* key) {
     memset(slot, 0, 8);
     memcpy(slot, key, t->key_size);
 }
 
-static void retain_key(Type* t, const char* slot) {
+HOT void retain_key(Type* t, const char* slot) {
     if (t->key_kind == ALDER_KEY_STRING) rt_retain((AlderObject*)load_string(slot));
 }
 
-static void release_key(Type* t, const char* slot) {
+HOT void release_key(Type* t, const char* slot) {
     if (t->key_kind == ALDER_KEY_STRING) rt_release((AlderObject*)load_string(slot));
 }
 
 /// The `k`th reference a value holds (see rt_ref_count).
-static AlderObject* value_object(Type* t, const char* slot, int64_t k) {
+HOT AlderObject* value_object(Type* t, const char* slot, int64_t k) {
     AlderObject* obj;
     memcpy(&obj, rt_ref_at(t->elem, slot, k), sizeof obj); // values may be unaligned in a slot
     return obj;
 }
 
-static void release_value(Type* t, const char* slot) {
+HOT void release_value(Type* t, const char* slot) {
     for (int64_t k = 0; k < rt_ref_count(t->elem); ++k) rt_release(value_object(t, slot, k));
 }
 
@@ -246,15 +252,16 @@ static _Noreturn void panic_missing(Type* t, const void* key, const AlderLoc* lo
 // short key is compared without reading its string, a cache miss), and the value.
 enum { ENTRY_KEY = 8, ENTRY_SUMMARY = 16 };
 
-static uint64_t string_prefix(const AlderString* s);
+HOT uint64_t string_prefix(const AlderString* s);
 
-static int64_t entry_value(Type* t) { return t->key_kind == ALDER_KEY_STRING ? 24 : 16; }
+HOT int64_t entry_value(Type* t) { return t->key_kind == ALDER_KEY_STRING ? 24 : 16; }
 
-static int64_t entry_size(Type* t) { return entry_value(t) + value_stride(t); }
+HOT int64_t entry_size(Type* t) { return entry_value(t) + value_stride(t); }
 
-static char* entry_at(const AlderMap* m, int64_t e) { return m->entries + e * entry_size(m->header.type); }
+HOT char* entry_in(const AlderMap* m, Type* t, int64_t e) { return m->entries + e * entry_size(t); }
+static char* entry_at(const AlderMap* m, int64_t e) { return entry_in(m, m->header.type, e); }
 
-static uint64_t entry_hash(const char* entry) {
+HOT uint64_t entry_hash(const char* entry) {
     uint64_t h;
     memcpy(&h, entry, 8);
     return h;
@@ -265,12 +272,11 @@ static uint64_t entry_hash(const char* entry) {
 // cache miss).
 enum { INDEX_ENTRY_BITS = 40 };
 static const uint64_t INDEX_ENTRY_MASK = ((uint64_t)1 << INDEX_ENTRY_BITS) - 1;
-static uint64_t index_tag(uint64_t h) { return (h << 1 >> (INDEX_ENTRY_BITS + 1)) << INDEX_ENTRY_BITS; }
+HOT uint64_t index_tag(uint64_t h) { return (h << 1 >> (INDEX_ENTRY_BITS + 1)) << INDEX_ENTRY_BITS; }
 
 /// The entry holding `key`, or -1. `summary` is the key's, for a string key.
-static int64_t hash_find(const AlderMap* m, const void* key, uint64_t h, uint64_t summary) {
+HOT int64_t hash_find(const AlderMap* m, Type* t, const void* key, uint64_t h, uint64_t summary) {
     if (!m->index_cap) return -1;
-    Type* t = m->header.type;
     uint64_t mask = (uint64_t)m->index_cap - 1;
     uint64_t tag = index_tag(h);
     int strings = t->key_kind == ALDER_KEY_STRING;
@@ -279,7 +285,7 @@ static int64_t hash_find(const AlderMap* m, const void* key, uint64_t h, uint64_
         if (slot < 0) return -1;
         if (((uint64_t)slot & ~INDEX_ENTRY_MASK) != tag) continue;
         int64_t e = (int64_t)((uint64_t)slot & INDEX_ENTRY_MASK);
-        const char* entry = entry_at(m, e);
+        const char* entry = entry_in(m, t, e);
         if (entry_hash(entry) != h) continue;
         if (strings) {
             uint64_t other;
@@ -291,7 +297,7 @@ static int64_t hash_find(const AlderMap* m, const void* key, uint64_t h, uint64_
     }
 }
 
-static void index_insert(AlderMap* m, uint64_t h, int64_t e) {
+HOT void index_insert(AlderMap* m, uint64_t h, int64_t e) {
     uint64_t mask = (uint64_t)m->index_cap - 1;
     uint64_t i = h & mask;
     while (m->index[i] >= 0) i = (i + 1) & mask;
@@ -299,7 +305,7 @@ static void index_insert(AlderMap* m, uint64_t h, int64_t e) {
 }
 
 /// Rebuild with room to grow, dropping removed entries.
-static void hash_resize(AlderMap* m) {
+__attribute__((noinline)) static void hash_resize(AlderMap* m) {
     int64_t cap = 8;
     while (cap * 7 / 8 < (m->len + 1) * 2) cap *= 2;
     int64_t entry_cap = cap * 7 / 8;
@@ -322,12 +328,11 @@ static void hash_resize(AlderMap* m) {
 }
 
 /// Add an entry for a key known to be absent; returns it.
-static char* hash_add(AlderMap* m, const void* key, uint64_t h) {
+HOT char* hash_add(AlderMap* m, Type* t, const void* key, uint64_t h) {
     if ((m->used + 1) * 8 > m->index_cap * 7) hash_resize(m);
     int64_t e = m->used++;
-    char* entry = entry_at(m, e);
+    char* entry = entry_in(m, t, e);
     memcpy(entry, &h, 8);
-    Type* t = m->header.type;
     store_key(t, entry + ENTRY_KEY, key);
     if (t->key_kind == ALDER_KEY_STRING) {
         uint64_t summary = string_prefix(load_string(key));
@@ -360,7 +365,7 @@ typedef struct AlderBNode {
 /// first bytes equal another's and that's shorter is a prefix of it, so it comes first); equal
 /// prefixes with a length under 8 mean equal strings. Only longer strings that agree in their
 /// first 7 bytes need their text compared.
-static uint64_t string_prefix(const AlderString* s) {
+HOT uint64_t string_prefix(const AlderString* s) {
     uint64_t p = 0;
     int64_t n = s->len < 7 ? s->len : 7;
     for (int64_t i = 0; i < n; ++i) p |= (uint64_t)(unsigned char)s->data[i] << (56 - 8 * i);
@@ -673,8 +678,7 @@ AlderMap* alder_map_new(const AlderTypeInfo* type) {
 }
 
 /// The value slot for `key` (for a set, the key slot: just a sign it's there), or NULL.
-static char* search_slot(const AlderMap* m, const void* key, uint64_t summary, char** key_slot) {
-    Type* t = m->header.type;
+HOT char* search_slot(const AlderMap* m, Type* t, const void* key, uint64_t summary, char** key_slot) {
     if (is_ordered(t)) {
         int i;
         AlderBNode* x = bt_find(m, key, &i);
@@ -682,17 +686,16 @@ static char* search_slot(const AlderMap* m, const void* key, uint64_t summary, c
         *key_slot = bt_key(x, i);
         return is_set(t) ? bt_key(x, i) : bt_value(t, x, i);
     }
-    int64_t e = hash_find(m, key, key_hash(t, key), summary);
+    int64_t e = hash_find(m, t, key, key_hash(t, key), summary);
     if (e < 0) return NULL;
-    char* entry = entry_at(m, e);
+    char* entry = entry_in(m, t, e);
     *key_slot = entry + ENTRY_KEY;
     return is_set(t) ? entry + ENTRY_KEY : entry + entry_value(t);
 }
 
 /// The slot of `key`'s value (its key, for a set), or NULL; `key_slot`, if given, gets the
 /// key's slot. Remembers what it found, for a following lookup of the same key.
-static char* find_slot(AlderMap* m, const void* key, char** key_slot) {
-    Type* t = m->header.type;
+HOT char* find_slot_t(AlderMap* m, Type* t, const void* key, char** key_slot) {
     int strings = t->key_kind == ALDER_KEY_STRING;
     uint64_t summary = strings ? string_prefix(load_string(key)) : 0;
     if (m->cached_key && m->cached_version == m->version &&
@@ -702,7 +705,7 @@ static char* find_slot(AlderMap* m, const void* key, char** key_slot) {
         return m->cached_slot;
     }
     char* found_key;
-    char* slot = search_slot(m, key, summary, &found_key);
+    char* slot = search_slot(m, t, key, summary, &found_key);
     if (!slot) return NULL;
     if (key_slot) *key_slot = found_key;
     // A map shared between threads is only read there (§22), and reads mustn't write.
@@ -715,33 +718,68 @@ static char* find_slot(AlderMap* m, const void* key, char** key_slot) {
     return slot;
 }
 
-void* alder_map_find(AlderMap* m, const void* key) {
-    rt_lock_if_shared((AlderObject*)m, 0);
-    return find_slot(m, key, NULL);
+static char* find_slot(AlderMap* m, const void* key, char** key_slot) {
+    return find_slot_t(m, m->header.type, key, key_slot);
 }
 
-void* alder_map_get(AlderMap* m, const void* key, const AlderLoc* loc) {
+__attribute__((always_inline)) void* alder_map_find_t(AlderMap* m, const void* key, const AlderTypeInfo* t) {
     rt_lock_if_shared((AlderObject*)m, 0);
-    char* slot = find_slot(m, key, NULL);
-    if (!slot) panic_missing(m->header.type, key, loc);
+    return find_slot_t(m, t, key, NULL);
+}
+
+__attribute__((always_inline)) void* alder_map_get_t(AlderMap* m, const void* key, const AlderLoc* loc,
+                                                     const AlderTypeInfo* t) {
+    rt_lock_if_shared((AlderObject*)m, 0);
+    char* slot = find_slot_t(m, t, key, NULL);
+    if (!slot) panic_missing(t, key, loc);
     return slot;
 }
 
-int8_t alder_map_contains(AlderMap* m, const void* key) {
+__attribute__((always_inline)) int8_t alder_map_contains_t(AlderMap* m, const void* key, const AlderTypeInfo* t) {
     rt_lock_if_shared((AlderObject*)m, 0);
-    return find_slot(m, key, NULL) != NULL;
+    return find_slot_t(m, t, key, NULL) != NULL;
 }
 
-void alder_map_set(AlderMap* m, const void* key, void* value) {
-    rt_lock_if_shared((AlderObject*)m, 1);
-    Type* t = m->header.type;
-    size_t size = (size_t)t->elem_size;
-    if (m->header.flags & ALDER_OBJ_SHARED) { // what a shared map holds is shared too (§22)
-        if (t->key_kind == ALDER_KEY_STRING) alder_share(*(AlderObject* const*)key);
-        if (value)
-            for (int64_t k = 0; k < rt_ref_count(t->elem); ++k) alder_share(*rt_ref_at(t->elem, value, k));
+void* alder_map_find(AlderMap* m, const void* key) { return alder_map_find_t(m, key, m->header.type); }
+
+void* alder_map_get(AlderMap* m, const void* key, const AlderLoc* loc) {
+    return alder_map_get_t(m, key, loc, m->header.type);
+}
+
+int8_t alder_map_contains(AlderMap* m, const void* key) { return alder_map_contains_t(m, key, m->header.type); }
+
+/// What a shared map is given is shared too (§22).
+__attribute__((noinline)) static void share_entry(Type* t, const void* key, void* value) {
+    if (t->key_kind == ALDER_KEY_STRING) alder_share(*(AlderObject* const*)key);
+    if (value)
+        for (int64_t k = 0; k < rt_ref_count(t->elem); ++k) alder_share(*rt_ref_at(t->elem, value, k));
+}
+
+/// A key seen for the first time: its entry (or B-tree slot), with the key stored and counted.
+__attribute__((noinline)) static char* add_key(AlderMap* m, Type* t, const void* key) {
+    char* key_slot;
+    char* slot;
+    if (is_ordered(t)) {
+        int at;
+        AlderBNode* x = bt_add(m, key, &at);
+        key_slot = bt_key(x, at);
+        slot = bt_value(t, x, at);
+    } else {
+        char* entry = hash_add(m, t, key, key_hash(t, key));
+        key_slot = entry + ENTRY_KEY;
+        slot = entry + entry_value(t);
     }
-    char* slot = find_slot(m, key, NULL);
+    retain_key(t, key_slot);
+    ++m->len;
+    ++m->version;
+    return slot;
+}
+
+__attribute__((always_inline)) void alder_map_set_t(AlderMap* m, const void* key, void* value, const AlderTypeInfo* t) {
+    rt_lock_if_shared((AlderObject*)m, 1);
+    size_t size = (size_t)t->elem_size;
+    if (m->header.flags & ALDER_OBJ_SHARED) share_entry(t, key, value);
+    char* slot = find_slot_t(m, t, key, NULL);
     if (slot) {
         if (!is_set(t)) {
             release_value(t, slot);
@@ -749,22 +787,11 @@ void alder_map_set(AlderMap* m, const void* key, void* value) {
         }
         return;
     }
-    char* key_slot;
-    if (is_ordered(t)) {
-        int at;
-        AlderBNode* x = bt_add(m, key, &at);
-        key_slot = bt_key(x, at);
-        slot = bt_value(t, x, at);
-    } else {
-        char* entry = hash_add(m, key, key_hash(t, key));
-        key_slot = entry + ENTRY_KEY;
-        slot = entry + entry_value(t);
-    }
-    retain_key(t, key_slot);
+    slot = add_key(m, t, key);
     if (size) memcpy(slot, value, size);
-    ++m->len;
-    ++m->version;
 }
+
+void alder_map_set(AlderMap* m, const void* key, void* value) { alder_map_set_t(m, key, value, m->header.type); }
 
 int8_t alder_map_delete(AlderMap* m, const void* key, void* value_out) {
     rt_lock_if_shared((AlderObject*)m, 1);

@@ -22,6 +22,7 @@ namespace alder {
     X(StringLiteral, "string_literal")
 
 #define ALDER_KEYWORDS(KEYWORD)       \
+    KEYWORD(KwAbstract, "abstract")   \
     KEYWORD(KwAnd, "and")             \
     KEYWORD(KwAs, "as")               \
     KEYWORD(KwAssert, "assert")       \

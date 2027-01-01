@@ -147,6 +147,7 @@ void TypeChecker::checkClassRules(ClassDecl* cls) {
                 if (found) d.note(found->span, "this " + quoted(req->name) + " isn't an instance method");
                 continue;
             }
+            if (fn->implicitFrom) continue; // left for the subclasses, with the interface's signature
             const Signature& have = signature(fn);
             if (hasError(have) || hasError(wanted)) continue;
             // A `final self` in the interface promises callers the object won't change.
@@ -171,8 +172,101 @@ void TypeChecker::checkClassRules(ClassDecl* cls) {
                 .help("raise from a named method instead, and call that with `try`");
     }
 
+    if (init && init->isAbstract)
+        diags_.error(init->nameSpan, "`__init__` needs a body")
+            .note("each class has its own `__init__`, so a subclass can't provide this one");
+    if (!cls->isAbstract && !cls->isStruct) checkImplementsAbstract(cls);
+
     if (init && init->body && init->symbol) checkInitializer(cls, init);
     (void)kind;
+}
+
+void TypeChecker::addLeftInterfaceMethods(ClassDecl* cls) {
+    // An abstract class can leave some of its interfaces' methods to its subclasses. Each one
+    // becomes a method of the class without a body, as if written out, so the class's own code
+    // can call it (`self.name()`), its subclasses implement it as an override, and a value of
+    // the class can be used as the interface.
+    Symbol* sym = cls->symbol;
+    if (!sym || !ast_ || !symbolTable_) return;
+    for (size_t k = 0; k < sym->interfaces.size(); ++k) {
+        Symbol* iface = sym->interfaces[k];
+        auto* idecl = dyn_cast_or_null<InterfaceDecl>(iface->decl);
+        if (!idecl || !idecl->typeParams.empty()) continue;
+        for (FuncDecl* req : idecl->methods) {
+            if (sym->findMember(req->name) || !req->typeParams.empty()) continue;
+            if (!cls->typeParams.empty()) {
+                SourceSpan at = k < cls->interfaces.size() ? cls->interfaces[k]->span : cls->nameSpan;
+                diags_
+                    .error(at, "generic class " + quoted(cls->name) + " leaves " + quoted(req->name) + " from " +
+                                   quoted(iface->name) + " to its subclasses without declaring it")
+                    .help("declare it in " + quoted(cls->name) + " without a body: `fn " + req->name + "(...)`");
+                continue;
+            }
+            auto* fn = ast_->make<FuncDecl>(req->span, req->name, req->nameSpan);
+            fn->params = req->params;
+            for (Param& p : fn->params) p.symbol = symbolTable_->make(SymbolKind::Param, p.name, p.span);
+            fn->returnType = req->returnType;
+            fn->raises = req->raises;
+            fn->isAbstract = true;
+            fn->implicitFrom = idecl;
+            Symbol* m = symbolTable_->make(SymbolKind::Method, req->name, req->nameSpan, fn);
+            m->owner = sym;
+            fn->symbol = m;
+            sym->members[req->name] = m;
+            sym->memberOrder.push_back(m);
+            cls->methods.push_back(fn);
+            Bindings selfIs; // `Self` in the interface is this class
+            if (iface->selfType) selfIs[iface->selfType] = typeOfSymbol(sym);
+            Signature sig = substitute(signature(req), selfIs);
+            sig.decl = fn;
+            signatures_[fn] = std::move(sig);
+        }
+    }
+}
+
+void TypeChecker::checkImplementsAbstract(ClassDecl* cls) {
+    // A class that can be created must have a body for every method its abstract base classes
+    // left without one, and for every method of their interfaces they didn't implement.
+    Symbol* sym = cls->symbol;
+    struct Owed {
+        std::string name;
+        SourceSpan declared;
+        std::string from; // where it comes from, for the note
+    };
+    std::vector<Owed> owed;
+    std::unordered_set<std::string> seen;
+    auto missing = [&](const std::string& name) {
+        Symbol* found = sym->findMember(name);
+        auto* fn = found ? dyn_cast_or_null<FuncDecl>(found->decl) : nullptr;
+        return !fn || fn->isAbstract;
+    };
+    for (Symbol* a = sym->base; a; a = a->base) {
+        auto* decl = dyn_cast_or_null<ClassDecl>(a->decl);
+        if (!decl || !decl->isAbstract) continue;
+        for (FuncDecl* m : decl->methods)
+            if (m->isAbstract && !m->isStatic && seen.insert(m->name).second && missing(m->name))
+                owed.push_back({m->name, m->nameSpan,
+                                m->implicitFrom
+                                    ? quoted(m->implicitFrom->name) + ", which " + quoted(a->name) + " implements"
+                                    : quoted(a->name)});
+        for (Symbol* iface : a->interfaces) {
+            auto* idecl = dyn_cast_or_null<InterfaceDecl>(iface->decl);
+            if (!idecl || !idecl->typeParams.empty()) continue;
+            for (FuncDecl* req : idecl->methods)
+                if (seen.insert(req->name).second && missing(req->name))
+                    owed.push_back(
+                        {req->name, req->nameSpan, quoted(iface->name) + ", which " + quoted(a->name) + " implements"});
+        }
+    }
+    if (owed.empty()) return;
+    std::string names;
+    for (size_t i = 0; i < owed.size(); ++i)
+        names += (i ? (i + 1 == owed.size() ? " and " : ", ") : "") + quoted(owed[i].name);
+    auto d = diags_.error(cls->nameSpan, quoted(cls->name) + " doesn't implement " + names +
+                                             (owed.size() == 1 ? ", which has" : ", which have") + " no body");
+    for (const Owed& o : owed) d.note(o.declared, quoted(o.name) + " is declared without a body in " + o.from);
+    d.help("implement " + std::string(owed.size() == 1 ? "it" : "them") + " in " + quoted(cls->name) +
+           ", or declare it `abstract class " + cls->name + "`");
 }
 
 void TypeChecker::checkSameParams(FuncDecl* fn, const Signature& sig, FuncDecl* other, const Signature& otherSig,

@@ -206,6 +206,12 @@ void* alder_map_find(AlderMap* m, const void* key);
 int8_t alder_map_contains(AlderMap* m, const void* key);
 /// Store `value` (owned) for `key`, releasing any value it replaces. Sets pass NULL.
 void alder_map_set(AlderMap* m, const void* key, void* value);
+// The same four with the map's type info (which must be `m->header.type`) as the last argument:
+// generated code passes a constant, and once inlined the lookup is specialised to the type.
+void* alder_map_get_t(AlderMap* m, const void* key, const AlderLoc* loc, const AlderTypeInfo* type);
+void* alder_map_find_t(AlderMap* m, const void* key, const AlderTypeInfo* type);
+int8_t alder_map_contains_t(AlderMap* m, const void* key, const AlderTypeInfo* type);
+void alder_map_set_t(AlderMap* m, const void* key, void* value, const AlderTypeInfo* type);
 /// Remove `key`; its value moves to `value_out` (owned), or is released if that's NULL. Returns
 /// whether it was there.
 int8_t alder_map_delete(AlderMap* m, const void* key, void* value_out);
@@ -357,6 +363,8 @@ AlderObject* alder_object_new(const AlderTypeInfo* type);
 /// Make `obj` (`type->elem_size` bytes in a stack frame) a new object of `type`, like
 /// `alder_object_new`: counted once, fields zeroed, never tracked by the cycle collector.
 void alder_object_init_stack(AlderObject* obj, const AlderTypeInfo* type);
+/// The same for a list (its buffer is on the heap), like `alder_list_new`.
+void alder_list_init_stack(struct AlderList* list, const AlderTypeInfo* type, int64_t cap);
 
 // ---- formatting (print and str) ----
 void alder_buf_init(AlderBuf* buf);

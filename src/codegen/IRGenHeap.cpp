@@ -122,12 +122,20 @@ llvm::Constant* IRGen::viewTypeInfo(const Type* viewType) {
 // Lists and views
 // ============================================================================
 
+llvm::Value* IRGen::emitNewList(const Expr* site, const Type* type, int64_t cap) {
+    if (stackObjects_.count(site)) { // never used after its variable's block: in this frame
+        llvm::Value* list = createSlot(listTy_, "stack.list");
+        builder_.CreateCall(runtime(Runtime::ListInitStack), {list, typeInfo(type), builder_.getInt64(cap)});
+        return list;
+    }
+    return builder_.CreateCall(runtime(Runtime::ListNew), {typeInfo(type), builder_.getInt64(cap)}, "list");
+}
+
 llvm::Value* IRGen::emitListLiteral(ListLiteralExpr* list) {
     const Type* type = list->type;
     std::vector<llvm::Value*> items;
     for (Expr* e : list->elements) items.push_back(emitOwned(e, type->elem)); // the list keeps them
-    llvm::Value* result = builder_.CreateCall(
-        runtime(Runtime::ListNew), {typeInfo(type), builder_.getInt64(static_cast<int64_t>(items.size()))}, "list");
+    llvm::Value* result = emitNewList(list, type, static_cast<int64_t>(items.size()));
     if (!items.empty()) {
         llvm::Type* elemTy = lower(type->elem);
         llvm::Value* data = builder_.CreateLoad(builder_.getPtrTy(), listField(result, kListData));

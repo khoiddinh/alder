@@ -1776,6 +1776,9 @@ const Type* TypeChecker::synthConstruct(CallExpr* call, Symbol* type) {
             .help("create an object of a class that implements it");
         return types_.errorType();
     }
+    if (auto* cls = dyn_cast_or_null<ClassDecl>(type->decl); cls && cls->isAbstract)
+        diags_.error(call->callee->span, quoted(type->name) + " is abstract, so it can't be created itself")
+            .help("create an object of a class that inherits from it");
     if (auto* cls = dyn_cast_or_null<ClassDecl>(type->decl); cls && !cls->typeParams.empty())
         return constructGeneric(call, type, {});
     const Type* result = typeOfSymbol(type);
@@ -1845,6 +1848,15 @@ const Type* TypeChecker::synthMethodCall(CallExpr* call, MemberExpr* callee) {
         for (CallArg& a : call->args) synth(a.value);
         return base;
     }
+    // `super().m()` runs the base class's own `m`, so there must be one.
+    if (auto* sup = dyn_cast<CallExpr>(callee->base); sup && base->decl)
+        if (auto* supName = dyn_cast<NameExpr>(sup->callee); supName && supName->name == "super")
+            if (Symbol* m = base->decl->findMember(callee->member); m && m->kind == SymbolKind::Method)
+                if (auto* fn = dyn_cast_or_null<FuncDecl>(m->decl); fn && fn->isAbstract)
+                    diags_
+                        .error(callee->memberSpan, quoted(m->owner->name + "." + callee->member) +
+                                                       " has no body, so `super()` can't call it")
+                        .note(fn->nameSpan, "declared without a body here");
     auto noArgs = [&](const char* method) {
         for (CallArg& a : call->args) synth(a.value);
         if (!call->args.empty()) diags_.error(call->span, std::string("`") + method + "()` takes no arguments");

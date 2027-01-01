@@ -10,6 +10,8 @@
 #include <stdlib.h>
 
 _Noreturn void rt_out_of_memory(void);
+/// With -g: the program's frames below the panic at `at`, one "called from" line each (trace.c).
+void rt_print_trace(const AlderLoc* at);
 void* rt_malloc(size_t size);
 void* rt_calloc(size_t count, size_t size);
 void* rt_realloc(void* old, size_t size);
